@@ -95,20 +95,22 @@ final class ARDCoreTests: XCTestCase {
         for tier in StreamQualityTier.allCases where tier.is5MCappedTier {
             XCTAssertLessThanOrEqual(
                 tier.targetAverageBitrate,
-                4_300_000,
+                4_400_000,
                 "\(tier.rawValue) 5M 档位平均码率必须预留余量低于 5 Mbps"
             )
             XCTAssertLessThanOrEqual(
                 tier.peakBytesPerSecond * 8,
-                4_900_000,
-                "\(tier.rawValue) 5M 档位 1秒突发硬峰值必须严守 < 5 Mbps 红线"
+                4_950_000,
+                "\(tier.rawValue) 5M 档位每秒峰值速率必须严守 < 5 Mbps 红线"
             )
         }
-        // 验证远控四档全部启用了 HEVC 4:4:4 全色度编码，且局域网原画档位支持高码率
+        // 验证所有远控档位均解锁 60fps 高刷运动流畅度，且局域网原画档开启 HEVC 4:4:4
         for tier in StreamQualityTier.remoteSelectableTiers {
-            XCTAssertTrue(tier.usesChroma444)
+            XCTAssertEqual(tier.maxFPS, 60)
         }
-        XCTAssertEqual(StreamQualityTier.lanReference.targetAverageBitrate, 20_000_000)
+        XCTAssertTrue(StreamQualityTier.lanReference.usesChroma444)
+        XCTAssertEqual(StreamQualityTier.lanReference.targetAverageBitrate, 28_000_000)
+        XCTAssertEqual(CanvasScalingMode.allCases.count, 2)
     }
 
     func testHiDPIDisplayAndClipboardControlEnvelopes() throws {

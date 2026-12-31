@@ -110,16 +110,8 @@ public final class HardwareVideoEncoder {
         guard let session = self.session else { return }
 
         if isPolishPass {
-            // 临时放宽静态残差补偿质量与瞬时上限，让静止下来的文字一步收敛至接近无损清晰度
-            let boostAvg = min(28_000_000, max(currentAverageBitrate * 3, 10_000_000))
-            let boostPeak = min(4_000_000, max(currentPeakBytesPerSec * 2, 1_200_000))
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 0.96 as CFNumber)
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: boostAvg as CFNumber)
-            VTSessionSetProperty(
-                session,
-                key: kVTCompressionPropertyKey_DataRateLimits,
-                value: [boostPeak as CFNumber, 1.0 as CFNumber] as CFArray
-            )
+            // 静止 320ms 后的温和单帧残差精修：不暴拉码率冲击 5M 缓冲区，仅轻设质量提示让静态文字边缘收敛清晰
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 0.84 as CFNumber)
         }
 
         var frameProps: CFDictionary?
@@ -144,8 +136,6 @@ public final class HardwareVideoEncoder {
         }
 
         if isPolishPass {
-            // 精修帧送入硬件管线后立即恢复当前档位的严格码率约束
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 0.90 as CFNumber)
             applyRateControlProperties(
                 averageBitrate: currentAverageBitrate,
                 peakBytesPerSec: currentPeakBytesPerSec,
@@ -224,7 +214,6 @@ public final class HardwareVideoEncoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 0.90 as CFNumber)
 
         // 显式写入 sRGB / Rec.709 色彩空间，消除远程桌面偏灰偏暗问题
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCMFormatDescriptionColorPrimaries_ITU_R_709_2)
@@ -261,7 +250,10 @@ public final class HardwareVideoEncoder {
             key: kVTCompressionPropertyKey_AverageBitRate,
             value: averageBitrate as CFNumber
         )
-        let limits: [CFNumber] = [peakBytesPerSec as CFNumber, 1.0 as CFNumber]
+        // 采用 1.5 秒弹性平滑窗口：允许桌面整屏切换那几帧平滑借用余量，避免单帧被压爆到 QP 51 马赛克
+        let windowSeconds: Double = 1.5
+        let windowBytes = Int(Double(peakBytesPerSec) * windowSeconds)
+        let limits: [CFNumber] = [windowBytes as CFNumber, windowSeconds as CFNumber]
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_DataRateLimits,
@@ -275,12 +267,12 @@ public final class HardwareVideoEncoder {
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            value: (self.currentFPS * 12) as CFNumber
+            value: (self.currentFPS * 20) as CFNumber
         )
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-            value: 12.0 as CFNumber
+            value: 20.0 as CFNumber
         )
     }
 

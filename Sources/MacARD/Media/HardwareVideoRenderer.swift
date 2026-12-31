@@ -21,6 +21,15 @@ public final class HardwareVideoSurfaceView: NSView {
     private var activeEncodedHeight: UInt16 = 0
     private(set) public var remoteLogicalSize: CGSize = .zero
     private var waitingForKeyFrame = true
+    public var scalingMode: CanvasScalingMode = .aspectFit {
+        didSet {
+            guard oldValue != scalingMode else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            videoLayer.videoGravity = (scalingMode == .fillScreen) ? .resize : .resizeAspect
+            CATransaction.commit()
+        }
+    }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -76,10 +85,13 @@ public final class HardwareVideoSurfaceView: NSView {
         }
     }
 
-    /// 计算 resizeAspect 模式下远程桌面画面在当前 NSView 内的精确显示区域（用于精准归一化鼠标坐标，忽略黑边）
+    /// 计算当前缩放模式下远程桌面画面在 NSView 内的精确显示区域（fillScreen 下全屏无黑边铺满且坐标 100% 自动对齐）
     public func activeVideoContentRect() -> CGRect {
         let viewBounds = bounds
         guard viewBounds.width > 1, viewBounds.height > 1 else { return viewBounds }
+        if scalingMode == .fillScreen {
+            return viewBounds
+        }
         let refSize = remoteLogicalSize.width > 0 && remoteLogicalSize.height > 0
             ? remoteLogicalSize
             : CGSize(width: CGFloat(max(1, activeEncodedWidth)), height: CGFloat(max(1, activeEncodedHeight)))
@@ -185,18 +197,19 @@ public final class HardwareVideoSurfaceView: NSView {
             return
         }
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let renderer = self.videoLayer.sampleBufferRenderer
-            if renderer.status == .failed {
-                renderer.flush()
+        // 直接在 .userInteractive 解码队列送入线程安全的 sampleBufferRenderer，绕过主线程高频滚轮/键鼠事件拥塞
+        let renderer = self.videoLayer.sampleBufferRenderer
+        if renderer.status == .failed {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.videoLayer.sampleBufferRenderer.flush()
                 self.waitingForKeyFrame = true
                 self.onNeedsKeyFrame?()
-                return
             }
-            if renderer.isReadyForMoreMediaData {
-                renderer.enqueue(sampleBuffer)
-            }
+            return
+        }
+        if renderer.isReadyForMoreMediaData {
+            renderer.enqueue(sampleBuffer)
         }
     }
 

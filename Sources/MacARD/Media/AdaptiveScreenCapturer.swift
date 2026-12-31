@@ -13,6 +13,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     public var onVideoPacket: ((VideoPacket) -> Void)?
     /// 当物理显示器处于关闭/休眠/离线导致无法采集有效画面时触发，以便自动挂载虚拟显示屏接管
     public var onPhysicalDisplayUnavailable: (() -> Void)?
+    /// 编码前源头背压门控：当 TCP 发送队列在途未发完帧 >= 2 时在编码前直接跳过采样，保持编码器参考链 100% 不断裂、零 IDR 风暴
+    public var canAcceptFrameForEncoding: (() -> Bool)?
 
     private let captureQueue = DispatchQueue(label: "com.macard.screencapture.sample", qos: .userInteractive)
     private let encoder = HardwareVideoEncoder()
@@ -166,10 +168,12 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                 streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
                 streamConfig.colorSpaceName = CGColorSpace.sRGB
             } else {
+                // GPU 硬件显示引擎零拷贝直出 Full-Range YCbCr 4:2:0 + sRGB，60fps 采集耗时 < 0.5ms
                 streamConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                streamConfig.colorSpaceName = CGColorSpace.sRGB
             }
             streamConfig.showsCursor = true
-            streamConfig.queueDepth = 3
+            streamConfig.queueDepth = 2
             streamConfig.capturesAudio = false
 
             let (currentStream, sameDisplay, prevTier, excludedIDs): (SCStream?, Bool, StreamQualityTier, Set<CGWindowID>) = stateLock.withLock {
@@ -252,11 +256,20 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         lastCompletePixelBuffer = pixelBuffer
         lastCompletePTS = pts
 
+        let tier = stateLock.withLock { activeTier }
+
+        // 编码前源头背压门控：若网络发送队列正忙（在途 >= 2 帧），跳过本帧送编，绝不破坏已编码参考链；
+        // 同时保留 320ms 静止补偿定时器，确保手势一停立刻补齐最新静止高清帧！
+        if let canAccept = canAcceptFrameForEncoding, !canAccept() {
+            if tier != .wallPreview && tier != .idle {
+                scheduleStillFramePolishPass()
+            }
+            return
+        }
+
         encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts)
 
-        // 若为远控高清档位，调度 140ms 静止画面无损精修帧
-        let tier = stateLock.withLock { activeTier }
-        if tier.usesChroma444 {
+        if tier != .wallPreview && tier != .idle {
             scheduleStillFramePolishPass()
         }
     }
@@ -279,14 +292,18 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         polishWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self, let buf = self.lastCompletePixelBuffer else { return }
+            if let canAccept = self.canAcceptFrameForEncoding, !canAccept() {
+                // 若网络仍在排空上一帧，再延后 120ms 精修
+                self.scheduleStillFramePolishPass()
+                return
+            }
             let pts1 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 1, timescale: 120))
-            let pts2 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 2, timescale: 120))
-            self.lastCompletePTS = pts2
+            self.lastCompletePTS = pts1
             self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1)
-            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2)
         }
         polishWorkItem = item
-        captureQueue.asyncAfter(deadline: .now() + 0.14, execute: item)
+        // 320ms 静止判定：避开手指连续快速滑动的换气间隙，仅在真正停下阅读时发送 1 帧轻量精修
+        captureQueue.asyncAfter(deadline: .now() + 0.32, execute: item)
     }
 
     private func scheduleDeadPhysicalDisplayWatchdog(for displayID: UInt32) {

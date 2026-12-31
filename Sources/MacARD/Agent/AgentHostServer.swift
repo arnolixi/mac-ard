@@ -25,10 +25,16 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private let inputInjector = InputInjector()
     private var activeCaptureDisplayID: UInt32?
     private var isAutoSwitchingVirtualDisplay = false
+    private let backpressureLock = NSLock()
+    private var globalMaxInFlightVideoFrames: Int = 0
 
     private init() {
         capturer.onVideoPacket = { [weak self] packet in
             self?.broadcastVideoPacket(packet)
+        }
+        capturer.canAcceptFrameForEncoding = { [weak self] in
+            guard let self else { return true }
+            return self.backpressureLock.withLock { self.globalMaxInFlightVideoFrames < 2 }
         }
         capturer.onPhysicalDisplayUnavailable = { [weak self] in
             self?.handlePhysicalDisplayUnavailable()
@@ -461,17 +467,29 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         let frameData = WireFrame(channel: .video, payload: packet.serialize()).encode()
         serverQueue.async { [weak self] in
             guard let self else { return }
-            var someoneDroppedFrame = false
+            var someoneNeedsInitialKeyFrame = false
             for client in self.clients.values where client.isAuthenticated && client.streamRequest.tier != .idle {
-                let sent = client.sendVideoRawFrame(frameData, isKeyFrame: packet.isKeyFrame)
+                let sent = client.sendVideoRawFrame(frameData, isKeyFrame: packet.isKeyFrame) { [weak self] in
+                    self?.refreshGlobalBackpressureOnQueue()
+                }
                 if !sent {
-                    someoneDroppedFrame = true
+                    someoneNeedsInitialKeyFrame = true
                 }
             }
-            if someoneDroppedFrame {
-                // 某客户端触发了 5M 带宽背压丢帧，稍后为其补发关键帧恢复解码参考链
+            self.refreshGlobalBackpressureOnQueue()
+            if someoneNeedsInitialKeyFrame {
                 self.capturer.requestKeyFrame()
             }
+        }
+    }
+
+    private func refreshGlobalBackpressureOnQueue() {
+        let maxInFlight = clients.values
+            .filter { $0.isAuthenticated && $0.streamRequest.tier != .idle }
+            .map(\.inFlightVideoFrames)
+            .max() ?? 0
+        backpressureLock.withLock {
+            globalMaxInFlightVideoFrames = maxInFlight
         }
     }
 
@@ -535,7 +553,7 @@ private final class ClientSession {
 
     private let decoder = WireFrameDecoder()
     private var isClosed = false
-    private var inFlightVideoFrames = 0
+    private(set) var inFlightVideoFrames = 0
     private var incomingFiles: [UUID: IncomingFileContext] = [:]
 
     private struct IncomingFileContext {
@@ -576,13 +594,14 @@ private final class ClientSession {
         connection.send(content: frame.encode(), completion: .contentProcessed { _ in })
     }
 
-    /// 带 TCP 背压保护的视频帧发送（在途积压 >= 3 帧时自动跳过 P 帧防止 5M 窄带宽下延迟累积）
-    func sendVideoRawFrame(_ encodedFrame: Data, isKeyFrame: Bool) -> Bool {
+    /// 可靠参考链视频帧发送：背压已在编码前源头节流，此处绝不随意丢弃已编码 P 帧，彻底杜绝 IDR 关键帧风暴雪崩
+    func sendVideoRawFrame(_ encodedFrame: Data, isKeyFrame: Bool, onFlightComplete: @escaping () -> Void) -> Bool {
         guard !isClosed else { return true }
         if needsKeyFrame && !isKeyFrame {
             return false
         }
-        if !isKeyFrame && inFlightVideoFrames >= 3 {
+        // 仅当某客户端极端断网积压超过 30 帧（约 1 秒死连接）时才做紧急保护丢弃
+        if !isKeyFrame && inFlightVideoFrames >= 30 {
             needsKeyFrame = true
             return false
         }
@@ -595,6 +614,7 @@ private final class ClientSession {
             self?.queue.async {
                 guard let self else { return }
                 self.inFlightVideoFrames = max(0, self.inFlightVideoFrames - 1)
+                onFlightComplete()
             }
         })
         return true

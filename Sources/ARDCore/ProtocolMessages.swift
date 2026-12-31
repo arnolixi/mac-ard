@@ -7,14 +7,28 @@ public enum ARDConstants {
     public static let maxAutoClipboardBytes = 1_500_000 // 1.5 MB 上限，保护 5Mbps 带宽
 }
 
-/// 针对 5 Mbps 窄带宽与局域网原生级无损画质双场景调优的 HEVC 4:4:4 流媒体档位
+/// 画面在本地窗口/全屏下的比例铺满策略
+public enum CanvasScalingMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case aspectFit  = "aspectFit"  // 保持远程原始比例
+    case fillScreen = "fillScreen" // 铺满全屏消除四边黑边空地（鼠标坐标自动自适应对齐）
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .aspectFit:  return "等比适应"
+        case .fillScreen: return "无黑边铺满全屏"
+        }
+    }
+}
+
+/// 针对 60fps 高速滑动顺滑度、5 Mbps 窄带宽运动清晰度与局域网 4:4:4 原画调优的流媒体档位
 public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Sendable {
     case idle          = "idle"
-    case wallPreview   = "wallPreview"   // 多机屏幕墙：300 kbps @ 5 fps (轻量 4:2:0)
-    case ecoLowBW      = "ecoLowBW"      // 省流 4:4:4：1.5 Mbps @ 24 fps
-    case balanced5M    = "balanced5M"    // 5M 推荐高清 4:4:4（默认）：3.2 Mbps @ 30 fps，峰值硬限 4.4 Mbps
-    case ultra5M       = "ultra5M"       // 5M 满血高刷 4:4:4：4.2 Mbps @ 60 fps，峰值硬限 4.8 Mbps
-    case lanReference  = "lanReference"  // 局域网原画无损 4:4:4：20 Mbps @ 60 fps（对标 macOS 原生屏幕共享）
+    case wallPreview   = "wallPreview"   // 多机屏幕墙：300 kbps @ 5 fps
+    case ecoLowBW      = "ecoLowBW"      // 5M 省流顺滑：1.8 Mbps @ 60 fps (1080p 高 bpp 运动不糊)
+    case balanced5M    = "balanced5M"    // 5M 均衡高清（默认）：3.5 Mbps @ 60 fps (2K 2560w 黄金运动甜点 + 静止精修)
+    case ultra5M       = "ultra5M"       // 5M 极清高刷：4.4 Mbps @ 60 fps (2880w)
+    case lanReference  = "lanReference"  // 局域网原画无损 4:4:4：28 Mbps @ 60 fps（大带宽满血 4:4:4）
 
     public var id: String { rawValue }
 
@@ -28,24 +42,21 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
         self != .lanReference
     }
 
-    /// 是否启用 HEVC Main 4:4:4 全色度无损边缘编码（彻底消除彩色文字边缘发虚）
+    /// 是否启用 HEVC Main 4:4:4 全色度编码：
+    /// 5M 窄带宽下采用 GPU 零拷贝 Full-Range 420f 将每宏块运动比特率翻倍，彻底消除快速滑动与桌面切换马赛克；
+    /// 局域网高带宽原画档启用完整 4:4:4 全色度无损编码。
     public var usesChroma444: Bool {
-        switch self {
-        case .idle, .wallPreview:
-            return false
-        case .ecoLowBW, .balanced5M, .ultra5M, .lanReference:
-            return true
-        }
+        self == .lanReference
     }
 
     public var displayName: String {
         switch self {
         case .idle:         return "待机 (0 bps)"
         case .wallPreview:  return "屏幕墙缩略图 (300 kbps)"
-        case .ecoLowBW:     return "5M 省流 4:4:4 (1.5 Mbps / 24fps)"
-        case .balanced5M:   return "5M 高清 4:4:4 (3.2 Mbps · 静止精修)"
-        case .ultra5M:      return "5M 极清 4:4:4 (4.2 Mbps / 60fps)"
-        case .lanReference: return "原画无损 4:4:4 (20 Mbps / 60fps · 原生级)"
+        case .ecoLowBW:     return "5M 省流顺滑 (1.8 Mbps / 60fps)"
+        case .balanced5M:   return "5M 均衡高清 (3.5 Mbps / 60fps · 2K最佳)"
+        case .ultra5M:      return "5M 满血高刷 (4.4 Mbps / 60fps)"
+        case .lanReference: return "局域网原画 4:4:4 (28 Mbps / 60fps · 原生级)"
         }
     }
 
@@ -53,22 +64,22 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .idle:         return 0
         case .wallPreview:  return 300_000
-        case .ecoLowBW:     return 1_500_000
-        case .balanced5M:   return 3_200_000
-        case .ultra5M:      return 4_200_000
-        case .lanReference: return 20_000_000
+        case .ecoLowBW:     return 1_800_000
+        case .balanced5M:   return 3_500_000
+        case .ultra5M:      return 4_300_000
+        case .lanReference: return 28_000_000
         }
     }
 
-    /// 1 秒滑动窗口硬性峰值字节上限
+    /// 每秒速率硬上限（编码器内部采用 1.5s 弹性平滑窗口，允许切换桌面瞬间平顺过渡不压爆 QP）
     public var peakBytesPerSecond: Int {
         switch self {
         case .idle:         return 0
         case .wallPreview:  return 450_000 / 8
-        case .ecoLowBW:     return 2_100_000 / 8
-        case .balanced5M:   return 4_400_000 / 8
-        case .ultra5M:      return 4_850_000 / 8
-        case .lanReference: return 32_000_000 / 8
+        case .ecoLowBW:     return 2_400_000 / 8
+        case .balanced5M:   return 4_500_000 / 8
+        case .ultra5M:      return 4_900_000 / 8
+        case .lanReference: return 45_000_000 / 8
         }
     }
 
@@ -76,22 +87,22 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .idle:         return 0
         case .wallPreview:  return 5
-        case .ecoLowBW:     return 24
-        case .balanced5M:   return 30
+        case .ecoLowBW:     return 60
+        case .balanced5M:   return 60
         case .ultra5M:      return 60
         case .lanReference: return 60
         }
     }
 
-    /// 该档位允许的最大编码长边像素上限（保持 Retina 2x 原生锐度）
+    /// 该档位允许的最大编码长边像素上限（确保运动 bpp 充足不糊）
     public var maxLongEdgePixels: Int {
         switch self {
         case .idle:         return 0
         case .wallPreview:  return 800
-        case .ecoLowBW:     return 2560
-        case .balanced5M:   return 3840
-        case .ultra5M:      return 5120
-        case .lanReference: return 5120
+        case .ecoLowBW:     return 1920
+        case .balanced5M:   return 2560
+        case .ultra5M:      return 2880
+        case .lanReference: return 4096
         }
     }
 }

@@ -69,7 +69,7 @@ public enum WireFrameError: Error, LocalizedError {
 public final class WireFrameDecoder {
     private var buffer = Data()
     private var readOffset: Int = 0
-    private static let compactThreshold = 64 * 1024
+    private static let compactThreshold = 512 * 1024
 
     public init() {}
 

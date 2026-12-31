@@ -27,6 +27,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private var isAutoSwitchingVirtualDisplay = false
     private let backpressureLock = NSLock()
     private var globalMaxInFlightVideoFrames: Int = 0
+    private var globalMaxInFlightVideoBytes: Int = 0
+    private var activeBytesWatermarkLimit: Int = 72 * 1024
 
     private init() {
         capturer.onVideoPacket = { [weak self] packet in
@@ -34,7 +36,10 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
         capturer.canAcceptFrameForEncoding = { [weak self] in
             guard let self else { return true }
-            return self.backpressureLock.withLock { self.globalMaxInFlightVideoFrames < 2 }
+            return self.backpressureLock.withLock {
+                // 允许最高 4 帧并发流水线且受动态字节水位约束：小帧 60fps 满速跑满吞吐，大帧零积压
+                self.globalMaxInFlightVideoFrames < 4 && self.globalMaxInFlightVideoBytes < self.activeBytesWatermarkLimit
+            }
         }
         capturer.onPhysicalDisplayUnavailable = { [weak self] in
             self?.handlePhysicalDisplayUnavailable()
@@ -124,11 +129,14 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true // 关闭 Nagle 算法，消除键鼠与小视频帧 40ms 攒包延迟
+        tcpOptions.enableFastOpen = true
         tcpOptions.enableKeepalive = true
         tcpOptions.keepaliveIdle = 10
 
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.includePeerToPeer = true
+        // 标记为实时交互视频流 QoS (DSCP CS4/AF41)，启用 Wi-Fi WMM 视频高优先级空口队列，大幅提升传输速度与抗抖动
+        params.serviceClass = .interactiveVideo
 
         let newListener: NWListener
         do {
@@ -277,6 +285,14 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private func handleControlEnvelopeOnQueue(client: ClientSession, envelope: ControlEnvelope) {
         switch envelope {
         case let .authResponse(clientDeviceId, clientName, hmacHex):
+            // 服务端硬性拒绝自己连接自己
+            if clientDeviceId == AppSettings.shared.deviceId {
+                client.sendControl(.authResult(accepted: false, reason: "已禁止连接本机自身", telemetry: nil))
+                serverQueue.asyncAfter(deadline: .now() + 0.1) {
+                    client.close()
+                }
+                return
+            }
             let ok = AuthCrypto.verifyResponse(
                 expectedPasscode: AppSettings.shared.accessPasscode,
                 nonce: client.challengeNonce,
@@ -442,6 +458,10 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             .map(\.streamRequest.tier)
             .max(by: { $0.targetAverageBitrate < $1.targetAverageBitrate }) ?? .wallPreview
 
+        backpressureLock.withLock {
+            activeBytesWatermarkLimit = bestTier.maxInFlightBytesWatermark
+        }
+
         let maxVPWidth = activeSubscribers.map(\.streamRequest.viewportPixelWidth).max() ?? 0
         let maxVPHeight = activeSubscribers.map(\.streamRequest.viewportPixelHeight).max() ?? 0
         let chosenDisplay = activeSubscribers.compactMap(\.streamRequest.displayID).first
@@ -464,7 +484,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     }
 
     private func broadcastVideoPacket(_ packet: VideoPacket) {
-        let frameData = WireFrame(channel: .video, payload: packet.serialize()).encode()
+        // 零冗余一步直封为 WireFrame，省去 2 次整帧大内存分配与拷贝
+        let frameData = packet.encodeDirectlyAsWireFrame()
         serverQueue.async { [weak self] in
             guard let self else { return }
             var someoneNeedsInitialKeyFrame = false
@@ -484,12 +505,12 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     }
 
     private func refreshGlobalBackpressureOnQueue() {
-        let maxInFlight = clients.values
-            .filter { $0.isAuthenticated && $0.streamRequest.tier != .idle }
-            .map(\.inFlightVideoFrames)
-            .max() ?? 0
+        let active = clients.values.filter { $0.isAuthenticated && $0.streamRequest.tier != .idle }
+        let maxFrames = active.map(\.inFlightVideoFrames).max() ?? 0
+        let maxBytes = active.map(\.inFlightVideoBytes).max() ?? 0
         backpressureLock.withLock {
-            globalMaxInFlightVideoFrames = maxInFlight
+            globalMaxInFlightVideoFrames = maxFrames
+            globalMaxInFlightVideoBytes = maxBytes
         }
     }
 
@@ -554,6 +575,7 @@ private final class ClientSession {
     private let decoder = WireFrameDecoder()
     private var isClosed = false
     private(set) var inFlightVideoFrames = 0
+    private(set) var inFlightVideoBytes = 0
     private var incomingFiles: [UUID: IncomingFileContext] = [:]
 
     private struct IncomingFileContext {
@@ -609,11 +631,14 @@ private final class ClientSession {
             needsKeyFrame = false
         }
 
+        let byteCount = encodedFrame.count
         inFlightVideoFrames += 1
+        inFlightVideoBytes += byteCount
         connection.send(content: encodedFrame, completion: .contentProcessed { [weak self] _ in
             self?.queue.async {
                 guard let self else { return }
                 self.inFlightVideoFrames = max(0, self.inFlightVideoFrames - 1)
+                self.inFlightVideoBytes = max(0, self.inFlightVideoBytes - byteCount)
                 onFlightComplete()
             }
         })
@@ -670,7 +695,7 @@ private final class ClientSession {
     }
 
     private func receiveLoop() {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 128 * 1024) { [weak self] content, _, isComplete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] content, _, isComplete, error in
             guard let self, !self.isClosed else { return }
 
             if let data = content, !data.isEmpty {

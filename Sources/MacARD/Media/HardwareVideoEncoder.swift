@@ -93,25 +93,24 @@ public final class HardwareVideoEncoder {
     /// 常规动态帧编码
     public func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
         queue.async { [weak self] in
-            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, isPolishPass: false)
+            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, polishQuality: nil)
         }
     }
 
-    /// 静止桌面无损精修帧：当画面刚停止运动 140ms 后调用，临时提升瞬时残差精度抹平运动模糊，随后恢复常规码率上限
-    public func encodeStillPolishFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
+    /// 静止桌面渐进式超清锐化帧（Stage 1 = 0.85 快速消除运动毛刺；Stage 2 = 0.95 深度锐化静态文字边缘）
+    public func encodeStillPolishFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, quality: Float = 0.86) {
         queue.async { [weak self] in
-            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, isPolishPass: true)
+            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, polishQuality: quality)
         }
     }
 
     // MARK: - Private Session Setup
 
-    private func encodeOnQueue(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, isPolishPass: Bool) {
+    private func encodeOnQueue(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, polishQuality: Float?) {
         guard let session = self.session else { return }
 
-        if isPolishPass {
-            // 静止 320ms 后的温和单帧残差精修：不暴拉码率冲击 5M 缓冲区，仅轻设质量提示让静态文字边缘收敛清晰
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 0.84 as CFNumber)
+        if let q = polishQuality {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
         }
 
         var frameProps: CFDictionary?
@@ -135,7 +134,7 @@ public final class HardwareVideoEncoder {
             self.handleEncodedSampleBuffer(sampleBuffer)
         }
 
-        if isPolishPass {
+        if polishQuality != nil {
             applyRateControlProperties(
                 averageBitrate: currentAverageBitrate,
                 peakBytesPerSec: currentPeakBytesPerSec,
@@ -214,6 +213,8 @@ public final class HardwareVideoEncoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+        // 启用 Apple Media Engine 硬件高精度率失真优化 (RDO)，在同等带宽下将文字与滑动边缘清晰度压榨到极致
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanFalse)
 
         // 显式写入 sRGB / Rec.709 色彩空间，消除远程桌面偏灰偏暗问题
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCMFormatDescriptionColorPrimaries_ITU_R_709_2)

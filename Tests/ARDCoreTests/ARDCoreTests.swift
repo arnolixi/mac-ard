@@ -64,6 +64,9 @@ final class ARDCoreTests: XCTestCase {
         XCTAssertEqual(video?.encodedWidth, 2560)
         XCTAssertEqual(video?.logicalHeight, 1440)
         XCTAssertEqual(video?.parameterSets.count, 3)
+
+        // 验证一步零冗余直封 WireFrame 与两步封包结果 100% 字节级一致
+        XCTAssertEqual(video?.encodeDirectlyAsWireFrame(), f3.encode())
     }
 
     func testHMACChallengeResponseVerification() {
@@ -95,21 +98,22 @@ final class ARDCoreTests: XCTestCase {
         for tier in StreamQualityTier.allCases where tier.is5MCappedTier {
             XCTAssertLessThanOrEqual(
                 tier.targetAverageBitrate,
-                4_400_000,
+                4_600_000,
                 "\(tier.rawValue) 5M 档位平均码率必须预留余量低于 5 Mbps"
             )
             XCTAssertLessThanOrEqual(
                 tier.peakBytesPerSecond * 8,
-                4_950_000,
+                4_980_000,
                 "\(tier.rawValue) 5M 档位每秒峰值速率必须严守 < 5 Mbps 红线"
             )
         }
-        // 验证所有远控档位均解锁 60fps 高刷运动流畅度，且局域网原画档开启 HEVC 4:4:4
+        // 验证所有远控档位均解锁 60fps 高刷运动流畅度，且高速/原画档开启 HEVC 4:4:4
         for tier in StreamQualityTier.remoteSelectableTiers {
             XCTAssertEqual(tier.maxFPS, 60)
         }
+        XCTAssertTrue(StreamQualityTier.highSpeed12M.usesChroma444)
         XCTAssertTrue(StreamQualityTier.lanReference.usesChroma444)
-        XCTAssertEqual(StreamQualityTier.lanReference.targetAverageBitrate, 28_000_000)
+        XCTAssertEqual(StreamQualityTier.lanReference.targetAverageBitrate, 35_000_000)
         XCTAssertEqual(CanvasScalingMode.allCases.count, 2)
     }
 

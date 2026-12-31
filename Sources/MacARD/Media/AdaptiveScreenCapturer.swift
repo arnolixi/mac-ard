@@ -32,6 +32,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private var lastCompletePixelBuffer: CVPixelBuffer?
     private var lastCompletePTS: CMTime = .zero
     private var polishWorkItem: DispatchWorkItem?
+    private var deepPolishWorkItem: DispatchWorkItem?
     private var consecutiveBlankFrames: Int = 0
     private var deadDisplayCheckTimer: DispatchSourceTimer?
     private var receivedAnyValidFrame: Bool = false
@@ -80,6 +81,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         captureQueue.async { [weak self] in
             self?.polishWorkItem?.cancel()
             self?.polishWorkItem = nil
+            self?.deepPolishWorkItem?.cancel()
+            self?.deepPolishWorkItem = nil
             self?.deadDisplayCheckTimer?.cancel()
             self?.deadDisplayCheckTimer = nil
             self?.lastCompletePixelBuffer = nil
@@ -288,22 +291,35 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
 
     // MARK: - Still-Frame Polish & Dead Display Watchdog
 
+    /// 双级渐进超清锐化（Stage 1: 停手 200ms 快速收敛边缘；Stage 2: 静止阅读 620ms 深度雕琢静态文字至近乎无损原画）
     private func scheduleStillFramePolishPass() {
         polishWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
+        deepPolishWorkItem?.cancel()
+
+        let stage1 = DispatchWorkItem { [weak self] in
             guard let self, let buf = self.lastCompletePixelBuffer else { return }
             if let canAccept = self.canAcceptFrameForEncoding, !canAccept() {
-                // 若网络仍在排空上一帧，再延后 120ms 精修
                 self.scheduleStillFramePolishPass()
                 return
             }
             let pts1 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 1, timescale: 120))
             self.lastCompletePTS = pts1
-            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1)
+            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1, quality: 0.85)
         }
-        polishWorkItem = item
-        // 320ms 静止判定：避开手指连续快速滑动的换气间隙，仅在真正停下阅读时发送 1 帧轻量精修
-        captureQueue.asyncAfter(deadline: .now() + 0.32, execute: item)
+        polishWorkItem = stage1
+        captureQueue.asyncAfter(deadline: .now() + 0.20, execute: stage1)
+
+        let stage2 = DispatchWorkItem { [weak self] in
+            guard let self, let buf = self.lastCompletePixelBuffer else { return }
+            if let canAccept = self.canAcceptFrameForEncoding, !canAccept() {
+                return
+            }
+            let pts2 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 2, timescale: 120))
+            self.lastCompletePTS = pts2
+            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2, quality: 0.95)
+        }
+        deepPolishWorkItem = stage2
+        captureQueue.asyncAfter(deadline: .now() + 0.62, execute: stage2)
     }
 
     private func scheduleDeadPhysicalDisplayWatchdog(for displayID: UInt32) {

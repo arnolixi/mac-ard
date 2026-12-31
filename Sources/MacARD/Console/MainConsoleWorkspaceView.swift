@@ -73,14 +73,13 @@ public struct MainConsoleWorkspaceView: View {
         }
         .sheet(isPresented: $showingAddHostSheet) {
             AddManualServerSheet { alias, host, port, passcode, defaultRes, connectNow in
-                let peer = fleet.addManualHost(
+                if let peer = fleet.addManualHost(
                     alias: alias,
                     host: host,
                     port: port,
                     passcode: passcode,
                     preferredResolution: defaultRes
-                )
-                if connectNow {
+                ), connectNow {
                     peer.connect()
                     openRemoteSessionWindow(for: peer)
                 }

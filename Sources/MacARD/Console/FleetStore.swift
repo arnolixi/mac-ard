@@ -470,11 +470,13 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
+        tcp.enableFastOpen = true
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 10
 
         let params = NWParameters(tls: nil, tcp: tcp)
         params.includePeerToPeer = true
+        params.serviceClass = .interactiveVideo
 
         let conn = NWConnection(to: endpoint, using: params)
         self.connection = conn
@@ -502,7 +504,8 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func receiveLoopOnQueue(conn: NWConnection, passcode: String) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] content, _, isComplete, error in
+        // 1MB 大吞吐接收窗口，减少高清大帧跨内核态异步调度切分与拼包开销
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1024 * 1024) { [weak self] content, _, isComplete, error in
             guard let self, self.connection === conn else { return }
 
             if let data = content, !data.isEmpty {
@@ -563,13 +566,21 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         switch env {
         case let .helloChallenge(nonce, serverDeviceId, serverHostName, _):
             let myDeviceId = AppSettings.shared.deviceId
+            // 客户端硬性拦截连接本机自身（即使手动输入了本机的局域网 IP 也会立即阻断）
+            if serverDeviceId == myDeviceId {
+                DispatchQueue.main.async {
+                    self.userInitiatedDisconnect = true
+                    self.hasAuthenticatedOnce = false
+                }
+                teardownOnQueue(newState: .failed("已禁止连接本机自身"))
+                return
+            }
             let myHost = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
             let hmac = AuthCrypto.computeResponse(passcode: passcode, nonce: nonce, clientDeviceId: myDeviceId)
             sendControlOnQueue(.authResponse(clientDeviceId: myDeviceId, clientName: myHost, hmacHex: hmac))
 
-            let isSelf = (serverDeviceId == myDeviceId)
             DispatchQueue.main.async {
-                self.isLocalMachine = isSelf
+                self.isLocalMachine = false
                 if !serverHostName.isEmpty && self.manualHostPort != nil {
                     self.displayName = serverHostName
                 }
@@ -782,7 +793,7 @@ public final class FleetStore: ObservableObject {
         peers.first(where: { $0.id == id })
     }
 
-    /// 手动添加跨子网 / 远程公网 Mac 服务器
+    /// 手动添加跨子网 / 远程公网 Mac 服务器（自动拒绝 localhost / 127.0.0.1 回环地址）
     @discardableResult
     public func addManualHost(
         alias: String,
@@ -790,8 +801,12 @@ public final class FleetStore: ObservableObject {
         port: UInt16,
         passcode: String,
         preferredResolution: PreferredResolutionSpec? = nil
-    ) -> RemotePeerSession {
+    ) -> RemotePeerSession? {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmedHost.lowercased()
+        if lower == "127.0.0.1" || lower == "localhost" || lower == "::1" || lower == "0.0.0.0" {
+            return nil
+        }
         let cleanAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? trimmedHost : alias
         let peerId = "manual:\(trimmedHost):\(port)"
         let nwHost = NWEndpoint.Host(trimmedHost)
@@ -860,17 +875,22 @@ public final class FleetStore: ObservableObject {
                 hostTitle = name
             }
 
+            let isLocal = (deviceId == myDeviceId)
+            // 彻底过滤本机节点，不在发现列表或屏幕墙中显示自己
+            if isLocal {
+                continue
+            }
+
             let peerId = deviceId.isEmpty ? "bonjour:\(hostTitle)" : deviceId
             activeBonjourIds.insert(peerId)
 
-            let isLocal = (deviceId == myDeviceId)
-            let nameLabel = isLocal ? "\(hostTitle) (本机)" : hostTitle
+            let nameLabel = hostTitle
             let subParts = [chip, osVer].filter { !$0.isEmpty }
             let subtitle = subParts.isEmpty ? "局域网 Bonjour 自动发现" : subParts.joined(separator: " · ")
 
             if let existing = peers.first(where: { $0.id == peerId }) {
                 existing.isBonjourDiscovered = true
-                existing.isLocalMachine = isLocal
+                existing.isLocalMachine = false
                 existing.updateEndpoint(result.endpoint, name: nameLabel, sub: subtitle)
             } else {
                 let session = RemotePeerSession(
@@ -878,15 +898,20 @@ public final class FleetStore: ObservableObject {
                     displayName: nameLabel,
                     subtitle: subtitle,
                     endpoint: result.endpoint,
-                    isLocalMachine: isLocal,
+                    isLocalMachine: false,
                     isBonjourDiscovered: true
                 )
-                peers.insert(session, at: isLocal ? 0 : peers.count)
+                peers.append(session)
             }
         }
 
-        // 移除已下线的纯 Bonjour 节点（若正在连接则先断开）
+        // 移除已下线的纯 Bonjour 节点及任何历史本机节点
         peers.removeAll { peer in
+            if peer.isLocalMachine {
+                peer.disconnect()
+                selectedPeerIDs.remove(peer.id)
+                return true
+            }
             if peer.isBonjourDiscovered && peer.manualHostPort == nil && !activeBonjourIds.contains(peer.id) {
                 peer.disconnect()
                 selectedPeerIDs.remove(peer.id)

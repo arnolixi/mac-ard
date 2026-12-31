@@ -4,13 +4,17 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
-/// 针对 ≤ 5 Mbps 带宽深度调优的硬件实时视频编码器（首选 HEVC/H.265，自动回退 H.264）
+/// 高保真低延迟硬件视频编码器：
+/// - 远控模式默认启用 Apple Media Engine `HEVC Main 4:4:4` 全色度编码（彻底解决 4:2:0 彩色文字边缘发虚）
+/// - 显式绑定 sRGB / ITU-R BT.709 色彩空间，还原与原生「屏幕共享」一致的通透对比度与色彩
+/// - 支持「动静双态 · 静止画面无损精修帧 (Still-Frame Polish)」：运动停止瞬间补发高精度残差修补帧，5M 带宽也可获得原生级文字锐度
 public final class HardwareVideoEncoder {
     public var onEncodedPacket: ((VideoPacket) -> Void)?
 
     private let queue = DispatchQueue(label: "com.macard.video.encoder", qos: .userInteractive)
     private var session: VTCompressionSession?
     private var activeCodec: VideoCodecKind = .hevc
+    private var activeChroma444: Bool = true
     private var encodedWidth: Int = 0
     private var encodedHeight: Int = 0
     private var logicalWidth: UInt16 = 1920
@@ -38,7 +42,6 @@ public final class HardwareVideoEncoder {
         }
     }
 
-    /// 动态配置编码目标分辨率与 5M 限流码率（若分辨率未变则热更新码率，不中断编码流）
     public func configure(
         width: Int,
         height: Int,
@@ -60,16 +63,19 @@ public final class HardwareVideoEncoder {
             self.logicalHeight = UInt16(clamping: max(1, logicalHeight))
 
             let targetCodec: VideoCodecKind = preferHEVC ? .hevc : .h264
+            let want444 = preferHEVC && tier.usesChroma444
             let needsRebuild = (self.session == nil)
                 || (self.encodedWidth != evenW)
                 || (self.encodedHeight != evenH)
                 || (self.activeCodec != targetCodec)
+                || (self.activeChroma444 != want444)
 
             if needsRebuild {
                 self.rebuildSession(
                     width: evenW,
                     height: evenH,
                     preferHEVC: preferHEVC,
+                    useChroma444: want444,
                     averageBitrate: tier.targetAverageBitrate,
                     peakBytesPerSec: tier.peakBytesPerSecond,
                     fps: tier.maxFPS
@@ -84,53 +90,88 @@ public final class HardwareVideoEncoder {
         }
     }
 
-    /// 送入 ScreenCaptureKit 采集的零拷贝 NV12 PixelBuffer
+    /// 常规动态帧编码
     public func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
         queue.async { [weak self] in
-            guard let self, let session = self.session else { return }
+            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, isPolishPass: false)
+        }
+    }
 
-            var frameProps: CFDictionary?
-            if self.forceNextKeyFrame {
-                self.forceNextKeyFrame = false
-                frameProps = [
-                    kVTEncodeFrameOptionKey_ForceKeyFrame as String: kCFBooleanTrue!
-                ] as CFDictionary
-            }
-
-            var infoFlags = VTEncodeInfoFlags()
-            let status = VTCompressionSessionEncodeFrame(
-                session,
-                imageBuffer: pixelBuffer,
-                presentationTimeStamp: presentationTime,
-                duration: .invalid,
-                frameProperties: frameProps,
-                infoFlagsOut: &infoFlags
-            ) { [weak self] encodeStatus, _, sampleBuffer in
-                guard let self, encodeStatus == noErr, let sampleBuffer else { return }
-                self.handleEncodedSampleBuffer(sampleBuffer)
-            }
-
-            if status != noErr {
-                // 编码器会话被系统重置时下次重建
-                self.forceNextKeyFrame = true
-            }
+    /// 静止桌面无损精修帧：当画面刚停止运动 140ms 后调用，临时提升瞬时残差精度抹平运动模糊，随后恢复常规码率上限
+    public func encodeStillPolishFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
+        queue.async { [weak self] in
+            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, isPolishPass: true)
         }
     }
 
     // MARK: - Private Session Setup
 
+    private func encodeOnQueue(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, isPolishPass: Bool) {
+        guard let session = self.session else { return }
+
+        if isPolishPass {
+            // 临时放宽静态残差补偿质量与瞬时上限，让静止下来的文字一步收敛至接近无损清晰度
+            let boostAvg = min(28_000_000, max(currentAverageBitrate * 3, 10_000_000))
+            let boostPeak = min(4_000_000, max(currentPeakBytesPerSec * 2, 1_200_000))
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 0.96 as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: boostAvg as CFNumber)
+            VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_DataRateLimits,
+                value: [boostPeak as CFNumber, 1.0 as CFNumber] as CFArray
+            )
+        }
+
+        var frameProps: CFDictionary?
+        if self.forceNextKeyFrame {
+            self.forceNextKeyFrame = false
+            frameProps = [
+                kVTEncodeFrameOptionKey_ForceKeyFrame as String: kCFBooleanTrue!
+            ] as CFDictionary
+        }
+
+        var infoFlags = VTEncodeInfoFlags()
+        let status = VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: presentationTime,
+            duration: .invalid,
+            frameProperties: frameProps,
+            infoFlagsOut: &infoFlags
+        ) { [weak self] encodeStatus, _, sampleBuffer in
+            guard let self, encodeStatus == noErr, let sampleBuffer else { return }
+            self.handleEncodedSampleBuffer(sampleBuffer)
+        }
+
+        if isPolishPass {
+            // 精修帧送入硬件管线后立即恢复当前档位的严格码率约束
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 0.90 as CFNumber)
+            applyRateControlProperties(
+                averageBitrate: currentAverageBitrate,
+                peakBytesPerSec: currentPeakBytesPerSec,
+                fps: currentFPS
+            )
+        }
+
+        if status != noErr {
+            self.forceNextKeyFrame = true
+        }
+    }
+
     private func rebuildSession(
         width: Int,
         height: Int,
         preferHEVC: Bool,
+        useChroma444: Bool,
         averageBitrate: Int,
         peakBytesPerSec: Int,
         fps: Int
     ) {
         invalidateSessionSync()
 
+        // 注意：故意不开启 EnableLowLatencyRateControl（它会强制粗量化破坏桌面 UI 字体锐度）
+        // 仅保留硬件加速 + RealTime + 禁 B 帧，兼顾毫秒级零重排延迟与极致静态清晰度
         let encoderSpec: CFDictionary = [
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: kCFBooleanTrue!,
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: kCFBooleanTrue!
         ] as CFDictionary
 
@@ -175,17 +216,32 @@ public final class HardwareVideoEncoder {
         guard let session = newSession else { return }
         self.session = session
         self.activeCodec = chosenCodec
+        self.activeChroma444 = useChroma444 && (chosenCodec == .hevc)
         self.encodedWidth = width
         self.encodedHeight = height
         self.forceNextKeyFrame = true
 
-        // 零延迟实时硬件编码核心属性：禁用 B 帧重排、最小化缓冲深度
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 0.90 as CFNumber)
+
+        // 显式写入 sRGB / Rec.709 色彩空间，消除远程桌面偏灰偏暗问题
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCMFormatDescriptionColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCMFormatDescriptionTransferFunction_sRGB)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)
 
         if chosenCodec == .hevc {
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+            if useChroma444 {
+                let profile444 = "HEVC_Main444_AutoLevel" as CFString
+                let st444 = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profile444)
+                if st444 != noErr {
+                    self.activeChroma444 = false
+                    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+                }
+            } else {
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+            }
         } else {
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         }
@@ -205,7 +261,6 @@ public final class HardwareVideoEncoder {
             key: kVTCompressionPropertyKey_AverageBitRate,
             value: averageBitrate as CFNumber
         )
-        // 1 秒滑动窗口硬峰值限流，严守 5 Mbps 带宽不突发拥塞
         let limits: [CFNumber] = [peakBytesPerSec as CFNumber, 1.0 as CFNumber]
         VTSessionSetProperty(
             session,
@@ -217,16 +272,15 @@ public final class HardwareVideoEncoder {
             key: kVTCompressionPropertyKey_ExpectedFrameRate,
             value: self.currentFPS as CFNumber
         )
-        // 10 秒长 GOP：平时全发轻量增量 P 帧省流，新客户端或切换时按需触发 ForceKeyFrame
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            value: (self.currentFPS * 10) as CFNumber
+            value: (self.currentFPS * 12) as CFNumber
         )
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-            value: 10.0 as CFNumber
+            value: 12.0 as CFNumber
         )
     }
 

@@ -7,65 +7,91 @@ public enum ARDConstants {
     public static let maxAutoClipboardBytes = 1_500_000 // 1.5 MB 上限，保护 5Mbps 带宽
 }
 
-/// 专门针对 ≤ 5 Mbps 带宽精细调优的流媒体档位
+/// 针对 5 Mbps 窄带宽与局域网原生级无损画质双场景调优的 HEVC 4:4:4 流媒体档位
 public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Sendable {
     case idle          = "idle"
-    case wallPreview   = "wallPreview"   // 多机屏幕墙：300 kbps @ 5 fps
-    case ecoLowBW      = "ecoLowBW"      // 省流高清：1.3 Mbps @ 24 fps
-    case balanced5M    = "balanced5M"    // 5M 推荐均衡超清（默认）：2.6 Mbps @ 30 fps，峰值硬限 3.5 Mbps
-    case ultra5M       = "ultra5M"       // 5M 极限高刷超清：3.8 Mbps @ 60 fps，峰值硬限 4.5 Mbps
+    case wallPreview   = "wallPreview"   // 多机屏幕墙：300 kbps @ 5 fps (轻量 4:2:0)
+    case ecoLowBW      = "ecoLowBW"      // 省流 4:4:4：1.5 Mbps @ 24 fps
+    case balanced5M    = "balanced5M"    // 5M 推荐高清 4:4:4（默认）：3.2 Mbps @ 30 fps，峰值硬限 4.4 Mbps
+    case ultra5M       = "ultra5M"       // 5M 满血高刷 4:4:4：4.2 Mbps @ 60 fps，峰值硬限 4.8 Mbps
+    case lanReference  = "lanReference"  // 局域网原画无损 4:4:4：20 Mbps @ 60 fps（对标 macOS 原生屏幕共享）
 
     public var id: String { rawValue }
 
+    /// 用户在远控窗口可选的画质列表
+    public static let remoteSelectableTiers: [StreamQualityTier] = [
+        .ecoLowBW, .balanced5M, .ultra5M, .lanReference
+    ]
+
+    /// 是否属于受 ≤ 5 Mbps 总带宽约束的档位
+    public var is5MCappedTier: Bool {
+        self != .lanReference
+    }
+
+    /// 是否启用 HEVC Main 4:4:4 全色度无损边缘编码（彻底消除彩色文字边缘发虚）
+    public var usesChroma444: Bool {
+        switch self {
+        case .idle, .wallPreview:
+            return false
+        case .ecoLowBW, .balanced5M, .ultra5M, .lanReference:
+            return true
+        }
+    }
+
     public var displayName: String {
         switch self {
-        case .idle:        return "待机 (0 bps)"
-        case .wallPreview: return "屏幕墙缩略图 (300 kbps)"
-        case .ecoLowBW:    return "省流高清 (1.3 Mbps / 24fps)"
-        case .balanced5M:  return "5M 均衡超清 (2.6 Mbps / 30fps)"
-        case .ultra5M:     return "5M 满血高刷 (3.8 Mbps / 60fps)"
+        case .idle:         return "待机 (0 bps)"
+        case .wallPreview:  return "屏幕墙缩略图 (300 kbps)"
+        case .ecoLowBW:     return "5M 省流 4:4:4 (1.5 Mbps / 24fps)"
+        case .balanced5M:   return "5M 高清 4:4:4 (3.2 Mbps · 静止精修)"
+        case .ultra5M:      return "5M 极清 4:4:4 (4.2 Mbps / 60fps)"
+        case .lanReference: return "原画无损 4:4:4 (20 Mbps / 60fps · 原生级)"
         }
     }
 
     public var targetAverageBitrate: Int {
         switch self {
-        case .idle:        return 0
-        case .wallPreview: return 300_000
-        case .ecoLowBW:    return 1_300_000
-        case .balanced5M:  return 2_600_000
-        case .ultra5M:     return 3_800_000
+        case .idle:         return 0
+        case .wallPreview:  return 300_000
+        case .ecoLowBW:     return 1_500_000
+        case .balanced5M:   return 3_200_000
+        case .ultra5M:      return 4_200_000
+        case .lanReference: return 20_000_000
         }
     }
 
-    /// 1 秒滑动窗口硬性峰值字节上限（防止画面突发变化冲破 5 Mbps 带宽导致排队卡顿）
+    /// 1 秒滑动窗口硬性峰值字节上限
     public var peakBytesPerSecond: Int {
         switch self {
-        case .idle:        return 0
-        case .wallPreview: return 450_000 / 8
-        case .ecoLowBW:    return 1_800_000 / 8
-        case .balanced5M:  return 3_500_000 / 8
-        case .ultra5M:     return 4_500_000 / 8
+        case .idle:         return 0
+        case .wallPreview:  return 450_000 / 8
+        case .ecoLowBW:     return 2_100_000 / 8
+        case .balanced5M:   return 4_400_000 / 8
+        case .ultra5M:      return 4_850_000 / 8
+        case .lanReference: return 32_000_000 / 8
         }
     }
 
     public var maxFPS: Int {
         switch self {
-        case .idle:        return 0
-        case .wallPreview: return 5
-        case .ecoLowBW:    return 24
-        case .balanced5M:  return 30
-        case .ultra5M:     return 60
+        case .idle:         return 0
+        case .wallPreview:  return 5
+        case .ecoLowBW:     return 24
+        case .balanced5M:   return 30
+        case .ultra5M:      return 60
+        case .lanReference: return 60
         }
     }
 
-    /// 该档位允许的最大编码长边像素上限（还会结合控制端实际窗口像素尺寸进一步按需缩小省流）
+    /// 该档位允许的最大编码长边像素上限（保持 Retina 2x 原生锐度）
     public var maxLongEdgePixels: Int {
         switch self {
-        case .idle:        return 0
-        case .wallPreview: return 800
-        case .ecoLowBW:    return 1920
-        case .balanced5M:  return 2880 // 完美覆盖 2K HiDPI / 1440p 高清锐利文字
-        case .ultra5M:     return 3840
+        case .idle:         return 0
+        case .wallPreview:  return 800
+        case .ecoLowBW:     return 2560
+        case .balanced5M:   return 3840
+        case .ultra5M:      return 5120
+        case .lanReference: return 5120
         }
     }
 }
@@ -238,6 +264,8 @@ public struct SystemTelemetry: Codable, Equatable, Sendable {
     public let screenRecordingGranted: Bool
     public let accessibilityGranted: Bool
     public let curtainModeActive: Bool
+    public let virtualDisplayActive: Bool
+    public let virtualDisplayID: UInt32?
     public let activeControllerCount: Int
     public let displays: [RemoteDisplayDescriptor]
 
@@ -253,6 +281,8 @@ public struct SystemTelemetry: Codable, Equatable, Sendable {
         screenRecordingGranted: Bool,
         accessibilityGranted: Bool,
         curtainModeActive: Bool,
+        virtualDisplayActive: Bool = false,
+        virtualDisplayID: UInt32? = nil,
         activeControllerCount: Int,
         displays: [RemoteDisplayDescriptor]
     ) {
@@ -267,6 +297,8 @@ public struct SystemTelemetry: Codable, Equatable, Sendable {
         self.screenRecordingGranted = screenRecordingGranted
         self.accessibilityGranted = accessibilityGranted
         self.curtainModeActive = curtainModeActive
+        self.virtualDisplayActive = virtualDisplayActive
+        self.virtualDisplayID = virtualDisplayID
         self.activeControllerCount = activeControllerCount
         self.displays = displays
     }
@@ -359,7 +391,7 @@ public struct ShellCommandResponse: Codable, Equatable, Sendable {
     }
 }
 
-/// ARD 经典远程管控指令（窗帘隐私模式、管理员弹窗、点亮/关闭屏幕、锁屏）
+/// ARD 经典远程管控指令（虚拟显示屏、窗帘隐私模式、管理员弹窗、点亮/关闭屏幕、锁屏）
 public enum AdminActionKind: String, Codable, Sendable {
     case wakeDisplay
     case sleepDisplay
@@ -367,6 +399,9 @@ public enum AdminActionKind: String, Codable, Sendable {
     case enableCurtain
     case disableCurtain
     case showMessage
+    case enableVirtualDisplayMain
+    case enableVirtualDisplayExtended
+    case disableVirtualDisplay
 }
 
 public struct AdminActionRequest: Codable, Equatable, Sendable {

@@ -13,7 +13,7 @@ public final class AppSettings: ObservableObject {
         static let listenPort = "macard.listenPort"
         static let clipboardSyncEnabled = "macard.clipboardSyncEnabled"
         static let defaultQualityTier = "macard.defaultQualityTier"
-        static let adaptiveResolutionEnabled = "macard.adaptiveResolutionEnabled"
+        static let adaptiveResolutionEnabled = "macard.downscaleToViewport"
         static let preferHEVC = "macard.preferHEVC"
         static let globalDefaultResolution = "macard.globalDefaultResolution"
         static let perHostResolutionPrefix = "macard.hostDefaultRes."
@@ -97,8 +97,9 @@ public final class AppSettings: ObservableObject {
             self.defaultQualityTier = .balanced5M
         }
 
+        // 默认关闭非整数窗口下采样，确保 Retina 文字点对点锐利渲染（弱网时用户可手动开启）
         if defaults.object(forKey: Keys.adaptiveResolutionEnabled) == nil {
-            defaults.set(true, forKey: Keys.adaptiveResolutionEnabled)
+            defaults.set(false, forKey: Keys.adaptiveResolutionEnabled)
         }
         self.adaptiveResolutionEnabled = defaults.bool(forKey: Keys.adaptiveResolutionEnabled)
 

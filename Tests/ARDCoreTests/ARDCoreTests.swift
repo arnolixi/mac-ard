@@ -92,18 +92,23 @@ final class ARDCoreTests: XCTestCase {
     }
 
     func testBandwidthTiersStrictlyStayUnder5MbpsCeiling() {
-        for tier in StreamQualityTier.allCases {
+        for tier in StreamQualityTier.allCases where tier.is5MCappedTier {
             XCTAssertLessThanOrEqual(
                 tier.targetAverageBitrate,
-                4_000_000,
-                "\(tier.rawValue) 平均码率必须预留充足余量低于 5 Mbps"
+                4_300_000,
+                "\(tier.rawValue) 5M 档位平均码率必须预留余量低于 5 Mbps"
             )
             XCTAssertLessThanOrEqual(
                 tier.peakBytesPerSecond * 8,
-                4_500_000,
-                "\(tier.rawValue) 1秒突发硬峰值必须严守 <= 4.5 Mbps 红线"
+                4_900_000,
+                "\(tier.rawValue) 5M 档位 1秒突发硬峰值必须严守 < 5 Mbps 红线"
             )
         }
+        // 验证远控四档全部启用了 HEVC 4:4:4 全色度编码，且局域网原画档位支持高码率
+        for tier in StreamQualityTier.remoteSelectableTiers {
+            XCTAssertTrue(tier.usesChroma444)
+        }
+        XCTAssertEqual(StreamQualityTier.lanReference.targetAverageBitrate, 20_000_000)
     }
 
     func testHiDPIDisplayAndClipboardControlEnvelopes() throws {

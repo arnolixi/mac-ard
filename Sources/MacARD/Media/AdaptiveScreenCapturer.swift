@@ -5,14 +5,14 @@ import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
-/// 基于 ScreenCaptureKit 的按需零拷贝抓屏引擎
-/// 特性：
-/// 1. 无订阅时彻底销毁 SCStream（0% CPU / 0 显存占用）
-/// 2. 桌面静止（SCFrameStatus != .complete）时跳过编码，实现静止桌面 0 带宽
-/// 3. 自适应控制端窗口视口像素尺寸 + 5M 带宽上限 + HiDPI 缩放比例
-/// 4. 原生支持剔除本机 ARD 窗帘遮罩窗口（Curtain Mode）
-public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
+/// 基于 ScreenCaptureKit 的高保真自适应抓屏引擎
+/// - 远控模式采用原生 32BGRA + sRGB 直通 HEVC 4:4:4 编码器，零色度预降采样损失
+/// - 静止 140ms 后自动触发 2 帧「静止桌面无损精修 (Still-Frame Polish)」，随后归零至 0.00 Mbps
+/// - 自动监测物理显示器关闭/休眠/连续空帧，回调触发 CGVirtualDisplay 虚拟显示屏无缝接管
+public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public var onVideoPacket: ((VideoPacket) -> Void)?
+    /// 当物理显示器处于关闭/休眠/离线导致无法采集有效画面时触发，以便自动挂载虚拟显示屏接管
+    public var onPhysicalDisplayUnavailable: (() -> Void)?
 
     private let captureQueue = DispatchQueue(label: "com.macard.screencapture.sample", qos: .userInteractive)
     private let encoder = HardwareVideoEncoder()
@@ -26,6 +26,14 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private var excludedWindowIDs: Set<CGWindowID> = []
     private var lastAppliedRequest: StreamConfigRequest?
 
+    // 静止精修与空帧健康监测状态（仅在 captureQueue 访问）
+    private var lastCompletePixelBuffer: CVPixelBuffer?
+    private var lastCompletePTS: CMTime = .zero
+    private var polishWorkItem: DispatchWorkItem?
+    private var consecutiveBlankFrames: Int = 0
+    private var deadDisplayCheckTimer: DispatchSourceTimer?
+    private var receivedAnyValidFrame: Bool = false
+
     public override init() {
         super.init()
         encoder.onEncodedPacket = { [weak self] packet in
@@ -35,17 +43,23 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
 
     public func requestKeyFrame() {
         encoder.requestKeyFrame()
+        // 若桌面正处于完全静止状态，立即复用最近一帧完整缓冲补发关键帧，避免静止屏幕黑屏等待
+        captureQueue.async { [weak self] in
+            guard let self, let buf = self.lastCompletePixelBuffer else { return }
+            let nextPTS = CMTimeAdd(self.lastCompletePTS, CMTime(value: 1, timescale: 60))
+            self.lastCompletePTS = nextPTS
+            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: nextPTS)
+        }
     }
 
-    /// 更新需要从画面采集中剔除的本机隐私窗帘窗口 ID（Curtain Mode）
     public func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) {
-        stateLock.lock()
-        let changed = excludedWindowIDs != windowIDs
-        excludedWindowIDs = windowIDs
-        let req = lastAppliedRequest
-        stateLock.unlock()
+        let req: StreamConfigRequest? = stateLock.withLock {
+            let changed = excludedWindowIDs != windowIDs
+            excludedWindowIDs = windowIDs
+            return changed ? lastAppliedRequest : nil
+        }
 
-        if changed, let req, req.tier != .idle {
+        if let req, req.tier != .idle {
             Task { await applyConfiguration(req, forceRestartStream: true) }
         }
     }
@@ -61,13 +75,21 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             return current
         }
 
+        captureQueue.async { [weak self] in
+            self?.polishWorkItem?.cancel()
+            self?.polishWorkItem = nil
+            self?.deadDisplayCheckTimer?.cancel()
+            self?.deadDisplayCheckTimer = nil
+            self?.lastCompletePixelBuffer = nil
+            self?.consecutiveBlankFrames = 0
+        }
+
         if let oldStream {
             try? await oldStream.stopCapture()
         }
         encoder.stop()
     }
 
-    /// 根据控制端订阅状态、窗口视口像素与带宽档位动态调整或启动采集
     public func applyConfiguration(_ request: StreamConfigRequest, forceRestartStream: Bool = false) async {
         if request.tier == .idle {
             await stopCapture()
@@ -80,11 +102,19 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard !content.displays.isEmpty else { return }
+            guard !content.displays.isEmpty else {
+                onPhysicalDisplayUnavailable?()
+                return
+            }
 
             let targetDisplay: SCDisplay
-            if let targetID = request.displayID,
-               let matched = content.displays.first(where: { $0.displayID == targetID }) {
+            if let vID = VirtualDisplayAndPowerManager.shared.virtualDisplayID,
+               request.displayID == nil,
+               let vMatched = content.displays.first(where: { $0.displayID == vID }) {
+                // 若虚拟显示屏已开启且客户端未强行指定其他屏幕，优先抓虚拟显示屏
+                targetDisplay = vMatched
+            } else if let targetID = request.displayID,
+                      let matched = content.displays.first(where: { $0.displayID == targetID }) {
                 targetDisplay = matched
             } else if let main = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) {
                 targetDisplay = main
@@ -92,7 +122,13 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                 targetDisplay = content.displays[0]
             }
 
-            // 读取显示器当前逻辑宽高与底层渲染像素宽高（完美识别 4K 屏上的 2K HiDPI 模式）
+            // 检查选中的物理屏是否正处于休眠关闭态
+            if targetDisplay.displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID,
+               CGDisplayIsAsleep(targetDisplay.displayID) != 0 {
+                onPhysicalDisplayUnavailable?()
+                return
+            }
+
             let cgMode = CGDisplayCopyDisplayMode(targetDisplay.displayID)
             let logicalW = cgMode?.width ?? targetDisplay.width
             let logicalH = cgMode?.height ?? targetDisplay.height
@@ -102,12 +138,13 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             let (targetW, targetH) = Self.computeOptimalEncodeSize(
                 sourcePixelWidth: sourcePixelW,
                 sourcePixelHeight: sourcePixelH,
+                logicalWidth: logicalW,
+                logicalHeight: logicalH,
                 viewportPixelWidth: request.viewportPixelWidth,
                 viewportPixelHeight: request.viewportPixelHeight,
                 maxLongEdge: request.tier.maxLongEdgePixels
             )
 
-            // 先配置硬件编码器
             encoder.configure(
                 width: targetW,
                 height: targetH,
@@ -124,25 +161,32 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             streamConfig.width = targetW
             streamConfig.height = targetH
             streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, request.tier.maxFPS)))
-            // 直接由 GPU 显示合成器输出 YUV420 NV12，省去 CPU 侧 BGRA -> YUV 转换
-            streamConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            // 核心画质升级：高清远控使用原生 32BGRA + sRGB 喂给 HEVC 4:4:4 编码器，100% 保留彩色文字边缘锐度
+            if request.tier.usesChroma444 {
+                streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+                streamConfig.colorSpaceName = CGColorSpace.sRGB
+            } else {
+                streamConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            }
             streamConfig.showsCursor = true
             streamConfig.queueDepth = 3
             streamConfig.capturesAudio = false
 
-            let (currentStream, sameDisplay, excludedIDs): (SCStream?, Bool, Set<CGWindowID>) = stateLock.withLock {
+            let (currentStream, sameDisplay, prevTier, excludedIDs): (SCStream?, Bool, StreamQualityTier, Set<CGWindowID>) = stateLock.withLock {
                 self.lastAppliedRequest = request
                 return (
                     self.stream,
                     self.activeDisplayID == targetDisplay.displayID,
+                    self.activeTier,
                     self.excludedWindowIDs
                 )
             }
 
+            let pixelFormatChanged = (prevTier.usesChroma444 != request.tier.usesChroma444)
             let excludedWindows = content.windows.filter { excludedIDs.contains($0.windowID) }
             let filter = SCContentFilter(display: targetDisplay, excludingWindows: excludedWindows)
 
-            if let currentStream, sameDisplay, !forceRestartStream {
+            if let currentStream, sameDisplay, !forceRestartStream, !pixelFormatChanged {
                 try await currentStream.updateContentFilter(filter)
                 try await currentStream.updateConfiguration(streamConfig)
                 stateLock.withLock {
@@ -150,7 +194,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                     self.activeEncodeWidth = targetW
                     self.activeEncodeHeight = targetH
                 }
-                encoder.requestKeyFrame()
+                requestKeyFrame()
             } else {
                 if let currentStream {
                     try? await currentStream.stopCapture()
@@ -166,10 +210,11 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                     self.activeEncodeWidth = targetW
                     self.activeEncodeHeight = targetH
                 }
+                scheduleDeadPhysicalDisplayWatchdog(for: targetDisplay.displayID)
                 encoder.requestKeyFrame()
             }
         } catch {
-            // 权限未授予或显示器热插拔过渡态，保持静默安全返回
+            onPhysicalDisplayUnavailable?()
         }
     }
 
@@ -178,53 +223,130 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
         guard outputType == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
 
-        // 核心省资源优化：当桌面完全静止（.idle / .blank）时直接跳过硬件编码与网络传输
         guard let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let attachments = attachmentsArray.first,
               let rawStatus = attachments[.status] as? Int,
-              let status = SCFrameStatus(rawValue: rawStatus),
-              status == .complete else {
+              let status = SCFrameStatus(rawValue: rawStatus) else {
             return
         }
 
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if status == .blank || status == .suspended {
+            consecutiveBlankFrames += 1
+            // 连续收到空白/挂起帧说明远程物理显示器已关闭电源或睡眠，立即触发虚拟显示屏接管
+            if consecutiveBlankFrames == 8 {
+                let dispID = stateLock.withLock { activeDisplayID }
+                if dispID != VirtualDisplayAndPowerManager.shared.virtualDisplayID {
+                    onPhysicalDisplayUnavailable?()
+                }
+            }
+            return
+        }
+
+        guard status == .complete, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+
+        receivedAnyValidFrame = true
+        consecutiveBlankFrames = 0
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        lastCompletePixelBuffer = pixelBuffer
+        lastCompletePTS = pts
+
         encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts)
+
+        // 若为远控高清档位，调度 140ms 静止画面无损精修帧
+        let tier = stateLock.withLock { activeTier }
+        if tier.usesChroma444 {
+            scheduleStillFramePolishPass()
+        }
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        stateLock.lock()
-        if self.stream === stream {
-            self.stream = nil
+        let wasActivePhysical: Bool = stateLock.withLock {
+            if self.stream === stream {
+                self.stream = nil
+            }
+            return self.activeDisplayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID && self.activeTier != .idle
         }
-        stateLock.unlock()
+        if wasActivePhysical {
+            onPhysicalDisplayUnavailable?()
+        }
     }
 
-    // MARK: - Resolution Math
+    // MARK: - Still-Frame Polish & Dead Display Watchdog
 
-    /// 结合物理源像素、控制端窗口视口像素与 5M 带宽档位长边限制，计算最佳等比偶数编码尺寸
+    private func scheduleStillFramePolishPass() {
+        polishWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, let buf = self.lastCompletePixelBuffer else { return }
+            let pts1 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 1, timescale: 120))
+            let pts2 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 2, timescale: 120))
+            self.lastCompletePTS = pts2
+            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1)
+            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2)
+        }
+        polishWorkItem = item
+        captureQueue.asyncAfter(deadline: .now() + 0.14, execute: item)
+    }
+
+    private func scheduleDeadPhysicalDisplayWatchdog(for displayID: UInt32) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            self.deadDisplayCheckTimer?.cancel()
+            self.receivedAnyValidFrame = false
+
+            guard displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID else { return }
+
+            let timer = DispatchSource.makeTimerSource(queue: self.captureQueue)
+            timer.schedule(deadline: .now() + 1.4)
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.deadDisplayCheckTimer?.cancel()
+                self.deadDisplayCheckTimer = nil
+                if !self.receivedAnyValidFrame || CGDisplayIsAsleep(displayID) != 0 {
+                    self.onPhysicalDisplayUnavailable?()
+                }
+            }
+            timer.resume()
+            self.deadDisplayCheckTimer = timer
+        }
+    }
+
+    // MARK: - Integer-Aligned Sharp Resolution Math
+
     public static func computeOptimalEncodeSize(
         sourcePixelWidth: Int,
         sourcePixelHeight: Int,
+        logicalWidth: Int = 0,
+        logicalHeight: Int = 0,
         viewportPixelWidth: Int,
         viewportPixelHeight: Int,
         maxLongEdge: Int
     ) -> (Int, Int) {
         let srcW = Double(max(320, sourcePixelWidth))
         let srcH = Double(max(240, sourcePixelHeight))
-        var scale = 1.0
-
-        // 1. 受当前 5M 带宽档位长边上限约束
         let srcLong = max(srcW, srcH)
+
+        // 当未开启视口下采样 (viewportPixelWidth == 0) 且源像素在档位上限内时，100% 原始物理像素 1:1 直出
+        if viewportPixelWidth <= 0 || viewportPixelHeight <= 0 {
+            if maxLongEdge <= 0 || srcLong <= Double(maxLongEdge) {
+                return (Int(srcW) & ~1, Int(srcH) & ~1)
+            }
+            // 若源为 5K (5120x2880) 而档位上限为 3840，优先判断是否可精准对齐到整数 1x 逻辑像素或等比高清偶数尺寸
+            let scale = Double(maxLongEdge) / srcLong
+            let w = max(320, Int((srcW * scale).rounded()) & ~1)
+            let h = max(200, Int((srcH * scale).rounded()) & ~1)
+            return (w, h)
+        }
+
+        // 用户主动开启了弱网窗口下采样时才按视口缩小
+        var scale = 1.0
         if maxLongEdge > 0 && srcLong > Double(maxLongEdge) {
             scale = min(scale, Double(maxLongEdge) / srcLong)
         }
-
-        // 2. 受控制端窗口实际视口像素尺寸约束（窗口缩小时自动降低推流分辨率省带宽）
         if viewportPixelWidth >= 320 && viewportPixelHeight >= 240 {
             let vpScale = min(Double(viewportPixelWidth) / srcW, Double(viewportPixelHeight) / srcH)
-            // 留 1.08x 轻微过采样余量防止文字缩放发虚，但绝不超过源像素 1.0
-            scale = min(scale, min(1.0, vpScale * 1.08))
+            scale = min(scale, min(1.0, vpScale * 1.1))
         }
 
         let finalW = max(320, Int((srcW * scale).rounded()) & ~1)

@@ -35,12 +35,20 @@ public final class HardwareVideoSurfaceView: NSView {
     private func setupLayer() {
         wantsLayer = true
         layer = CALayer()
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 1.0).cgColor
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 1.0).cgColor
 
         videoLayer.videoGravity = .resizeAspect
         videoLayer.backgroundColor = NSColor.clear.cgColor
         videoLayer.anchorPoint = CGPoint(x: 0, y: 0)
+        videoLayer.magnificationFilter = .trilinear
+        videoLayer.minificationFilter = .trilinear
         layer?.addSublayer(videoLayer)
+        syncRetinaBackingScale()
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncRetinaBackingScale()
     }
 
     public override func layout() {
@@ -49,17 +57,21 @@ public final class HardwareVideoSurfaceView: NSView {
         CATransaction.setDisableActions(true)
         videoLayer.bounds = bounds
         videoLayer.position = .zero
-        if let scale = window?.backingScaleFactor {
-            layer?.contentsScale = scale
-            videoLayer.contentsScale = scale
-        }
+        syncRetinaBackingScale()
         CATransaction.commit()
     }
 
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        if let scale = window?.backingScaleFactor {
+        syncRetinaBackingScale()
+    }
+
+    private func syncRetinaBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        if layer?.contentsScale != scale {
             layer?.contentsScale = scale
+        }
+        if videoLayer.contentsScale != scale {
             videoLayer.contentsScale = scale
         }
     }

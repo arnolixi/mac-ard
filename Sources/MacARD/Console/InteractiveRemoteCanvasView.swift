@@ -1,26 +1,39 @@
 import AppKit
 import ARDCore
+import Carbon
 import Foundation
 import SwiftUI
 
 /// 交互式高精度远程桌面画布：
-/// - 零拷贝 GPU 硬件渲染 (HardwareVideoSurfaceView)
-/// - 精准归一化键鼠事件捕获 + 60Hz 移动微节流省带宽
-/// - 监听画布物理像素尺寸变化驱动远程自适应分辨率
-/// - 原生支持拖拽 Finder 文件到画面上直接投递
+/// - 零拷贝 GPU 硬件渲染 (支持等比适应与全屏零空地铺满模式)
+/// - 基于 Carbon PushSymbolicHotKeyMode 自动在远控窗口聚焦时挂起本地系统热键拦截，让 Control + 方向键 100% 透传切换远程桌面
+/// - 全屏顶部边缘鼠标移动感应，驱动自动隐藏悬浮工具栏
 public final class InteractiveRemoteCanvasNSView: NSView {
     public let surfaceView = HardwareVideoSurfaceView()
 
-    public var isControlEnabled: Bool = false
+    public var isControlEnabled: Bool = false {
+        didSet { updateSymbolicHotKeyPassthrough() }
+    }
+    public var isLocalLoopback: Bool = false {
+        didSet { updateSymbolicHotKeyPassthrough() }
+    }
+    public var scalingMode: CanvasScalingMode = .aspectFit {
+        didSet { surfaceView.scalingMode = scalingMode }
+    }
+
     public var onInputPacket: ((InputPacket) -> Void)?
     public var onViewportPixelsChanged: ((CGSize) -> Void)?
     public var onRemoteLogicalSizeChanged: ((CGSize) -> Void)?
     public var onEscapeReleaseShortcut: (() -> Void)?
     public var onDroppedFileURLs: (([URL]) -> Void)?
+    public var onTopEdgeHoverChanged: ((Bool) -> Void)?
 
     private var trackingArea: NSTrackingArea?
     private var lastMoveSentTime: TimeInterval = 0
     private var lastReportedPixels: CGSize = .zero
+    private var isNearTopEdge = false
+    private var symbolicHotKeyToken: UnsafeMutableRawPointer?
+    private var windowObservers: [NSObjectProtocol] = []
 
     public override var acceptsFirstResponder: Bool { true }
 
@@ -32,6 +45,11 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     public required init?(coder: NSCoder) {
         super.init(coder: coder)
         setup()
+    }
+
+    deinit {
+        releaseSymbolicHotKeyPassthrough()
+        removeWindowObservers()
     }
 
     private func setup() {
@@ -53,11 +71,24 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         reportViewportPixelsIfNeeded()
     }
 
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            releaseSymbolicHotKeyPassthrough()
+            removeWindowObservers()
+        }
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        window?.acceptsMouseMovedEvents = true
-        window?.makeFirstResponder(self)
+        removeWindowObservers()
+        if let win = window {
+            win.acceptsMouseMovedEvents = true
+            win.makeFirstResponder(self)
+            installWindowObservers(for: win)
+        }
         reportViewportPixelsIfNeeded()
+        updateSymbolicHotKeyPassthrough()
     }
 
     public override func viewDidChangeBackingProperties() {
@@ -72,12 +103,60 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
         addTrackingArea(area)
         trackingArea = area
+    }
+
+    // MARK: - Carbon Symbolic HotKey Passthrough (Control + Arrow Keys)
+
+    private func installWindowObservers(for win: NSWindow) {
+        let nc = NotificationCenter.default
+        windowObservers.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main) { [weak self] _ in
+            self?.updateSymbolicHotKeyPassthrough()
+        })
+        windowObservers.append(nc.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) { [weak self] _ in
+            self?.releaseSymbolicHotKeyPassthrough()
+        })
+        windowObservers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.updateSymbolicHotKeyPassthrough()
+        })
+        windowObservers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.releaseSymbolicHotKeyPassthrough()
+        })
+    }
+
+    private func removeWindowObservers() {
+        let nc = NotificationCenter.default
+        for obs in windowObservers {
+            nc.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+    }
+
+    private func updateSymbolicHotKeyPassthrough() {
+        let shouldCaptureSystemHotKeys = isControlEnabled
+            && !isLocalLoopback
+            && (window?.isKeyWindow == true)
+            && NSApp.isActive
+
+        if shouldCaptureSystemHotKeys {
+            if symbolicHotKeyToken == nil {
+                symbolicHotKeyToken = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
+            }
+        } else {
+            releaseSymbolicHotKeyPassthrough()
+        }
+    }
+
+    private func releaseSymbolicHotKeyPassthrough() {
+        if let token = symbolicHotKeyToken {
+            PopSymbolicHotKeyMode(token)
+            symbolicHotKeyToken = nil
+        }
     }
 
     private func reportViewportPixelsIfNeeded() {
@@ -92,14 +171,24 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         }
     }
 
-    // MARK: - Mouse Capture
+    // MARK: - Mouse Capture & Fullscreen Top-Edge HUD Detection
 
     public override func mouseMoved(with event: NSEvent) {
+        let pt = surfaceView.convert(event.locationInWindow, from: nil)
+
+        // 全屏顶部自动隐藏悬浮控制条检测（NSView 左下角为 0,0，顶部为 bounds.height）
+        let distanceFromTop = bounds.height - pt.y
+        if !isNearTopEdge && distanceFromTop >= -4 && distanceFromTop <= 8 {
+            isNearTopEdge = true
+            onTopEdgeHoverChanged?(true)
+        } else if isNearTopEdge && distanceFromTop > 68 {
+            isNearTopEdge = false
+            onTopEdgeHoverChanged?(false)
+        }
+
         guard isControlEnabled else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        // 限制纯移动事件最高 ~75 Hz，丝滑跟手的同时杜绝高回报率电竞鼠标打爆上行小包
-        guard now - lastMoveSentTime >= 0.013 else { return }
-        let pt = surfaceView.convert(event.locationInWindow, from: nil)
+        guard now - lastMoveSentTime >= 0.012 else { return }
         guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: false) else { return }
         lastMoveSentTime = now
         onInputPacket?(InputPacket(
@@ -112,6 +201,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
 
     public override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        updateSymbolicHotKeyPassthrough()
         sendMouseEvent(event, kind: .leftMouseDown, clamp: false)
     }
 
@@ -121,13 +211,14 @@ public final class InteractiveRemoteCanvasNSView: NSView {
 
     public override func mouseDragged(with event: NSEvent) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastMoveSentTime >= 0.012 else { return }
+        guard now - lastMoveSentTime >= 0.010 else { return }
         lastMoveSentTime = now
         sendMouseEvent(event, kind: .leftMouseDrag, clamp: true)
     }
 
     public override func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        updateSymbolicHotKeyPassthrough()
         sendMouseEvent(event, kind: .rightMouseDown, clamp: false)
     }
 
@@ -137,7 +228,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
 
     public override func rightMouseDragged(with event: NSEvent) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastMoveSentTime >= 0.012 else { return }
+        guard now - lastMoveSentTime >= 0.010 else { return }
         lastMoveSentTime = now
         sendMouseEvent(event, kind: .rightMouseDrag, clamp: true)
     }
@@ -155,7 +246,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         let pt = surfaceView.convert(event.locationInWindow, from: nil)
         guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: false) else { return }
 
-        let multiplier: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
+        let multiplier: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 14.0
         let dx = Float(event.scrollingDeltaX * multiplier)
         let dy = Float(event.scrollingDeltaY * multiplier)
         guard abs(dx) >= 0.5 || abs(dy) >= 0.5 else { return }
@@ -183,19 +274,19 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         ))
     }
 
-    // MARK: - Keyboard Capture
+    // MARK: - Keyboard Capture (Full System Shortcut Forwarding)
 
     public override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         // 紧急释放控制热键：Ctrl + Option + Cmd + Esc (keyCode 53)
         if flags.contains([.control, .option, .command]) && event.keyCode == 53 {
+            releaseSymbolicHotKeyPassthrough()
             onEscapeReleaseShortcut?()
             return
         }
 
         guard isControlEnabled else { return }
 
-        // 当用户在远控窗口按下 Cmd+V (keyCode 9) 时，先确保本机刚复制的内容立刻推送到远端
         if flags.contains(.command) && event.keyCode == 9 {
             ClipboardSyncEngine.shared.triggerImmediateCheck()
         }
@@ -226,21 +317,42 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let cleanFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        // 优先保留本地紧急释放热键 Ctrl + Option + Cmd + Esc
+        if cleanFlags.contains([.control, .option, .command]) && event.keyCode == 53 {
+            releaseSymbolicHotKeyPassthrough()
+            onEscapeReleaseShortcut?()
+            return true
+        }
+
+        // 保留本地退出 MacARD (Cmd+Q, keyCode 12) 与本地窗口全屏切换 (Ctrl+Cmd+F, keyCode 3)
+        if cleanFlags == .command && event.keyCode == 12 {
+            return super.performKeyEquivalent(with: event)
+        }
+        if cleanFlags == [.control, .command] && event.keyCode == 3 {
+            return super.performKeyEquivalent(with: event)
+        }
+
         guard isControlEnabled, window?.firstResponder === self else {
             return super.performKeyEquivalent(with: event)
         }
-        // 将 Cmd+C / Cmd+V / Cmd+A / Cmd+Z / Cmd+W(除关闭窗口外常见编辑快捷键) 透传给远程桌面
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags == .command {
-            let passthroughKeys: Set<UInt16> = [0, 6, 7, 8, 9, 13, 15, 17, 31, 35, 45] // A,Z,X,C,V,W,R,T,O,P,N
-            if passthroughKeys.contains(event.keyCode) {
-                keyDown(with: event)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                    self?.keyUp(with: event)
-                }
-                return true
+
+        // 透传所有带 Control / Option / Command 的组合键（包括 Control + 左右上下方向键切换远程桌面空间！）
+        if !cleanFlags.intersection([.control, .option, .command]).isEmpty {
+            if cleanFlags.contains(.command) && event.keyCode == 9 {
+                ClipboardSyncEngine.shared.triggerImmediateCheck()
             }
+            let mods = cgModifiers(from: event.modifierFlags)
+            onInputPacket?(InputPacket(kind: .keyDown, keyCode: event.keyCode, modifiers: mods))
+            // 对于被 performKeyEquivalent 拦截的系统等效键，确保若 AppKit 未配对派发 keyUp 时在 35ms 后安全释放按键防粘连
+            let code = event.keyCode
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+                self?.onInputPacket?(InputPacket(kind: .keyUp, keyCode: code, modifiers: mods))
+            }
+            return true
         }
+
         return super.performKeyEquivalent(with: event)
     }
 
@@ -267,6 +379,9 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         if flags.contains(.control) { cg.insert(.maskControl) }
         if flags.contains(.option) { cg.insert(.maskAlternate) }
         if flags.contains(.command) { cg.insert(.maskCommand) }
+        // 关键：保留方向键与功能键的底层硬件位，使被控端 macOS Dock 能准确识别 Control+方向键切换桌面
+        if flags.contains(.numericPad) { cg.insert(.maskNumericPad) }
+        if flags.contains(.function) { cg.insert(.maskSecondaryFn) }
         return cg.rawValue
     }
 }
@@ -274,9 +389,11 @@ public final class InteractiveRemoteCanvasNSView: NSView {
 public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
     public let session: RemotePeerSession
     public let isControlEnabled: Bool
+    public let scalingMode: CanvasScalingMode
     public let onRemoteLogicalSizeChanged: (CGSize) -> Void
     public let onEscapeReleaseShortcut: () -> Void
     public let onDroppedFiles: ([URL]) -> Void
+    public let onTopEdgeHoverChanged: (Bool) -> Void
 
     public func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -291,7 +408,6 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
 
     public func updateNSView(_ nsView: InteractiveRemoteCanvasNSView, context: Context) {
         context.coordinator.attach(view: nsView, session: session)
-        nsView.isControlEnabled = isControlEnabled
         updateCallbacks(nsView)
     }
 
@@ -300,7 +416,9 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
     }
 
     private func updateCallbacks(_ view: InteractiveRemoteCanvasNSView) {
+        view.isLocalLoopback = session.isLocalMachine
         view.isControlEnabled = isControlEnabled
+        view.scalingMode = scalingMode
         view.onInputPacket = { [weak session] pkt in
             session?.sendInput(pkt)
         }
@@ -310,6 +428,7 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
         view.onRemoteLogicalSizeChanged = onRemoteLogicalSizeChanged
         view.onEscapeReleaseShortcut = onEscapeReleaseShortcut
         view.onDroppedFileURLs = onDroppedFiles
+        view.onTopEdgeHoverChanged = onTopEdgeHoverChanged
     }
 
     public final class Coordinator {

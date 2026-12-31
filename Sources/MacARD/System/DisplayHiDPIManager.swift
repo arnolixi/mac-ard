@@ -38,8 +38,9 @@ public final class DisplayHiDPIManager {
             let curIsHiDPI = curPW > curW || curPH > curH
 
             let options = collectRecommendedModes(for: displayID, currentModeID: curModeID)
-            let fallbackName = displayID == mainID ? "主显示器" : "外接显示器 \(index + 1)"
-            let name = screenNames[displayID] ?? fallbackName
+            let isVirtual = (displayID == VirtualDisplayAndPowerManager.shared.virtualDisplayID)
+            let fallbackName = isVirtual ? "MacARD 虚拟显示屏" : (displayID == mainID ? "主显示器" : "外接显示器 \(index + 1)")
+            let name = isVirtual ? "MacARD 虚拟显示屏" : (screenNames[displayID] ?? fallbackName)
 
             return RemoteDisplayDescriptor(
                 displayID: displayID,

@@ -44,6 +44,8 @@ public final class SystemMetricsAndShellService {
             screenRecordingGranted: CGPreflightScreenCaptureAccess(),
             accessibilityGranted: AXIsProcessTrusted(),
             curtainModeActive: curtainActive,
+            virtualDisplayActive: VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive,
+            virtualDisplayID: VirtualDisplayAndPowerManager.shared.virtualDisplayID,
             activeControllerCount: activeControllers,
             displays: DisplayHiDPIManager.shared.listDisplays()
         )
@@ -154,18 +156,36 @@ public final class SystemMetricsAndShellService {
     ) -> (Bool, String) {
         switch req.action {
         case .wakeDisplay:
+            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
             p.arguments = ["-u", "-t", "2"]
             try? p.run()
-            return (true, "已发送亮屏唤醒信号")
+            // 若物理显示器电源已关或无物理显示器无法唤醒，自动创建虚拟显示屏兜底
+            if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
+                let (ok, _, msg) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
+                return (ok, msg)
+            }
+            return (true, "已唤醒远程显示管线")
 
         case .sleepDisplay:
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-            p.arguments = ["displaysleepnow"]
-            try? p.run()
-            return (true, "已关闭远程显示器")
+            // 开启虚拟主显示屏接管桌面并遮蔽物理屏，避免 pmset displaysleepnow 挂起 GPU 导致远程黑屏无法打开页面
+            let (ok, _, _) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
+            curtainHandler(true, "远程省电黑屏维护中")
+            return (ok, "已切换至虚拟显示屏并黑屏遮蔽远程物理屏幕（远程仍可正常高清操作）")
+
+        case .enableVirtualDisplayMain:
+            let (ok, _, msg) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
+            return (ok, msg)
+
+        case .enableVirtualDisplayExtended:
+            let (ok, _, msg) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .extendedScreen)
+            return (ok, msg)
+
+        case .disableVirtualDisplay:
+            VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
+            return (true, "已关闭虚拟显示屏并切回物理显示器")
 
         case .lockScreen:
             // 发送系统锁屏组合键 Ctrl + Cmd + Q (keyCode 12 = Q)

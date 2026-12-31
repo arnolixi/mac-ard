@@ -24,16 +24,56 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private let capturer = AdaptiveScreenCapturer()
     private let inputInjector = InputInjector()
     private var activeCaptureDisplayID: UInt32?
+    private var isAutoSwitchingVirtualDisplay = false
 
     private init() {
         capturer.onVideoPacket = { [weak self] packet in
             self?.broadcastVideoPacket(packet)
+        }
+        capturer.onPhysicalDisplayUnavailable = { [weak self] in
+            self?.handlePhysicalDisplayUnavailable()
         }
         CurtainOverlayController.shared.onExcludedWindowsChanged = { [weak self] windowIDs in
             self?.capturer.updateExcludedWindows(windowIDs)
         }
         inputInjector.onCopyShortcutTriggered = {
             ClipboardSyncEngine.shared.triggerImmediateCheck()
+        }
+    }
+
+    /// 当检测到远程物理屏幕关闭电源、合盖或休眠无帧时，自动创建原生 2K HiDPI 虚拟显示屏接管主桌面
+    private func handlePhysicalDisplayUnavailable() {
+        serverQueue.async { [weak self] in
+            guard let self, !self.isAutoSwitchingVirtualDisplay else { return }
+            guard !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive else { return }
+            let hasActiveViewers = self.clients.values.contains { $0.isAuthenticated && $0.streamRequest.tier != .idle }
+            guard hasActiveViewers else { return }
+
+            self.isAutoSwitchingVirtualDisplay = true
+            // 先尝试一次瞬间硬件唤醒；若 350ms 后仍无可用亮屏，立即挂载虚拟显示屏
+            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
+            self.serverQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self else { return }
+                defer { self.isAutoSwitchingVirtualDisplay = false }
+                if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
+                    let (ok, vID, _) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
+                    if ok && vID != 0 {
+                        self.activeCaptureDisplayID = vID
+                        for client in self.clients.values where client.isAuthenticated {
+                            client.streamRequest = StreamConfigRequest(
+                                tier: client.streamRequest.tier,
+                                displayID: nil,
+                                viewportPixelWidth: client.streamRequest.viewportPixelWidth,
+                                viewportPixelHeight: client.streamRequest.viewportPixelHeight,
+                                preferHEVC: client.streamRequest.preferHEVC,
+                                forceKeyFrame: true
+                            )
+                        }
+                    }
+                }
+                self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+            }
         }
     }
 
@@ -145,6 +185,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         listener = newListener
         newListener.start(queue: serverQueue)
+        VirtualDisplayAndPowerManager.shared.setPreventSystemIdleSleep(true)
     }
 
     private func stopOnQueue() {
@@ -166,6 +207,9 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         Task { await capturer.stopCapture() }
         CurtainOverlayController.shared.setActive(false)
+        VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+        VirtualDisplayAndPowerManager.shared.setPreventSystemIdleSleep(false)
         DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
 
         DispatchQueue.main.async {
@@ -299,6 +343,27 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                 }
             }
             client.sendControl(.adminActionResult(success: ok, message: msg))
+            // 若切换了虚拟显示屏或唤醒状态，自动刷新抓屏流与显示器列表遥测
+            switch req.action {
+            case .enableVirtualDisplayMain, .enableVirtualDisplayExtended, .disableVirtualDisplay, .wakeDisplay, .sleepDisplay:
+                if req.action == .disableVirtualDisplay || req.action == .enableVirtualDisplayMain {
+                    client.streamRequest = StreamConfigRequest(
+                        tier: client.streamRequest.tier,
+                        displayID: VirtualDisplayAndPowerManager.shared.virtualDisplayID,
+                        viewportPixelWidth: client.streamRequest.viewportPixelWidth,
+                        viewportPixelHeight: client.streamRequest.viewportPixelHeight,
+                        preferHEVC: client.streamRequest.preferHEVC,
+                        forceKeyFrame: true
+                    )
+                }
+                serverQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    guard let self else { return }
+                    self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                    self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+                }
+            default:
+                break
+            }
 
         case let .fileOffer(offer):
             guard client.isAuthenticated else { return }
@@ -340,6 +405,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             if CurtainOverlayController.shared.isActive {
                 CurtainOverlayController.shared.setActive(false)
             }
+            VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
         } else {
             ensureTelemetryTimerOnQueue()
             ensureClipboardSubscriptionOnQueue()
@@ -352,8 +419,16 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         let activeSubscribers = clients.values.filter { $0.isAuthenticated && $0.streamRequest.tier != .idle }
         guard !activeSubscribers.isEmpty else {
             activeCaptureDisplayID = nil
+            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
             Task { await capturer.stopCapture() }
             return
+        }
+
+        // 先通过 IOKit 唤醒休眠的显示管线；若机器无物理屏或物理屏关闭无法点亮，立即自动挂载原生虚拟显示屏
+        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
+        if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
+            _ = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
+            broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
         }
 
         // 选取订阅者中最高的画质/码率档位与最大窗口视口像素需求
@@ -364,6 +439,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         let maxVPWidth = activeSubscribers.map(\.streamRequest.viewportPixelWidth).max() ?? 0
         let maxVPHeight = activeSubscribers.map(\.streamRequest.viewportPixelHeight).max() ?? 0
         let chosenDisplay = activeSubscribers.compactMap(\.streamRequest.displayID).first
+            ?? VirtualDisplayAndPowerManager.shared.virtualDisplayID
         let preferHEVC = activeSubscribers.allSatisfy(\.streamRequest.preferHEVC)
 
         activeCaptureDisplayID = chosenDisplay

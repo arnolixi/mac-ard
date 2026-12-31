@@ -163,10 +163,13 @@ public struct RemoteSessionWindowView: View {
                 if session.state.isConnected {
                     Text("·")
                         .foregroundStyle(.tertiary)
-                    let codec = session.activeVideoCodec == .hevc ? "HEVC" : "H264"
+                    let codec = session.activeVideoCodec == .hevc
+                        ? (selectedTier.usesChroma444 ? "HEVC 4:4:4" : "HEVC")
+                        : "H264"
+                    let vTag = session.telemetry?.virtualDisplayActive == true ? "虚拟屏 " : ""
                     let hiDPI = currentDisplay?.isHiDPI == true ? " HiDPI" : ""
                     let res = remoteLogicalSize.width > 0
-                        ? "\(Int(remoteLogicalSize.width))×\(Int(remoteLogicalSize.height))\(hiDPI)"
+                        ? "\(vTag)\(Int(remoteLogicalSize.width))×\(Int(remoteLogicalSize.height))\(hiDPI)"
                         : session.activeEncodedResolution
                     Text(String(format: "%@ · %@ · %.2fM · %dms", codec, res, session.currentMbps, session.pingRTTMs))
                         .font(.system(size: 11, design: .monospaced))
@@ -190,11 +193,43 @@ public struct RemoteSessionWindowView: View {
             .help(controlModeEnabled ? "当前：键鼠控制模式 (⌃⌥⌘Esc 释放)" : "当前：仅观察模式")
         }
 
-        // HiDPI / 分辨率与默认分辨率绑定
+        // HiDPI / 分辨率与虚拟显示屏管理
         ToolbarItem(placement: .primaryAction) {
             Menu {
+                Section("虚拟显示屏 (远程关屏 / 合盖 / 无屏幕专用)") {
+                    let vActive = session.telemetry?.virtualDisplayActive == true
+                    Button {
+                        selectedDisplayID = nil
+                        session.sendAdminAction(.enableVirtualDisplayMain)
+                    } label: {
+                        HStack {
+                            Label("启用虚拟主显示屏 (2K HiDPI · 关物理屏正常远控)", systemImage: "rectangle.on.rectangle.angled")
+                            if vActive {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+
+                    Button {
+                        session.sendAdminAction(.enableVirtualDisplayExtended)
+                    } label: {
+                        Label("挂载虚拟扩展副屏 (新增第二块 2K 屏幕)", systemImage: "plus.rectangle.on.rectangle")
+                    }
+
+                    if vActive {
+                        Button {
+                            selectedDisplayID = nil
+                            session.sendAdminAction(.disableVirtualDisplay)
+                        } label: {
+                            Label("关闭虚拟显示屏 (切回物理显示器)", systemImage: "xmark.rectangle")
+                        }
+                    }
+                }
+
+                Divider()
+
                 if let displays = session.telemetry?.displays, displays.count > 1 {
-                    Section("显示器") {
+                    Section("切换显示器") {
                         ForEach(displays) { disp in
                             Button {
                                 selectedDisplayID = disp.displayID
@@ -288,11 +323,11 @@ public struct RemoteSessionWindowView: View {
             .help("HiDPI 分辨率切换与默认分辨率绑定")
         }
 
-        // 5M 带宽与画质菜单
+        // 5M 带宽与 HEVC 4:4:4 原画画质菜单
         ToolbarItem(placement: .primaryAction) {
             Menu {
-                Section("5M 带宽上限") {
-                    ForEach([StreamQualityTier.ecoLowBW, .balanced5M, .ultra5M]) { tier in
+                Section("HEVC 4:4:4 全色度画质档位") {
+                    ForEach(StreamQualityTier.remoteSelectableTiers) { tier in
                         Button {
                             selectedTier = tier
                             settings.defaultQualityTier = tier
@@ -310,7 +345,7 @@ public struct RemoteSessionWindowView: View {
 
                 Divider()
 
-                Toggle("随窗口大小自适应像素", isOn: Binding(
+                Toggle("弱网按窗口缩小像素 (关闭以保持 Retina 原生锐利文字)", isOn: Binding(
                     get: { settings.adaptiveResolutionEnabled },
                     set: { session.setAdaptiveViewportEnabled($0) }
                 ))
@@ -355,8 +390,8 @@ public struct RemoteSessionWindowView: View {
                 }
 
                 Button("弹窗消息…") { showingMessagePrompt = true }
-                Button("唤醒亮屏") { session.sendAdminAction(.wakeDisplay) }
-                Button("息屏") { session.sendAdminAction(.sleepDisplay) }
+                Button("唤醒显示管线 / 自动兜底虚拟屏") { session.sendAdminAction(.wakeDisplay) }
+                Button("黑屏省电远控 (切虚拟屏 + 遮蔽物理屏)") { session.sendAdminAction(.sleepDisplay) }
                 Button("系统锁屏 (⌃⌘Q)") { session.sendAdminAction(.lockScreen) }
 
                 Divider()

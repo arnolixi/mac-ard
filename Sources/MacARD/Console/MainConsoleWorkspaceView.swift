@@ -456,9 +456,9 @@ private struct PreferencesDetailPane: View {
 
     var body: some View {
         Form {
-            Section("画面与 5M 带宽") {
-                Picker("默认带宽上限", selection: $settings.defaultQualityTier) {
-                    ForEach([StreamQualityTier.ecoLowBW, .balanced5M, .ultra5M]) { tier in
+            Section("画面与 HEVC 4:4:4 带宽策略") {
+                Picker("默认画质档位", selection: $settings.defaultQualityTier) {
+                    ForEach(StreamQualityTier.remoteSelectableTiers) { tier in
                         Text(tier.displayName).tag(tier)
                     }
                 }
@@ -470,8 +470,8 @@ private struct PreferencesDetailPane: View {
                     }
                 }
 
-                Toggle("HEVC (H.265) 硬件加速编码", isOn: $settings.preferHEVC)
-                Toggle("随本地窗口尺寸自适应推流像素", isOn: $settings.adaptiveResolutionEnabled)
+                Toggle("HEVC 4:4:4 全色度硬件编码 + 静止无损精修", isOn: $settings.preferHEVC)
+                Toggle("弱网按本地窗口缩小推流像素 (关闭以获得原生级锐利文字)", isOn: $settings.adaptiveResolutionEnabled)
                 Toggle("双向自动同步复制粘贴剪贴板", isOn: $settings.clipboardSyncEnabled)
             }
 

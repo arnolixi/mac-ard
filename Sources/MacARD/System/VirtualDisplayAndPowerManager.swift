@@ -182,12 +182,15 @@ public final class VirtualDisplayAndPowerManager {
             return unsafeBitCast(imp, to: InitModeFn.self)(alloced, sel, w, h, hz)
         }
 
-        // 成对注册 2x 物理分辨率与 1x 逻辑分辨率，解锁全套原生 HiDPI 缩放档位
+        // 成对注册 2x 物理分辨率与 1x 逻辑分辨率，覆盖 16:9、16:10 及 MacBook Pro/Air 刘海全屏原生比例
         let modes: [AnyObject] = [
             makeMode(5120, 2880, 60.0), makeMode(2560, 1440, 60.0), // 2560x1440 (2K 16:9 HiDPI)
             makeMode(5120, 3200, 60.0), makeMode(2560, 1600, 60.0), // 2560x1600 (2K 16:10 HiDPI)
             makeMode(3840, 2160, 60.0), makeMode(1920, 1080, 60.0), // 1920x1080 (1080p HiDPI) & 4K
             makeMode(3840, 2400, 60.0), makeMode(1920, 1200, 60.0), // 1920x1200 (16:10 HiDPI)
+            makeMode(3456, 2234, 60.0), makeMode(1728, 1117, 60.0), // 16" MacBook Pro 全屏原生比例 HiDPI
+            makeMode(3024, 1964, 60.0), makeMode(1512, 982, 60.0),  // 14" MacBook Pro 全屏原生比例 HiDPI
+            makeMode(2940, 1912, 60.0), makeMode(1470, 956, 60.0),  // MacBook Air 全屏原生比例 HiDPI
             makeMode(3360, 2100, 60.0), makeMode(1680, 1050, 60.0),
             makeMode(2880, 1800, 60.0), makeMode(1440, 900, 60.0)   // 1440x900 (MacBook HiDPI)
         ]

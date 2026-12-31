@@ -79,6 +79,10 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var wallPreviewSubscribed = false
     private var remoteWindowSubscribed = false
     private var hasAppliedPreferredResolution = false
+    private var userInitiatedDisconnect = false
+    private var hasAuthenticatedOnce = false
+    private var autoReconnectAttempts = 0
+    private var autoReconnectWorkItem: DispatchWorkItem?
     private var remoteWindowTier: StreamQualityTier = AppSettings.shared.defaultQualityTier
     private var remoteWindowDisplayID: UInt32?
     private var remoteWindowViewportPixels: CGSize = .zero
@@ -141,6 +145,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             return
         }
 
+        userInitiatedDisconnect = false
+        autoReconnectWorkItem?.cancel()
+        autoReconnectWorkItem = nil
         state = .connecting
         let ep = endpoint
         let pin = passcodeInput.trimmingCharacters(in: .whitespaces)
@@ -151,6 +158,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     public func disconnect() {
+        userInitiatedDisconnect = true
+        autoReconnectWorkItem?.cancel()
+        autoReconnectWorkItem = nil
         ioQueue.async { [weak self] in
             self?.teardownOnQueue(newState: .disconnected)
         }
@@ -569,6 +579,8 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             if accepted {
                 startBandwidthAndPingTimerOnQueue()
                 DispatchQueue.main.async {
+                    self.hasAuthenticatedOnce = true
+                    self.autoReconnectAttempts = 0
                     self.hasAppliedPreferredResolution = false
                     self.state = .connected
                     if let initialTelemetry {
@@ -578,6 +590,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                     self.applyPreferredResolutionIfNeeded()
                 }
             } else {
+                DispatchQueue.main.async {
+                    self.hasAuthenticatedOnce = false
+                }
                 teardownOnQueue(newState: .failed(reason ?? "鉴权被拒绝"))
             }
 
@@ -679,12 +694,29 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         connection = nil
         videoFeed.clearCache()
 
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             self.updateClipboardBinding(remoteWindowActive: false)
             self.currentMbps = 0
             self.fileTransferProgress = nil
             if let newState {
                 self.state = newState
+                // 若远程节点曾成功连接且正打开远控窗口（如对方正在自更新重启），自动进行最多 8 次平滑重连恢复画面
+                if case .failed = newState,
+                   !self.userInitiatedDisconnect,
+                   self.hasAuthenticatedOnce,
+                   (self.remoteWindowSubscribed || self.wallPreviewSubscribed),
+                   self.autoReconnectAttempts < 8 {
+                    self.autoReconnectAttempts += 1
+                    let delay = min(5.0, 1.2 * Double(self.autoReconnectAttempts))
+                    self.autoReconnectWorkItem?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, !self.userInitiatedDisconnect, !self.state.isConnected else { return }
+                        self.connect()
+                    }
+                    self.autoReconnectWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+                }
             }
         }
     }

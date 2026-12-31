@@ -131,9 +131,11 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
 
-        let parentDir = bundleURL.deletingLastPathComponent()
+        let targetAppURL = Self.resolveInstallTargetAppURL()
+        let parentDir = targetAppURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
         guard FileManager.default.isWritableFile(atPath: parentDir.path) else {
-            phase = .error("无权限写入目录 \(parentDir.path)，请将 MacARD.app 移至可写目录或手动更新。")
+            phase = .error("无权限写入目录 \(parentDir.path)，请将 MacARD.app 移至 /Applications 或可写目录。")
             return
         }
 
@@ -191,12 +193,11 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
 
-            // 1. 若 Release 附带了 .sha256 校验资产，拉取并核对 SHA-256 摘要
-            if let shaAsset = manifest.sha256Asset,
-               let shaURL = URL(string: shaAsset.browserDownloadUrl),
-               let shaData = try? Data(contentsOf: shaURL),
-               let shaText = String(data: shaData, encoding: .utf8),
-               let expectedHex = GitHubReleaseManifest.parseSHA256Hex(from: shaText) {
+            // 1. 优先直接从内存中的 Release Notes 表格提取 SHA-256（0 网络请求，彻底避免国内网络同步拉取 .sha256 重定向卡死）
+            let expectedSHA256 = Self.extractSHA256FromReleaseBody(manifest.body)
+                ?? Self.fetchSHA256WithShortTimeout(from: manifest.sha256Asset?.browserDownloadUrl, timeout: 3.5)
+
+            if let expectedHex = expectedSHA256 {
                 guard let zipBytes = try? Data(contentsOf: zipDest) else {
                     self.failInstall(workDir: workDir, message: "无法读取下载的更新包")
                     return
@@ -241,8 +242,8 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
                 return
             }
 
-            // 4. 启动独立后台原子替换脚本并优雅退出当前进程
-            let targetAppPath = Bundle.main.bundleURL.path
+            // 4. 启动完全脱离父进程组的后台原子替换脚本，并调用 Darwin.exit(0) 确保进程不被 SwiftUI 模态 Sheet 阻塞挂起
+            let targetAppPath = Self.resolveInstallTargetAppURL().path
             let currentPID = ProcessInfo.processInfo.processIdentifier
             let scriptURL = workDir.appendingPathComponent("relaunch.sh")
             let script = """
@@ -252,24 +253,35 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
             NEW_APP="\(newAppURL.path)"
             WORK_DIR="\(workDir.path)"
 
-            for _ in $(seq 1 40); do
+            for _ in $(seq 1 15); do
                 if ! kill -0 "$PID" 2>/dev/null; then
                     break
                 fi
                 sleep 0.2
             done
 
-            BACKUP="${TARGET}.updating.bak"
-            rm -rf "$BACKUP"
-            if mv "$TARGET" "$BACKUP"; then
-                if mv "$NEW_APP" "$TARGET"; then
-                    rm -rf "$BACKUP"
-                else
-                    mv "$BACKUP" "$TARGET"
-                fi
+            if kill -0 "$PID" 2>/dev/null; then
+                kill -TERM "$PID" 2>/dev/null || true
+                sleep 0.3
+                kill -9 "$PID" 2>/dev/null || true
             fi
 
-            open "$TARGET"
+            BACKUP="${TARGET}.updating.bak"
+            rm -rf "$BACKUP"
+            if [[ -e "$TARGET" ]]; then
+                if mv "$TARGET" "$BACKUP"; then
+                    if mv "$NEW_APP" "$TARGET"; then
+                        rm -rf "$BACKUP"
+                    else
+                        mv "$BACKUP" "$TARGET"
+                    fi
+                fi
+            else
+                mv "$NEW_APP" "$TARGET"
+            fi
+
+            /usr/bin/xattr -cr "$TARGET" 2>/dev/null || true
+            /usr/bin/open -n "$TARGET"
             rm -rf "$WORK_DIR"
             """
 
@@ -279,18 +291,70 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
 
                 let runner = Process()
                 runner.executableURL = URL(fileURLWithPath: "/bin/bash")
-                runner.arguments = [scriptURL.path]
+                runner.arguments = ["-c", "/usr/bin/nohup /bin/bash \"\(scriptURL.path)\" >/dev/null 2>&1 &"]
+                runner.standardInput = FileHandle.nullDevice
+                runner.standardOutput = FileHandle.nullDevice
+                runner.standardError = FileHandle.nullDevice
                 try runner.run()
 
                 DispatchQueue.main.async {
+                    self.isShowingUpdateSheet = false
                     AgentHostServer.shared.stop()
                     FleetStore.shared.disconnectAllPeers()
-                    NSApplication.shared.terminate(nil)
+                    // 留出 200ms 完成 TCP 监听套接字关闭后直接由内核级 exit(0) 退出，杜绝 NSApp.terminate 被模态窗口挂起
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        Darwin.exit(0)
+                    }
                 }
             } catch {
                 self.failInstall(workDir: workDir, message: "启动自更新替换进程失败: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// 若当前运行在 macOS Gatekeeper 的只读 AppTranslocation 沙箱路径中，自动迁入标准 /Applications/MacARD.app
+    private static func resolveInstallTargetAppURL() -> URL {
+        let current = Bundle.main.bundleURL
+        if current.path.contains("/AppTranslocation/") {
+            let sysApps = URL(fileURLWithPath: "/Applications/MacARD.app")
+            if FileManager.default.isWritableFile(atPath: "/Applications") {
+                return sysApps
+            }
+            let userApps = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Applications/MacARD.app")
+            return userApps
+        }
+        return current
+    }
+
+    private static func extractSHA256FromReleaseBody(_ body: String?) -> String? {
+        guard let body else { return nil }
+        let separators = CharacterSet.alphanumerics.inverted
+        for token in body.lowercased().components(separatedBy: separators) where token.count == 64 {
+            if token.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) {
+                return token
+            }
+        }
+        return nil
+    }
+
+    private static func fetchSHA256WithShortTimeout(from urlString: String?, timeout: TimeInterval) -> String? {
+        guard let urlString, let url = URL(string: urlString) else { return nil }
+        let sem = DispatchSemaphore(value: 0)
+        var parsed: String?
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.setValue("MacARD/\(ARDVersion.current)", forHTTPHeaderField: "User-Agent")
+        let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
+            defer { sem.signal() }
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let data, let text = String(data: data, encoding: .utf8) else { return }
+            parsed = GitHubReleaseManifest.parseSHA256Hex(from: text)
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + timeout + 0.3) == .timedOut {
+            task.cancel()
+        }
+        return parsed
     }
 
     private func failInstall(workDir: URL, message: String) {

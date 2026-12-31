@@ -25,9 +25,9 @@ done
 
 echo "==> [1/4] 编译 Release 优化版 ${APP_NAME} v${APP_VERSION} (arm64)..."
 cd "${ROOT_DIR}"
-swift build -c release --product "${APP_NAME}"
+swift build -c release --arch arm64 --product "${APP_NAME}"
 
-BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+BIN_PATH="$(swift build -c release --arch arm64 --show-bin-path)/${APP_NAME}"
 if [[ ! -f "${BIN_PATH}" ]]; then
     echo "错误: 未找到编译产物 ${BIN_PATH}" >&2
     exit 1

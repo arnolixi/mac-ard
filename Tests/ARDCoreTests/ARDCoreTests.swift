@@ -141,30 +141,32 @@ final class ARDCoreTests: XCTestCase {
     }
 
     func testSemanticVersionAndGitHubUpdaterManifestParsing() throws {
-        XCTAssertEqual(ARDVersion.fallback, "0.0.1")
+        XCTAssertNotNil(SemanticVersion(ARDVersion.fallback))
         XCTAssertEqual(SemanticVersion("v0.0.1"), SemanticVersion(major: 0, minor: 0, patch: 1))
         XCTAssertTrue(SemanticVersion("0.0.1")! < SemanticVersion("v0.0.2")!)
         XCTAssertTrue(SemanticVersion("0.0.2-beta.1")! < SemanticVersion("0.0.2")!)
         XCTAssertTrue(SemanticVersion("0.0.9")! < SemanticVersion("0.1.0")!)
 
+        let cur = ARDVersion.currentSemantic
+        let nextVer = "\(cur.major).\(cur.minor).\(cur.patch + 1)"
         let sampleJSON = """
         {
-          "tag_name": "v0.0.2",
-          "name": "MacARD v0.0.2",
+          "tag_name": "v\(nextVer)",
+          "name": "MacARD v\(nextVer)",
           "body": "### 变更摘要\\n- 优化 5M 码率",
-          "html_url": "https://github.com/arnolixi/mac-ard/releases/tag/v0.0.2",
+          "html_url": "https://github.com/arnolixi/mac-ard/releases/tag/v\(nextVer)",
           "published_at": "2026-12-31T12:00:00Z",
           "prerelease": false,
           "draft": false,
           "assets": [
             {
               "name": "MacARD-macos-arm64.zip",
-              "browser_download_url": "https://github.com/arnolixi/mac-ard/releases/download/v0.0.2/MacARD-macos-arm64.zip",
+              "browser_download_url": "https://github.com/arnolixi/mac-ard/releases/download/v\(nextVer)/MacARD-macos-arm64.zip",
               "size": 1350000
             },
             {
               "name": "MacARD-macos-arm64.zip.sha256",
-              "browser_download_url": "https://github.com/arnolixi/mac-ard/releases/download/v0.0.2/MacARD-macos-arm64.zip.sha256",
+              "browser_download_url": "https://github.com/arnolixi/mac-ard/releases/download/v\(nextVer)/MacARD-macos-arm64.zip.sha256",
               "size": 92
             }
           ]
@@ -172,7 +174,7 @@ final class ARDCoreTests: XCTestCase {
         """.data(using: .utf8)!
 
         let manifest = try JSONDecoder().decode(GitHubReleaseManifest.self, from: sampleJSON)
-        XCTAssertEqual(manifest.cleanVersionString, "0.0.2")
+        XCTAssertEqual(manifest.cleanVersionString, nextVer)
         XCTAssertTrue(manifest.semanticVersion! > ARDVersion.currentSemantic)
         XCTAssertEqual(manifest.preferredMacZipAsset?.name, "MacARD-macos-arm64.zip")
         XCTAssertEqual(manifest.sha256Asset?.name, "MacARD-macos-arm64.zip.sha256")

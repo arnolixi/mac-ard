@@ -9,8 +9,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 RAW_VER="${1:-}"
+RELEASE_MSG="${2:-}"
 if [[ -z "${RAW_VER}" ]]; then
-    echo "用法: ./scripts/release.sh <version>  (例如: 0.0.2)" >&2
+    echo "用法: ./scripts/release.sh <version> [commit_message]" >&2
     exit 1
 fi
 
@@ -34,9 +35,10 @@ echo "==> [3/4] 本地预检 Release 构建打包..."
 ./scripts/build-app.sh
 
 echo "==> [4/4] 提交版本标签 ${TAG_NAME} 并推送到远端触发 GitHub Actions 发版流水线..."
-if [[ -n "$(git status --porcelain VERSION Sources/ARDCore/ARDVersion.swift)" ]]; then
-    git add VERSION Sources/ARDCore/ARDVersion.swift
-    git commit -m "chore(release): ${TAG_NAME}"
+COMMIT_TITLE="${RELEASE_MSG:-chore(release): ${TAG_NAME}}"
+if [[ -n "$(git status --porcelain VERSION Sources/ARDCore/ARDVersion.swift scripts/release.sh)" ]]; then
+    git add VERSION Sources/ARDCore/ARDVersion.swift scripts/release.sh
+    git commit -m "${COMMIT_TITLE}"
 fi
 
 git tag -a "${TAG_NAME}" -m "Release ${TAG_NAME}"

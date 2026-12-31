@@ -158,18 +158,10 @@ public struct MinimalUpdateSheetView: View {
 
     private var headerSection: some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.primary.opacity(0.05))
-                    .frame(width: 40, height: 40)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(MinimalTheme.hairline, lineWidth: 0.8)
-                    )
-                Image(systemName: "sparkles.tv")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(.primary)
-            }
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 42, height: 42)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {

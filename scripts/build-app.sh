@@ -40,6 +40,10 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 
+if [[ -f "${ROOT_DIR}/Resources/AppIcon.icns" ]]; then
+    cp "${ROOT_DIR}/Resources/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
+fi
+
 cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -51,6 +55,10 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <string>${APP_NAME}</string>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -102,6 +110,7 @@ if ! codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "${BUNDLE_ID
 fi
 
 echo "==> [4/4] 校验签名与归档..."
+touch "${APP_BUNDLE}"
 codesign --verify --deep --strict "${APP_BUNDLE}"
 APP_SIZE="$(du -sh "${APP_BUNDLE}" | awk '{print $1}')"
 echo "✅ 构建完成: ${APP_BUNDLE} (v${APP_VERSION}, 大小: ${APP_SIZE})"

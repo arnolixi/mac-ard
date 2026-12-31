@@ -1,0 +1,608 @@
+import ARDCore
+import Foundation
+import Network
+
+/// 合一应用的后台被控端服务器：
+/// - 广播 Bonjour (_macard._tcp)
+/// - 处理 HMAC-SHA256 挑战响应鉴权
+/// - 智能聚合多控制端流档位（无观察者时 0% CPU，有观察者时自适应窗口像素 + 5M 带宽背压防卡顿）
+/// - 分发键鼠输入、HiDPI 切换、双向剪贴板、Shell 命令、窗帘模式与流式文件接收
+public final class AgentHostServer: ObservableObject, @unchecked Sendable {
+    public static let shared = AgentHostServer()
+
+    @Published public private(set) var isListening: Bool = false
+    @Published public private(set) var activePort: UInt16 = 0
+    @Published public private(set) var connectedClientNames: [String] = []
+    @Published public private(set) var lastError: String?
+
+    private let serverQueue = DispatchQueue(label: "com.macard.agent.server", qos: .userInteractive)
+    private var listener: NWListener?
+    private var clients: [UUID: ClientSession] = [:]
+    private var telemetryTimer: DispatchSourceTimer?
+    private var clipboardToken: UUID?
+
+    private let capturer = AdaptiveScreenCapturer()
+    private let inputInjector = InputInjector()
+    private var activeCaptureDisplayID: UInt32?
+
+    private init() {
+        capturer.onVideoPacket = { [weak self] packet in
+            self?.broadcastVideoPacket(packet)
+        }
+        CurtainOverlayController.shared.onExcludedWindowsChanged = { [weak self] windowIDs in
+            self?.capturer.updateExcludedWindows(windowIDs)
+        }
+        inputInjector.onCopyShortcutTriggered = {
+            ClipboardSyncEngine.shared.triggerImmediateCheck()
+        }
+    }
+
+    public func syncWithSettings() {
+        if AppSettings.shared.agentEnabled {
+            start(port: AppSettings.shared.listenPort)
+        } else {
+            stop()
+        }
+    }
+
+    public func start(port: UInt16 = AppSettings.shared.listenPort) {
+        serverQueue.async { [weak self] in
+            self?.startOnQueue(port: port)
+        }
+    }
+
+    public func stop() {
+        serverQueue.async { [weak self] in
+            self?.stopOnQueue()
+        }
+    }
+
+    public func disconnectAllClients() {
+        serverQueue.async { [weak self] in
+            guard let self else { return }
+            for client in self.clients.values {
+                client.close()
+            }
+            self.clients.removeAll()
+            self.onClientSetChangedOnQueue()
+        }
+    }
+
+    // MARK: - Server Lifecycle
+
+    private func startOnQueue(port: UInt16) {
+        if isListening, activePort == port, listener != nil {
+            return
+        }
+        stopOnQueue()
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true // 关闭 Nagle 算法，消除键鼠与小视频帧 40ms 攒包延迟
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 10
+
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        params.includePeerToPeer = true
+
+        let newListener: NWListener
+        do {
+            if let nwPort = NWEndpoint.Port(rawValue: port) {
+                newListener = try NWListener(using: params, on: nwPort)
+            } else {
+                newListener = try NWListener(using: params)
+            }
+        } catch {
+            // 指定端口被占用时自动回退系统分配端口
+            guard let fallback = try? NWListener(using: params) else {
+                DispatchQueue.main.async {
+                    self.lastError = "无法启动被控监听服务: \(error.localizedDescription)"
+                    self.isListening = false
+                }
+                return
+            }
+            newListener = fallback
+        }
+
+        let hostTitle = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        var txt = NWTXTRecord()
+        txt["deviceId"] = AppSettings.shared.deviceId
+        txt["host"] = hostTitle
+        txt["chip"] = SystemMetricsAndShellService.shared.cachedChipModel
+        txt["os"] = SystemMetricsAndShellService.shared.cachedOSVersion
+        newListener.service = NWListener.Service(
+            name: hostTitle,
+            type: ARDConstants.bonjourServiceType,
+            txtRecord: txt
+        )
+
+        newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+            guard let self, let newListener else { return }
+            switch state {
+            case .ready:
+                let boundPort = newListener.port?.rawValue ?? port
+                DispatchQueue.main.async {
+                    self.isListening = true
+                    self.activePort = boundPort
+                    self.lastError = nil
+                }
+            case let .failed(err):
+                DispatchQueue.main.async {
+                    self.isListening = false
+                    self.lastError = err.localizedDescription
+                }
+            case .cancelled:
+                DispatchQueue.main.async {
+                    self.isListening = false
+                }
+            default:
+                break
+            }
+        }
+
+        newListener.newConnectionHandler = { [weak self] conn in
+            self?.acceptConnectionOnQueue(conn)
+        }
+
+        listener = newListener
+        newListener.start(queue: serverQueue)
+    }
+
+    private func stopOnQueue() {
+        telemetryTimer?.cancel()
+        telemetryTimer = nil
+
+        if let token = clipboardToken {
+            ClipboardSyncEngine.shared.unsubscribe(token)
+            clipboardToken = nil
+        }
+
+        for client in clients.values {
+            client.close()
+        }
+        clients.removeAll()
+
+        listener?.cancel()
+        listener = nil
+
+        Task { await capturer.stopCapture() }
+        CurtainOverlayController.shared.setActive(false)
+        DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
+
+        DispatchQueue.main.async {
+            self.isListening = false
+            self.connectedClientNames = []
+        }
+    }
+
+    // MARK: - Client Session Handling
+
+    private func acceptConnectionOnQueue(_ connection: NWConnection) {
+        let sessionId = UUID()
+        let nonce = AuthCrypto.generateNonce()
+        let session = ClientSession(id: sessionId, connection: connection, challengeNonce: nonce, queue: serverQueue)
+
+        session.onFrame = { [weak self] client, frame in
+            self?.handleClientFrameOnQueue(client: client, frame: frame)
+        }
+        session.onDisconnect = { [weak self] id in
+            guard let self else { return }
+            self.clients.removeValue(forKey: id)
+            self.onClientSetChangedOnQueue()
+        }
+
+        clients[sessionId] = session
+        session.start()
+
+        let hostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        session.sendControl(.helloChallenge(
+            nonce: nonce,
+            serverDeviceId: AppSettings.shared.deviceId,
+            serverHostName: hostName,
+            protocolVersion: ARDConstants.protocolVersion
+        ))
+    }
+
+    private func handleClientFrameOnQueue(client: ClientSession, frame: WireFrame) {
+        switch frame.channel {
+        case .control:
+            guard let envelope = try? ControlEnvelope.decode(from: frame.payload) else { return }
+            handleControlEnvelopeOnQueue(client: client, envelope: envelope)
+
+        case .input:
+            guard client.isAuthenticated else { return }
+            // 本机回环连接如果客户端明确发送了输入，也正常响应（防死锁开关在控制端 UI 层默认保护）
+            guard let packet = InputPacket.deserialize(frame.payload) else { return }
+            inputInjector.inject(packet, targetDisplayID: client.streamRequest.displayID ?? activeCaptureDisplayID)
+
+        case .fileChunk:
+            guard client.isAuthenticated else { return }
+            guard let chunk = FileChunkPacket.deserialize(frame.payload) else { return }
+            client.writeIncomingFileChunk(chunk)
+
+        case .video:
+            break
+        }
+    }
+
+    private func handleControlEnvelopeOnQueue(client: ClientSession, envelope: ControlEnvelope) {
+        switch envelope {
+        case let .authResponse(clientDeviceId, clientName, hmacHex):
+            let ok = AuthCrypto.verifyResponse(
+                expectedPasscode: AppSettings.shared.accessPasscode,
+                nonce: client.challengeNonce,
+                clientDeviceId: clientDeviceId,
+                responseHex: hmacHex
+            )
+            if ok {
+                client.isAuthenticated = true
+                client.clientDeviceId = clientDeviceId
+                client.clientName = clientName
+                onClientSetChangedOnQueue()
+                let telemetry = currentTelemetrySnapshotOnQueue()
+                client.sendControl(.authResult(accepted: true, reason: nil, telemetry: telemetry))
+            } else {
+                client.sendControl(.authResult(accepted: false, reason: "访问配对码错误", telemetry: nil))
+                serverQueue.asyncAfter(deadline: .now() + 0.2) {
+                    client.close()
+                }
+            }
+
+        case let .ping(ts):
+            guard client.isAuthenticated else { return }
+            client.sendControl(.pong(timestampMs: ts))
+
+        case let .streamConfig(req):
+            guard client.isAuthenticated else { return }
+            client.streamRequest = req
+            client.needsKeyFrame = true
+            reconcileCaptureStreamOnQueue(forceKeyFrame: req.forceKeyFrame || req.tier != .idle)
+
+        case .requestKeyFrame:
+            guard client.isAuthenticated else { return }
+            client.needsKeyFrame = true
+            capturer.requestKeyFrame()
+
+        case let .setDisplayMode(req):
+            guard client.isAuthenticated else { return }
+            let (ok, msg) = DisplayHiDPIManager.shared.applyDisplayMode(displayID: req.displayID, modeID: req.modeID)
+            let telemetry = currentTelemetrySnapshotOnQueue()
+            client.sendControl(.displayModeResult(success: ok, message: msg, telemetry: telemetry))
+            broadcastTelemetryOnQueue(telemetry)
+            // 显示器切换 HiDPI 分辨率后自动刷新抓屏尺寸
+            serverQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+            }
+
+        case let .clipboardSync(clipMsg):
+            guard client.isAuthenticated else { return }
+            // 本机自环测试时跳过自己给自己写剪贴板
+            guard client.clientDeviceId != AppSettings.shared.deviceId else { return }
+            ClipboardSyncEngine.shared.applyRemoteClipboard(clipMsg)
+
+        case let .shellRequest(req):
+            guard client.isAuthenticated else { return }
+            let clientId = client.id
+            Task { [weak self] in
+                let res = await SystemMetricsAndShellService.shared.executeShell(req)
+                self?.serverQueue.async { [weak self] in
+                    self?.clients[clientId]?.sendControl(.shellResponse(res))
+                }
+            }
+
+        case let .adminAction(req):
+            guard client.isAuthenticated else { return }
+            let (ok, msg) = SystemMetricsAndShellService.shared.performAdminAction(req) { [weak self] enabled, text in
+                CurtainOverlayController.shared.setActive(enabled, message: text)
+                self?.serverQueue.asyncAfter(deadline: .now() + 0.15) {
+                    guard let self else { return }
+                    self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                }
+            }
+            client.sendControl(.adminActionResult(success: ok, message: msg))
+
+        case let .fileOffer(offer):
+            guard client.isAuthenticated else { return }
+            if let err = client.beginIncomingFile(offer) {
+                client.sendControl(.fileStatus(FileTransferStatus(
+                    transferId: offer.transferId,
+                    finished: true,
+                    savedPath: nil,
+                    errorMessage: err
+                )))
+            }
+
+        case let .fileFinish(transferId):
+            guard client.isAuthenticated else { return }
+            let status = client.finishIncomingFile(transferId: transferId)
+            client.sendControl(.fileStatus(status))
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Multi-Client Stream Arbitration & Backpressure
+
+    private func onClientSetChangedOnQueue() {
+        let authedClients = clients.values.filter(\.isAuthenticated)
+        let names = authedClients.map(\.clientName)
+        DispatchQueue.main.async {
+            self.connectedClientNames = names
+        }
+
+        if authedClients.isEmpty {
+            telemetryTimer?.cancel()
+            telemetryTimer = nil
+            if let token = clipboardToken {
+                ClipboardSyncEngine.shared.unsubscribe(token)
+                clipboardToken = nil
+            }
+            if CurtainOverlayController.shared.isActive {
+                CurtainOverlayController.shared.setActive(false)
+            }
+        } else {
+            ensureTelemetryTimerOnQueue()
+            ensureClipboardSubscriptionOnQueue()
+        }
+
+        reconcileCaptureStreamOnQueue(forceKeyFrame: false)
+    }
+
+    private func reconcileCaptureStreamOnQueue(forceKeyFrame: Bool, forceRestart: Bool = false) {
+        let activeSubscribers = clients.values.filter { $0.isAuthenticated && $0.streamRequest.tier != .idle }
+        guard !activeSubscribers.isEmpty else {
+            activeCaptureDisplayID = nil
+            Task { await capturer.stopCapture() }
+            return
+        }
+
+        // 选取订阅者中最高的画质/码率档位与最大窗口视口像素需求
+        let bestTier = activeSubscribers
+            .map(\.streamRequest.tier)
+            .max(by: { $0.targetAverageBitrate < $1.targetAverageBitrate }) ?? .wallPreview
+
+        let maxVPWidth = activeSubscribers.map(\.streamRequest.viewportPixelWidth).max() ?? 0
+        let maxVPHeight = activeSubscribers.map(\.streamRequest.viewportPixelHeight).max() ?? 0
+        let chosenDisplay = activeSubscribers.compactMap(\.streamRequest.displayID).first
+        let preferHEVC = activeSubscribers.allSatisfy(\.streamRequest.preferHEVC)
+
+        activeCaptureDisplayID = chosenDisplay
+        let merged = StreamConfigRequest(
+            tier: bestTier,
+            displayID: chosenDisplay,
+            viewportPixelWidth: maxVPWidth,
+            viewportPixelHeight: maxVPHeight,
+            preferHEVC: preferHEVC,
+            forceKeyFrame: forceKeyFrame
+        )
+
+        Task {
+            await capturer.applyConfiguration(merged, forceRestartStream: forceRestart)
+        }
+    }
+
+    private func broadcastVideoPacket(_ packet: VideoPacket) {
+        let frameData = WireFrame(channel: .video, payload: packet.serialize()).encode()
+        serverQueue.async { [weak self] in
+            guard let self else { return }
+            var someoneDroppedFrame = false
+            for client in self.clients.values where client.isAuthenticated && client.streamRequest.tier != .idle {
+                let sent = client.sendVideoRawFrame(frameData, isKeyFrame: packet.isKeyFrame)
+                if !sent {
+                    someoneDroppedFrame = true
+                }
+            }
+            if someoneDroppedFrame {
+                // 某客户端触发了 5M 带宽背压丢帧，稍后为其补发关键帧恢复解码参考链
+                self.capturer.requestKeyFrame()
+            }
+        }
+    }
+
+    private func ensureTelemetryTimerOnQueue() {
+        guard telemetryTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: serverQueue)
+        t.schedule(deadline: .now() + 3.0, repeating: 3.0, leeway: .milliseconds(400))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+        }
+        t.resume()
+        telemetryTimer = t
+    }
+
+    private func ensureClipboardSubscriptionOnQueue() {
+        guard clipboardToken == nil else { return }
+        clipboardToken = ClipboardSyncEngine.shared.subscribe { [weak self] msg in
+            self?.serverQueue.async {
+                guard let self else { return }
+                let localId = AppSettings.shared.deviceId
+                for client in self.clients.values where client.isAuthenticated && client.streamRequest.tier != .idle && client.streamRequest.tier != .wallPreview {
+                    guard client.clientDeviceId != localId else { continue }
+                    client.sendControl(.clipboardSync(msg))
+                }
+            }
+        }
+    }
+
+    private func currentTelemetrySnapshotOnQueue() -> SystemTelemetry {
+        let authedCount = clients.values.filter(\.isAuthenticated).count
+        return SystemMetricsAndShellService.shared.collectTelemetry(
+            curtainActive: CurtainOverlayController.shared.isActive,
+            activeControllers: authedCount
+        )
+    }
+
+    private func broadcastTelemetryOnQueue(_ telemetry: SystemTelemetry) {
+        for client in clients.values where client.isAuthenticated {
+            client.sendControl(.telemetryUpdate(telemetry))
+        }
+    }
+}
+
+// MARK: - Per-Client Connection Wrapper
+
+private final class ClientSession {
+    let id: UUID
+    let connection: NWConnection
+    let challengeNonce: String
+    let queue: DispatchQueue
+
+    var isAuthenticated = false
+    var clientDeviceId: String = ""
+    var clientName: String = "未知控制端"
+    var streamRequest = StreamConfigRequest(tier: .idle)
+    var needsKeyFrame = true
+
+    var onFrame: ((ClientSession, WireFrame) -> Void)?
+    var onDisconnect: ((UUID) -> Void)?
+
+    private let decoder = WireFrameDecoder()
+    private var isClosed = false
+    private var inFlightVideoFrames = 0
+    private var incomingFiles: [UUID: IncomingFileContext] = [:]
+
+    private struct IncomingFileContext {
+        let fileURL: URL
+        let handle: FileHandle
+    }
+
+    init(id: UUID, connection: NWConnection, challengeNonce: String, queue: DispatchQueue) {
+        self.id = id
+        self.connection = connection
+        self.challengeNonce = challengeNonce
+        self.queue = queue
+    }
+
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .failed, .cancelled:
+                self.cleanupAndNotify()
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        receiveLoop()
+    }
+
+    func close() {
+        guard !isClosed else { return }
+        isClosed = true
+        closeAllFileHandles()
+        connection.cancel()
+    }
+
+    func sendControl(_ envelope: ControlEnvelope) {
+        guard !isClosed, let frame = try? envelope.encodeFrame() else { return }
+        connection.send(content: frame.encode(), completion: .contentProcessed { _ in })
+    }
+
+    /// 带 TCP 背压保护的视频帧发送（在途积压 >= 3 帧时自动跳过 P 帧防止 5M 窄带宽下延迟累积）
+    func sendVideoRawFrame(_ encodedFrame: Data, isKeyFrame: Bool) -> Bool {
+        guard !isClosed else { return true }
+        if needsKeyFrame && !isKeyFrame {
+            return false
+        }
+        if !isKeyFrame && inFlightVideoFrames >= 3 {
+            needsKeyFrame = true
+            return false
+        }
+        if isKeyFrame {
+            needsKeyFrame = false
+        }
+
+        inFlightVideoFrames += 1
+        connection.send(content: encodedFrame, completion: .contentProcessed { [weak self] _ in
+            self?.queue.async {
+                guard let self else { return }
+                self.inFlightVideoFrames = max(0, self.inFlightVideoFrames - 1)
+            }
+        })
+        return true
+    }
+
+    // MARK: - Streaming File Receiver
+
+    func beginIncomingFile(_ offer: FileTransferOffer) -> String? {
+        guard let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+            return "无法定位被控端 Downloads 目录"
+        }
+        let cleanName = URL(fileURLWithPath: offer.fileName).lastPathComponent
+        let safeName = cleanName.isEmpty ? "RemoteFile_\(Int(Date().timeIntervalSince1970))" : cleanName
+        var destURL = downloadsDir.appendingPathComponent(safeName)
+
+        // 自动避免覆盖同名文件
+        let ext = destURL.pathExtension
+        let stem = destURL.deletingPathExtension().lastPathComponent
+        var suffix = 1
+        while FileManager.default.fileExists(atPath: destURL.path) {
+            let candidate = ext.isEmpty ? "\(stem) (\(suffix))" : "\(stem) (\(suffix)).\(ext)"
+            destURL = downloadsDir.appendingPathComponent(candidate)
+            suffix += 1
+        }
+
+        FileManager.default.createFile(atPath: destURL.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: destURL) else {
+            return "无法创建接收文件: \(destURL.lastPathComponent)"
+        }
+        incomingFiles[offer.transferId] = IncomingFileContext(fileURL: destURL, handle: handle)
+        return nil
+    }
+
+    func writeIncomingFileChunk(_ chunk: FileChunkPacket) {
+        guard let ctx = incomingFiles[chunk.transferId] else { return }
+        try? ctx.handle.write(contentsOf: chunk.data)
+    }
+
+    func finishIncomingFile(transferId: UUID) -> FileTransferStatus {
+        guard let ctx = incomingFiles.removeValue(forKey: transferId) else {
+            return FileTransferStatus(transferId: transferId, finished: true, savedPath: nil, errorMessage: "未找到传输上下文")
+        }
+        try? ctx.handle.synchronize()
+        try? ctx.handle.close()
+        return FileTransferStatus(transferId: transferId, finished: true, savedPath: ctx.fileURL.path, errorMessage: nil)
+    }
+
+    private func closeAllFileHandles() {
+        for ctx in incomingFiles.values {
+            try? ctx.handle.close()
+        }
+        incomingFiles.removeAll()
+    }
+
+    private func receiveLoop() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 128 * 1024) { [weak self] content, _, isComplete, error in
+            guard let self, !self.isClosed else { return }
+
+            if let data = content, !data.isEmpty {
+                do {
+                    let frames = try self.decoder.feed(data)
+                    for frame in frames {
+                        self.onFrame?(self, frame)
+                    }
+                } catch {
+                    self.cleanupAndNotify()
+                    return
+                }
+            }
+
+            if isComplete || error != nil {
+                self.cleanupAndNotify()
+                return
+            }
+
+            self.receiveLoop()
+        }
+    }
+
+    private func cleanupAndNotify() {
+        guard !isClosed else { return }
+        isClosed = true
+        closeAllFileHandles()
+        connection.cancel()
+        onDisconnect?(id)
+    }
+}

@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.0.1)'
+        required: true
+        default: 'v0.0.1'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    name: Build & Publish macOS Release
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          printf "%s\n" "${VERSION}" > VERSION
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      # 仅执行 Release 构建打包，跳过测试以最大化缩短流水线耗时（完整测试已在发版前于本地强制执行）
+      - name: Build & Package MacARD.app (Release, skip tests)
+        run: |
+          chmod +x scripts/build-app.sh
+          ./scripts/build-app.sh --zip
+
+      - name: Compose minimalist release page & publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import datetime, os, subprocess, textwrap
+
+          tag = os.environ["TAG"]
+          zip_file = "dist/MacARD-macos-arm64.zip"
+          sha_file = "dist/MacARD-macos-arm64.zip.sha256"
+
+          with open(sha_file, "r", encoding="utf-8") as f:
+              sha256_hash = f.read().strip().split()[0]
+
+          zip_size_mb = f"{os.path.getsize(zip_file) / (1024 * 1024):.2f} MB"
+          release_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+          tags_out = subprocess.check_output(["git", "tag", "--sort=-v:refname"], text=True).splitlines()
+          prev_tags = [t for t in tags_out if t.startswith("v") and t != tag]
+          prev_tag = prev_tags[0] if prev_tags else ""
+
+          changes = ""
+          if prev_tag:
+              changes = subprocess.check_output(
+                  ["git", "log", f"{prev_tag}..{tag}", "--no-merges", "--pretty=format:- %s (`%h`)"],
+                  text=True,
+              ).strip()
+
+          if not changes:
+              changes = "\n".join([
+                  "- 纯原生 macOS 控制端与被控端二合一架构 (`ScreenCaptureKit` + `VideoToolbox` + `Network.framework`)",
+                  "- 针对 ≤ 5 Mbps 窄带宽调优的 HEVC (H.265) 零 B 帧实时硬编解码与静止帧 0 带宽跳过机制",
+                  "- 支持 4K 显示器一键切换远程 2K HiDPI (`2560×1440 HiDPI`) 及单机/全局默认连接分辨率自动应用",
+                  "- 本地窗口比例自适应与视口像素动态缩放推流",
+                  "- 多机低码率实时屏幕墙、ARD 窗帘隐私遮罩、双向防回环剪贴板、批量 UNIX 命令与限速文件投递",
+                  "- 现代化工具极简风 UI 与 GitHub Releases 原生一键自更新",
+              ])
+
+          notes = f"""`macOS 14.0+` · `Apple Silicon (arm64)` · `{release_date}`
+
+          ---
+
+          ### 变更摘要
+
+          {changes}
+
+          ---
+
+          ### 发行构件
+
+          | 文件 | 架构 | 体积 | SHA-256 |
+          | :--- | :--- | :--- | :--- |
+          | `MacARD-macos-arm64.zip` | `arm64` | `{zip_size_mb}` | `{sha256_hash}` |
+
+          ---
+
+          ### 安装与升级
+
+          - **应用内自更新**：已安装用户点击主窗口右上角版本号胶囊即可一键升级并自动重启。
+          - **首次手动安装**：下载解压 `MacARD-macos-arm64.zip`，将 `MacARD.app` 拖入 `/Applications`（若遇系统拦截可执行 `xattr -cr /Applications/MacARD.app`）。
+          """
+
+          with open("dist/RELEASE_NOTES.md", "w", encoding="utf-8") as out:
+              out.write(textwrap.dedent(notes).strip() + "\n")
+          PY
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" \
+              --title "MacARD ${TAG}" \
+              --notes-file "dist/RELEASE_NOTES.md"
+            gh release upload "${TAG}" "dist/MacARD-macos-arm64.zip" "dist/MacARD-macos-arm64.zip.sha256" --clobber
+          else
+            gh release create "${TAG}" "dist/MacARD-macos-arm64.zip" "dist/MacARD-macos-arm64.zip.sha256" \
+              --title "MacARD ${TAG}" \
+              --notes-file "dist/RELEASE_NOTES.md"
+          fi

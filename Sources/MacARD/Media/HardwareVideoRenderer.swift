@@ -1,0 +1,427 @@
+import AppKit
+import ARDCore
+import AVFoundation
+import CoreMedia
+import Foundation
+import SwiftUI
+
+/// 基于 AVSampleBufferDisplayLayer 的零拷贝 GPU 硬件解码渲染器（同时用于多机屏幕墙与全屏 HiDPI 远控窗口）
+public final class HardwareVideoSurfaceView: NSView {
+    public let videoLayer = AVSampleBufferDisplayLayer()
+
+    /// 当远程画面逻辑尺寸更新时回调（用于远控窗口自适应宽高比）
+    public var onRemoteDimensionsChanged: ((CGSize) -> Void)?
+    /// 当发生解码缺关键帧时请求上游补发 IDR
+    public var onNeedsKeyFrame: (() -> Void)?
+
+    private let decodeQueue = DispatchQueue(label: "com.macard.video.decoder", qos: .userInteractive)
+    private var formatDescription: CMVideoFormatDescription?
+    private var activeCodec: VideoCodecKind?
+    private var activeEncodedWidth: UInt16 = 0
+    private var activeEncodedHeight: UInt16 = 0
+    private(set) public var remoteLogicalSize: CGSize = .zero
+    private var waitingForKeyFrame = true
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupLayer()
+    }
+
+    public required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupLayer()
+    }
+
+    private func setupLayer() {
+        wantsLayer = true
+        layer = CALayer()
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 1.0).cgColor
+
+        videoLayer.videoGravity = .resizeAspect
+        videoLayer.backgroundColor = NSColor.clear.cgColor
+        videoLayer.anchorPoint = CGPoint(x: 0, y: 0)
+        layer?.addSublayer(videoLayer)
+    }
+
+    public override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.bounds = bounds
+        videoLayer.position = .zero
+        if let scale = window?.backingScaleFactor {
+            layer?.contentsScale = scale
+            videoLayer.contentsScale = scale
+        }
+        CATransaction.commit()
+    }
+
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if let scale = window?.backingScaleFactor {
+            layer?.contentsScale = scale
+            videoLayer.contentsScale = scale
+        }
+    }
+
+    /// 计算 resizeAspect 模式下远程桌面画面在当前 NSView 内的精确显示区域（用于精准归一化鼠标坐标，忽略黑边）
+    public func activeVideoContentRect() -> CGRect {
+        let viewBounds = bounds
+        guard viewBounds.width > 1, viewBounds.height > 1 else { return viewBounds }
+        let refSize = remoteLogicalSize.width > 0 && remoteLogicalSize.height > 0
+            ? remoteLogicalSize
+            : CGSize(width: CGFloat(max(1, activeEncodedWidth)), height: CGFloat(max(1, activeEncodedHeight)))
+
+        guard refSize.width > 0, refSize.height > 0 else { return viewBounds }
+
+        let viewAspect = viewBounds.width / viewBounds.height
+        let videoAspect = refSize.width / refSize.height
+
+        if abs(viewAspect - videoAspect) < 0.002 {
+            return viewBounds
+        } else if viewAspect > videoAspect {
+            // 左右留黑边
+            let drawH = viewBounds.height
+            let drawW = drawH * videoAspect
+            let originX = (viewBounds.width - drawW) * 0.5
+            return CGRect(x: originX, y: 0, width: drawW, height: drawH)
+        } else {
+            // 上下留黑边
+            let drawW = viewBounds.width
+            let drawH = drawW / videoAspect
+            let originY = (viewBounds.height - drawH) * 0.5
+            return CGRect(x: 0, y: originY, width: drawW, height: drawH)
+        }
+    }
+
+    /// 将 NSView 内部的本地点转换为远程桌面左上角原点的归一化坐标 (0.0~1.0)
+    public func normalizedRemotePoint(from viewPoint: CGPoint, clampToEdge: Bool = false) -> (Float, Float)? {
+        let rect = activeVideoContentRect()
+        guard rect.width > 1, rect.height > 1 else { return nil }
+
+        if !clampToEdge && !rect.contains(viewPoint) {
+            return nil
+        }
+
+        let rawX = (viewPoint.x - rect.minX) / rect.width
+        // NSView 默认左下角为 (0,0)，而 macOS CGDisplay / CGEvent 桌面坐标左上角为 (0,0)，在此翻转 Y 轴
+        let rawY = 1.0 - ((viewPoint.y - rect.minY) / rect.height)
+
+        let clampedX = Float(min(1.0, max(0.0, rawX)))
+        let clampedY = Float(min(1.0, max(0.0, rawY)))
+        return (clampedX, clampedY)
+    }
+
+    public func resetDecoder() {
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.formatDescription = nil
+            self.waitingForKeyFrame = true
+            DispatchQueue.main.async {
+                self.videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+            }
+        }
+    }
+
+    /// 送入网络收到的二进制 HEVC/H.264 视频帧，由 GPU 直接零拷贝硬解上屏
+    public func enqueue(_ packet: VideoPacket) {
+        let newLogical = CGSize(width: CGFloat(packet.logicalWidth), height: CGFloat(packet.logicalHeight))
+        if newLogical.width > 0 && newLogical.height > 0 && newLogical != remoteLogicalSize {
+            remoteLogicalSize = newLogical
+            let cb = onRemoteDimensionsChanged
+            DispatchQueue.main.async {
+                cb?(newLogical)
+            }
+        }
+
+        decodeQueue.async { [weak self] in
+            self?.decodePacketOnQueue(packet)
+        }
+    }
+
+    private func decodePacketOnQueue(_ packet: VideoPacket) {
+        let resolutionChanged = (packet.encodedWidth != activeEncodedWidth)
+            || (packet.encodedHeight != activeEncodedHeight)
+            || (packet.codec != activeCodec)
+
+        if packet.isKeyFrame, !packet.parameterSets.isEmpty {
+            if let desc = Self.buildFormatDescription(codec: packet.codec, parameterSets: packet.parameterSets) {
+                formatDescription = desc
+                activeCodec = packet.codec
+                activeEncodedWidth = packet.encodedWidth
+                activeEncodedHeight = packet.encodedHeight
+                waitingForKeyFrame = false
+            }
+        } else if resolutionChanged {
+            waitingForKeyFrame = true
+            formatDescription = nil
+            onNeedsKeyFrame?()
+            return
+        }
+
+        guard !waitingForKeyFrame, let formatDesc = formatDescription else {
+            onNeedsKeyFrame?()
+            return
+        }
+
+        guard let sampleBuffer = Self.createSampleBuffer(
+            naluData: packet.naluData,
+            formatDescription: formatDesc,
+            timestampUs: packet.timestampUs,
+            isKeyFrame: packet.isKeyFrame
+        ) else {
+            return
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let renderer = self.videoLayer.sampleBufferRenderer
+            if renderer.status == .failed {
+                renderer.flush()
+                self.waitingForKeyFrame = true
+                self.onNeedsKeyFrame?()
+                return
+            }
+            if renderer.isReadyForMoreMediaData {
+                renderer.enqueue(sampleBuffer)
+            }
+        }
+    }
+
+    // MARK: - CoreMedia Builders
+
+    private static func buildFormatDescription(codec: VideoCodecKind, parameterSets: [Data]) -> CMVideoFormatDescription? {
+        guard !parameterSets.isEmpty else { return nil }
+        return withPinnedPointers(of: parameterSets) { pointers, sizes in
+            var desc: CMFormatDescription?
+            let status: OSStatus
+            switch codec {
+            case .hevc:
+                guard pointers.count >= 3 else { return nil }
+                status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: pointers.count,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    extensions: nil,
+                    formatDescriptionOut: &desc
+                )
+            case .h264:
+                guard pointers.count >= 2 else { return nil }
+                status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: pointers.count,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &desc
+                )
+            }
+            return status == noErr ? desc : nil
+        }
+    }
+
+    private static func withPinnedPointers<R>(
+        of buffers: [Data],
+        body: ([UnsafePointer<UInt8>], [Int]) -> R
+    ) -> R {
+        func recurse(index: Int, ptrs: [UnsafePointer<UInt8>], sizes: [Int]) -> R {
+            if index == buffers.count {
+                return body(ptrs, sizes)
+            }
+            return buffers[index].withUnsafeBytes { rawBuf in
+                let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress!
+                var nextPtrs = ptrs
+                var nextSizes = sizes
+                nextPtrs.append(ptr)
+                nextSizes.append(buffers[index].count)
+                return recurse(index: index + 1, ptrs: nextPtrs, sizes: nextSizes)
+            }
+        }
+        return recurse(index: 0, ptrs: [], sizes: [])
+    }
+
+    private static func createSampleBuffer(
+        naluData: Data,
+        formatDescription: CMVideoFormatDescription,
+        timestampUs: UInt64,
+        isKeyFrame: Bool
+    ) -> CMSampleBuffer? {
+        let len = naluData.count
+        guard len > 0 else { return nil }
+
+        var blockBuffer: CMBlockBuffer?
+        let createStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: len,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: len,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard createStatus == kCMBlockBufferNoErr, let block = blockBuffer else { return nil }
+
+        let replaceStatus = naluData.withUnsafeBytes { rawBuf -> OSStatus in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: block,
+                offsetIntoDestination: 0,
+                dataLength: len
+            )
+        }
+        guard replaceStatus == kCMBlockBufferNoErr else { return nil }
+
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: CMTime(value: CMTimeValue(timestampUs), timescale: 1_000_000),
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = len
+        var sampleBuffer: CMSampleBuffer?
+        let sbStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: formatDescription,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard sbStatus == noErr, let sb = sampleBuffer else { return nil }
+
+        // 指示 AVSampleBufferDisplayLayer 零排队缓冲立即硬解渲染上屏
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+            if !isKeyFrame {
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
+        }
+        return sb
+    }
+}
+
+/// 用于屏幕墙小卡片预览的轻量 SwiftUI 包装器
+public struct PassiveVideoPreviewRepresentable: NSViewRepresentable {
+    public let streamFeed: VideoFrameBroadcaster
+
+    public init(streamFeed: VideoFrameBroadcaster) {
+        self.streamFeed = streamFeed
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    public func makeNSView(context: Context) -> HardwareVideoSurfaceView {
+        let view = HardwareVideoSurfaceView()
+        context.coordinator.bind(view: view, to: streamFeed)
+        return view
+    }
+
+    public func updateNSView(_ nsView: HardwareVideoSurfaceView, context: Context) {
+        context.coordinator.bind(view: nsView, to: streamFeed)
+    }
+
+    public static func dismantleNSView(_ nsView: HardwareVideoSurfaceView, coordinator: Coordinator) {
+        coordinator.unbind()
+    }
+
+    public final class Coordinator {
+        private weak var currentFeed: VideoFrameBroadcaster?
+        private var token: UUID?
+
+        func bind(view: HardwareVideoSurfaceView, to feed: VideoFrameBroadcaster) {
+            if currentFeed === feed, token != nil { return }
+            unbind()
+            currentFeed = feed
+            view.onNeedsKeyFrame = { [weak feed] in
+                feed?.onNeedsKeyFrame?()
+            }
+            token = feed.addListener { [weak view] packet in
+                view?.enqueue(packet)
+            }
+        }
+
+        func unbind() {
+            if let token, let currentFeed {
+                currentFeed.removeListener(token)
+            }
+            token = nil
+            currentFeed = nil
+        }
+    }
+}
+
+/// 轻量视频帧多播器：同一台远程主机的视频流可同时零拷贝喂给屏幕墙卡片与独立远控窗口，并自动缓存最近一帧关键帧秒开画面
+public final class VideoFrameBroadcaster {
+    public var onNeedsKeyFrame: (() -> Void)?
+
+    private let lock = NSLock()
+    private var listeners: [UUID: (VideoPacket) -> Void] = [:]
+    private var cachedKeyFrame: VideoPacket?
+
+    public init() {}
+
+    @discardableResult
+    public func addListener(_ handler: @escaping (VideoPacket) -> Void) -> UUID {
+        let id = UUID()
+        lock.lock()
+        listeners[id] = handler
+        let lastKey = cachedKeyFrame
+        lock.unlock()
+
+        if let lastKey {
+            handler(lastKey)
+        } else {
+            onNeedsKeyFrame?()
+        }
+        return id
+    }
+
+    public func removeListener(_ id: UUID) {
+        lock.lock()
+        listeners.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    public var hasListeners: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !listeners.isEmpty
+    }
+
+    public func clearCache() {
+        lock.lock()
+        cachedKeyFrame = nil
+        lock.unlock()
+    }
+
+    public func broadcast(_ packet: VideoPacket) {
+        lock.lock()
+        if packet.isKeyFrame {
+            cachedKeyFrame = packet
+        }
+        let targets = Array(listeners.values)
+        lock.unlock()
+
+        for target in targets {
+            target(packet)
+        }
+    }
+}

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Git pre-push 守护钩子：
+# 当推送包含版本标签 (refs/tags/v*) 时，强制在本地先通过完整的 swift test，
+# 确保线上 GitHub Actions 流水线无需运行测试即可安全极速发版。
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    if [[ "${remote_ref}" == refs/tags/v* ]] && [[ "${local_sha}" != "0000000000000000000000000000000000000000" ]]; then
+        echo "==> [pre-push] 检测到正在推送发版标签 ${remote_ref#refs/tags/}，正在本地执行完整测试..."
+        swift test
+        echo "==> [pre-push] 本地完整测试全部通过，放行推送。"
+        break
+    fi
+done
+
+exit 0

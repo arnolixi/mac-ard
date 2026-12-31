@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_NAME="MacARD"
+BUNDLE_ID="com.macard.unified"
+VERSION_FILE="${ROOT_DIR}/VERSION"
+APP_VERSION="$(tr -d '[:space:]' < "${VERSION_FILE}" 2>/dev/null || echo "0.0.1")"
+DIST_DIR="${ROOT_DIR}/dist"
+APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
+CONTENTS_DIR="${APP_BUNDLE}/Contents"
+MACOS_DIR="${CONTENTS_DIR}/MacOS"
+RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+ZIP_NAME="${APP_NAME}-macos-arm64.zip"
+ZIP_PATH="${DIST_DIR}/${ZIP_NAME}"
+
+BUILD_ZIP=false
+RUN_APP=false
+for arg in "$@"; do
+    case "$arg" in
+        --zip) BUILD_ZIP=true ;;
+        --run) RUN_APP=true ;;
+    esac
+done
+
+echo "==> [1/4] 编译 Release 优化版 ${APP_NAME} v${APP_VERSION} (arm64)..."
+cd "${ROOT_DIR}"
+swift build -c release --product "${APP_NAME}"
+
+BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+if [[ ! -f "${BIN_PATH}" ]]; then
+    echo "错误: 未找到编译产物 ${BIN_PATH}" >&2
+    exit 1
+fi
+
+echo "==> [2/4] 组装应用包 ${APP_BUNDLE} (v${APP_VERSION})..."
+rm -rf "${APP_BUNDLE}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
+
+cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
+chmod +x "${MACOS_DIR}/${APP_NAME}"
+
+cat > "${CONTENTS_DIR}/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleExecutable</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleIdentifier</key>
+    <string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${APP_VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${APP_VERSION}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>MacARD 需要访问本地网络，以便通过 Bonjour 自动发现并连接局域网内的 Mac 设备。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_macard._tcp</string>
+    </array>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>MacARD 作为被控端时需要屏幕录制权限以硬件加速传输桌面画面。</string>
+</dict>
+</plist>
+EOF
+
+plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
+
+echo "==> [3/4] 执行代码签名..."
+SIGN_IDENTITY="-"
+DETECTED_CERT="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/ {print $2; exit}')"
+if [[ -z "${DETECTED_CERT}" ]]; then
+    DETECTED_CERT="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/"/ {print $2; exit}')"
+fi
+
+if [[ -n "${DETECTED_CERT}" ]]; then
+    SIGN_IDENTITY="${DETECTED_CERT}"
+    echo "    使用固定证书签名: \"${SIGN_IDENTITY}\""
+else
+    echo "    使用 Ad-hoc 签名 (-)"
+fi
+
+if ! codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "${BUNDLE_ID}" "${APP_BUNDLE}" 2>/dev/null; then
+    codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${APP_BUNDLE}"
+fi
+
+echo "==> [4/4] 校验签名与归档..."
+codesign --verify --deep --strict "${APP_BUNDLE}"
+APP_SIZE="$(du -sh "${APP_BUNDLE}" | awk '{print $1}')"
+echo "✅ 构建完成: ${APP_BUNDLE} (v${APP_VERSION}, 大小: ${APP_SIZE})"
+
+if [[ "${BUILD_ZIP}" == "true" ]]; then
+    rm -f "${ZIP_PATH}" "${ZIP_PATH}.sha256"
+    ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_PATH}"
+    (cd "${DIST_DIR}" && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+    ZIP_SIZE="$(du -sh "${ZIP_PATH}" | awk '{print $1}')"
+    echo "✅ 发行归档已生成: ${ZIP_PATH} (${ZIP_SIZE})"
+    cat "${ZIP_PATH}.sha256"
+fi
+
+if [[ "${RUN_APP}" == "true" ]]; then
+    open "${APP_BUNDLE}"
+fi

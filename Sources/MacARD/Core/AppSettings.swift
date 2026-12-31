@@ -1,0 +1,139 @@
+import ARDCore
+import Foundation
+
+/// 全局轻量持久化配置（同时服务于本机被控守护端与主控端）
+public final class AppSettings: ObservableObject {
+    public static let shared = AppSettings()
+
+    private let defaults = UserDefaults.standard
+    private enum Keys {
+        static let deviceId = "macard.deviceId"
+        static let accessPasscode = "macard.accessPasscode"
+        static let agentEnabled = "macard.agentEnabled"
+        static let listenPort = "macard.listenPort"
+        static let clipboardSyncEnabled = "macard.clipboardSyncEnabled"
+        static let defaultQualityTier = "macard.defaultQualityTier"
+        static let adaptiveResolutionEnabled = "macard.adaptiveResolutionEnabled"
+        static let preferHEVC = "macard.preferHEVC"
+        static let globalDefaultResolution = "macard.globalDefaultResolution"
+        static let perHostResolutionPrefix = "macard.hostDefaultRes."
+    }
+
+    public let deviceId: String
+
+    @Published public var accessPasscode: String {
+        didSet { defaults.set(accessPasscode, forKey: Keys.accessPasscode) }
+    }
+
+    @Published public var agentEnabled: Bool {
+        didSet { defaults.set(agentEnabled, forKey: Keys.agentEnabled) }
+    }
+
+    @Published public var listenPort: UInt16 {
+        didSet { defaults.set(Int(listenPort), forKey: Keys.listenPort) }
+    }
+
+    @Published public var clipboardSyncEnabled: Bool {
+        didSet { defaults.set(clipboardSyncEnabled, forKey: Keys.clipboardSyncEnabled) }
+    }
+
+    @Published public var defaultQualityTier: StreamQualityTier {
+        didSet { defaults.set(defaultQualityTier.rawValue, forKey: Keys.defaultQualityTier) }
+    }
+
+    @Published public var adaptiveResolutionEnabled: Bool {
+        didSet { defaults.set(adaptiveResolutionEnabled, forKey: Keys.adaptiveResolutionEnabled) }
+    }
+
+    @Published public var preferHEVC: Bool {
+        didSet { defaults.set(preferHEVC, forKey: Keys.preferHEVC) }
+    }
+
+    /// 连接远程桌面时的全局默认分辨率（nil 表示保持远程当前分辨率不自动修改）
+    @Published public var globalDefaultResolution: PreferredResolutionSpec? {
+        didSet {
+            if let spec = globalDefaultResolution, let data = try? JSONEncoder().encode(spec) {
+                defaults.set(data, forKey: Keys.globalDefaultResolution)
+            } else {
+                defaults.removeObject(forKey: Keys.globalDefaultResolution)
+            }
+        }
+    }
+
+    private init() {
+        if let savedId = defaults.string(forKey: Keys.deviceId), !savedId.isEmpty {
+            self.deviceId = savedId
+        } else {
+            let newId = UUID().uuidString.lowercased()
+            defaults.set(newId, forKey: Keys.deviceId)
+            self.deviceId = newId
+        }
+
+        if let savedPass = defaults.string(forKey: Keys.accessPasscode), !savedPass.isEmpty {
+            self.accessPasscode = savedPass
+        } else {
+            let randomPin = String(format: "%06d", Int.random(in: 100_000...999_999))
+            defaults.set(randomPin, forKey: Keys.accessPasscode)
+            self.accessPasscode = randomPin
+        }
+
+        if defaults.object(forKey: Keys.agentEnabled) == nil {
+            defaults.set(true, forKey: Keys.agentEnabled)
+        }
+        self.agentEnabled = defaults.bool(forKey: Keys.agentEnabled)
+
+        let savedPort = defaults.integer(forKey: Keys.listenPort)
+        self.listenPort = savedPort > 1024 && savedPort <= 65535 ? UInt16(savedPort) : ARDConstants.defaultPort
+
+        if defaults.object(forKey: Keys.clipboardSyncEnabled) == nil {
+            defaults.set(true, forKey: Keys.clipboardSyncEnabled)
+        }
+        self.clipboardSyncEnabled = defaults.bool(forKey: Keys.clipboardSyncEnabled)
+
+        if let rawTier = defaults.string(forKey: Keys.defaultQualityTier),
+           let tier = StreamQualityTier(rawValue: rawTier) {
+            self.defaultQualityTier = tier
+        } else {
+            self.defaultQualityTier = .balanced5M
+        }
+
+        if defaults.object(forKey: Keys.adaptiveResolutionEnabled) == nil {
+            defaults.set(true, forKey: Keys.adaptiveResolutionEnabled)
+        }
+        self.adaptiveResolutionEnabled = defaults.bool(forKey: Keys.adaptiveResolutionEnabled)
+
+        if defaults.object(forKey: Keys.preferHEVC) == nil {
+            defaults.set(true, forKey: Keys.preferHEVC)
+        }
+        self.preferHEVC = defaults.bool(forKey: Keys.preferHEVC)
+
+        if let resData = defaults.data(forKey: Keys.globalDefaultResolution),
+           let spec = try? JSONDecoder().decode(PreferredResolutionSpec.self, from: resData) {
+            self.globalDefaultResolution = spec
+        } else {
+            self.globalDefaultResolution = nil
+        }
+    }
+
+    public func regeneratePasscode() {
+        accessPasscode = String(format: "%06d", Int.random(in: 100_000...999_999))
+    }
+
+    /// 读取单台远程主机绑定的专属默认连接分辨率
+    public func preferredResolution(for peerId: String) -> PreferredResolutionSpec? {
+        guard let data = defaults.data(forKey: Keys.perHostResolutionPrefix + peerId) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(PreferredResolutionSpec.self, from: data)
+    }
+
+    /// 保存或清除单台远程主机绑定的专属默认连接分辨率
+    public func setPreferredResolution(_ spec: PreferredResolutionSpec?, for peerId: String) {
+        let key = Keys.perHostResolutionPrefix + peerId
+        if let spec, let data = try? JSONEncoder().encode(spec) {
+            defaults.set(data, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+}

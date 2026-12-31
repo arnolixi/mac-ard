@@ -1,0 +1,15 @@
+# Swift Package Manager & Xcode build artifacts
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/project.xcworkspace/
+*.xcodeproj/xcuserdata/
+xcuserdata/
+
+# Packaged outputs
+dist/
+
+# macOS system files
+.DS_Store
+*.swp
+*~

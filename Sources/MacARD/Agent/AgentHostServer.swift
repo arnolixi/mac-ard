@@ -380,6 +380,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         case let .adminAction(req):
             guard client.isAuthenticated else { return }
+            let previousVirtualID = VirtualDisplayAndPowerManager.shared.virtualDisplayID
             let (ok, msg) = SystemMetricsAndShellService.shared.performAdminAction(req) { [weak self] enabled, text in
                 CurtainOverlayController.shared.setActive(enabled, message: text)
                 self?.serverQueue.asyncAfter(deadline: .now() + 0.15) {
@@ -391,15 +392,30 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             // 若切换了虚拟显示屏或唤醒状态，自动刷新抓屏流与显示器列表遥测
             switch req.action {
             case .enableVirtualDisplayMain, .enableVirtualDisplayExtended, .disableVirtualDisplay, .wakeDisplay, .sleepDisplay:
-                if req.action == .disableVirtualDisplay || req.action == .enableVirtualDisplayMain {
-                    client.streamRequest = StreamConfigRequest(
-                        tier: client.streamRequest.tier,
-                        displayID: VirtualDisplayAndPowerManager.shared.virtualDisplayID,
-                        viewportPixelWidth: client.streamRequest.viewportPixelWidth,
-                        viewportPixelHeight: client.streamRequest.viewportPixelHeight,
-                        preferHEVC: client.streamRequest.preferHEVC,
-                        forceKeyFrame: true
-                    )
+                if req.action == .enableVirtualDisplayMain || req.action == .sleepDisplay {
+                    for session in clients.values where session.isAuthenticated {
+                        session.streamRequest = StreamConfigRequest(
+                            tier: session.streamRequest.tier,
+                            displayID: nil,
+                            viewportPixelWidth: session.streamRequest.viewportPixelWidth,
+                            viewportPixelHeight: session.streamRequest.viewportPixelHeight,
+                            preferHEVC: session.streamRequest.preferHEVC,
+                            forceKeyFrame: true
+                        )
+                    }
+                } else if req.action == .disableVirtualDisplay {
+                    for session in clients.values where session.isAuthenticated {
+                        if session.id == client.id || (previousVirtualID != nil && session.streamRequest.displayID == previousVirtualID) {
+                            session.streamRequest = StreamConfigRequest(
+                                tier: session.streamRequest.tier,
+                                displayID: nil,
+                                viewportPixelWidth: session.streamRequest.viewportPixelWidth,
+                                viewportPixelHeight: session.streamRequest.viewportPixelHeight,
+                                preferHEVC: session.streamRequest.preferHEVC,
+                                forceKeyFrame: true
+                            )
+                        }
+                    }
                 }
                 serverQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
                     guard let self else { return }

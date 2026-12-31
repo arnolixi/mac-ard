@@ -54,5 +54,7 @@ final class VideoReceptionStatsTests: XCTestCase {
             codec: .hevc, encodedWidth: 428, encodedHeight: 800, logicalWidth: 1028, logicalHeight: 1920
         )
         XCTAssertTrue(portrait.looksLikeWallPreview)
+        XCTAssertTrue(packet(width: 800, height: 428).looksLikeWallPreview)
+        XCTAssertFalse(packet(width: 2880, height: 1542).looksLikeWallPreview)
     }
 }

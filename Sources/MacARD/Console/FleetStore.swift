@@ -336,7 +336,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     public func sendAdminAction(_ kind: AdminActionKind, message: String? = nil) {
-        if kind == .enableVirtualDisplayMain || kind == .disableVirtualDisplay {
+        if kind == .enableVirtualDisplayMain || kind == .disableVirtualDisplay || kind == .sleepDisplay {
             selectedDisplayID = nil
         }
         sendControl(.adminAction(AdminActionRequest(action: kind, message: message)))
@@ -757,6 +757,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         case let .pong(sentMs):
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let rtt = max(1, Int(nowMs - sentMs))
+            udpReceiver?.updateRTT(Double(rtt) / 1000.0)
             DispatchQueue.main.async {
                 self.pingRTTMs = rtt
             }

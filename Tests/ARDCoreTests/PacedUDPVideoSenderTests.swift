@@ -91,4 +91,44 @@ final class PacedUDPVideoSenderTests: XCTestCase {
             }
         }
     }
+
+    func testNarrowbandTiersStayWithinFiveMbpsCeiling() {
+        let fiveMbpsWireBytesPerSec = 625_000
+        for tier in [StreamQualityTier.wallPreview, .ecoLowBW, .balanced5M, .ultra5M] {
+            for payloadBytes in [1_200, 24_000, 220_000] {
+                let budget = PacedUDPVideoSender.transferBudget(payloadBytes: payloadBytes, tier: tier)
+                XCTAssertNotNil(budget, "\(tier.rawValue) 应生成有效预算")
+                if let budget {
+                    XCTAssertLessThanOrEqual(budget.bytesPerSecond, fiveMbpsWireBytesPerSec)
+                }
+            }
+        }
+        let highSpeed = PacedUDPVideoSender.transferBudget(payloadBytes: 400_000, tier: .highSpeed12M)
+        XCTAssertGreaterThan(highSpeed?.bytesPerSecond ?? 0, fiveMbpsWireBytesPerSec)
+    }
+
+    func testTransientCompletionJitterBelowFrameDeadlineDoesNotKillSender() {
+        let sent = DispatchSemaphore(value: 0)
+        var failures = 0
+        var delivered: [UInt64] = []
+        let sender = PacedUDPVideoSender(codec: codec, queue: queue, onSent: {
+            delivered.append($0)
+            sent.signal()
+        }, onFailure: {
+            failures += 1
+        }) { [queue] packets, complete in
+            queue.asyncAfter(deadline: .now() + .milliseconds(95)) {
+                for _ in packets { complete(true) }
+            }
+        }
+        queue.sync {
+            XCTAssertTrue(sender.enqueue(Data(repeating: 7, count: 2_000), sequence: 1, tier: .balanced5M))
+        }
+        XCTAssertEqual(sent.wait(timeout: .now() + 2), .success)
+        queue.sync {
+            sender.stop()
+            XCTAssertEqual(failures, 0)
+            XCTAssertEqual(delivered, [1])
+        }
+    }
 }

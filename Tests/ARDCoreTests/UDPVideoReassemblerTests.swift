@@ -183,4 +183,32 @@ final class UDPVideoReassemblerTests: XCTestCase {
             XCTAssertEqual(receiver.receive(changed, now: 0), .failed)
         }
     }
+
+    func testWANHighRTTRepairAndConsecutiveMissingFragmentsRecoverCleanly() {
+        var receiver = UDPVideoReassembler()
+        let wanRTT: TimeInterval = 0.110
+        let frame1 = video(bytes: chunk + 64)
+        let frame2 = video(bytes: chunk + 80)
+
+        // 连续两帧在 t=0..0.002 各丢第 0 片，跨网 RTT 为 110ms（超过原 80ms 停滞上限）
+        XCTAssertEqual(receiver.receive(fragment(1, 1, of: frame1), now: 0.000), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(2, 1, of: frame2), now: 0.002), .waiting)
+
+        let repair1 = receiver.takeRepairRequest(now: 0.015, rtt: wanRTT)
+        XCTAssertEqual(repair1?.sequence, 1)
+        XCTAssertEqual(repair1?.indices, [0])
+
+        // 等待队首补片往返期间（> 80ms），队首与排队中的第 2 帧均不应误超时
+        XCTAssertEqual(receiver.tick(now: 0.095), .waiting)
+        XCTAssertEqual(receiver.tick(now: 0.130), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame1), now: 0.135), .frames([frame1]))
+
+        // 第 2 帧晋升队首后立即发起补片，并在第二个 WAN RTT 后完整交付
+        let repair2 = receiver.takeRepairRequest(now: 0.140, rtt: wanRTT)
+        XCTAssertEqual(repair2?.sequence, 2)
+        XCTAssertEqual(repair2?.indices, [0])
+        XCTAssertEqual(receiver.tick(now: 0.240), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(2, 0, of: frame2), now: 0.255), .frames([frame2]))
+        XCTAssertFalse(receiver.hasPendingFrames)
+    }
 }

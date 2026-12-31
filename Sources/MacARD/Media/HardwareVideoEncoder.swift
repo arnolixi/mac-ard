@@ -14,6 +14,7 @@ public final class HardwareVideoEncoder {
     private var configuredPlan: CapturePlan?
     private var sessionGeneration: UInt64 = 0
     private var forceNextKeyFrame: Bool = true
+    private var hasCustomQuality = false
     private var pendingFrames = 0
     private var lastSubmittedPTS: CMTime?
 
@@ -83,6 +84,12 @@ public final class HardwareVideoEncoder {
 
         if let q = polishQuality {
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
+            hasCustomQuality = true
+        } else if hasCustomQuality {
+            // VTSession.h: 传入 NULL (nil) 恢复默认行为，解除静止精修设定的固定 QP 约束。
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: nil)
+            applyRateControlProperties(plan.tier)
+            hasCustomQuality = false
         }
 
         var frameProps: CFDictionary?
@@ -114,7 +121,6 @@ public final class HardwareVideoEncoder {
             }
         }
 
-        if polishQuality != nil { applyRateControlProperties(plan.tier) }
         if status == noErr {
             lastSubmittedPTS = pts
             pendingFrames += 1
@@ -215,6 +221,7 @@ public final class HardwareVideoEncoder {
             session = nil
         }
         configuredPlan = nil
+        hasCustomQuality = false
         pendingFrames = 0
         lastSubmittedPTS = nil
         sessionGeneration &+= 1

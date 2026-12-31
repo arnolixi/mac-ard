@@ -445,16 +445,26 @@ public final class VideoFrameBroadcaster {
     public init() {}
 
     @discardableResult
-    public func addListener(replayCachedKeyFrame: Bool = true, _ handler: @escaping (VideoPacket) -> Void) -> UUID {
+    public func addListener(
+        replayCachedKeyFrame: Bool = true,
+        skipWallPreviewCache: Bool = false,
+        onSkippedOrMissingCache: (() -> Void)? = nil,
+        _ handler: @escaping (VideoPacket) -> Void
+    ) -> UUID {
         let id = UUID()
         lock.lock()
         listeners[id] = handler
         let lastKey = cachedKeyFrame
         lock.unlock()
 
-        guard replayCachedKeyFrame else { return id }
-        if let lastKey {
+        guard replayCachedKeyFrame else {
+            onSkippedOrMissingCache?()
+            return id
+        }
+        if let lastKey, !(skipWallPreviewCache && lastKey.looksLikeWallPreview) {
             handler(lastKey)
+        } else if let onSkippedOrMissingCache {
+            onSkippedOrMissingCache()
         } else {
             onNeedsKeyFrame?()
         }

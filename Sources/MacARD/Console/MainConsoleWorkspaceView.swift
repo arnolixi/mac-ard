@@ -477,6 +477,7 @@ private struct PreferencesDetailPane: View {
     @ObservedObject private var updater = AppUpdater.shared
 
     @State private var portDraft: String = String(AppSettings.shared.listenPort)
+    @State private var portValidationError: String?
 
     var body: some View {
         Form {
@@ -529,17 +530,29 @@ private struct PreferencesDetailPane: View {
                     .controlSize(.small)
                 }
 
-                HStack {
-                    TextField("监听端口", text: $portDraft)
-                        .font(.system(.body, design: .monospaced))
-                        .frame(width: 160)
-                    Button("应用") {
-                        if let p = UInt16(portDraft), p > 1024 {
-                            settings.listenPort = p
-                            agentServer.start(port: p)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        TextField("监听端口", text: $portDraft)
+                            .font(.system(.body, design: .monospaced))
+                            .frame(width: 160)
+                            .onChange(of: portDraft) { portValidationError = nil }
+                        Button("应用") {
+                            let trimmed = portDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let p = UInt16(trimmed), p > 1024 {
+                                portValidationError = nil
+                                settings.listenPort = p
+                                agentServer.start(port: p)
+                            } else {
+                                portValidationError = "监听端口需为 1025 到 65535 之间的整数。"
+                            }
                         }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
+                    if let portValidationError {
+                        Text(portValidationError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
             }
 

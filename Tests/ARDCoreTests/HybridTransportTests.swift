@@ -70,6 +70,23 @@ final class HybridTransportTests: XCTestCase {
             XCTAssertEqual(link.publisher.inFlightBytes, 0)
         }
     }
+
+    func testDelayedTCPBeganDoesNotTriggerFalseProbeFallback() async throws {
+        let link = VideoLoopback()
+        defer { link.stop() }
+        link.start(holdBoundary: true)
+        try await link.wait("UDP 已准备") { $0.publisher.isActive }
+        // 模拟跨网高延迟下 .began 在 >350ms 后才到达接收端，跨越原 0.3s 探测重试周期
+        try await Task.sleep(nanoseconds: 380_000_000)
+        link.queue.sync { link.releaseBoundary() }
+        try await link.wait("边界释放激活") { $0.began }
+        XCTAssertEqual(link.sendFrame(), 1)
+        try await link.wait("高延迟激活后正常收帧") { $0.ack == 1 }
+        link.queue.sync {
+            XCTAssertFalse(link.publisherFallback || link.receiverFallback)
+            XCTAssertEqual(link.received, [link.packet])
+        }
+    }
 }
 
 /// 媒体走实际 IPv4 回环，TCP 控制消息在同一串行队列异步转发。
@@ -147,7 +164,10 @@ private final class VideoLoopback: @unchecked Sendable {
 
     func releaseBoundary() {
         holdBoundary = false
-        for message in heldMessages { receiver.handle(message) }
+        for message in heldMessages {
+            receiver.handle(message)
+            if case .began(let id) = message, id == self.id { began = true }
+        }
         heldMessages.removeAll()
     }
 

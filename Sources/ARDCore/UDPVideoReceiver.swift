@@ -12,6 +12,9 @@ public final class UDPVideoReceiver {
     private var connection: NWConnection?
     private var probe: UInt64 = 0
     private var lastProbeAck: UInt64 = 0
+    private var probeWorkItem: DispatchWorkItem?
+    private var probeSentTimes: [UInt64: TimeInterval] = [:]
+    private var estimatedRTT: TimeInterval = 0
     private var active = false
     private var reassembler = UDPVideoReassembler()
     private var earlyFrames: [Data] = []
@@ -51,17 +54,39 @@ public final class UDPVideoReceiver {
         }
     }
 
+    public func updateRTT(_ rttSeconds: TimeInterval) {
+        guard rttSeconds.isFinite, rttSeconds > 0 else { return }
+        estimatedRTT = min(0.500, max(0.001, rttSeconds))
+    }
+
+    private func scheduleProbe(after delay: TimeInterval) {
+        probeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.sendProbe()
+        }
+        probeWorkItem = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
     private func sendProbe() {
+        probeWorkItem = nil
         guard let connection else { return }
         if active && probe - lastProbeAck >= 2 { fallback(); return }
         probe += 1
-        guard let data = codec.seal(.probe(probe)) else { fallback(); return }
+        let serial = probe
+        guard let data = codec.seal(.probe(serial)) else { fallback(); return }
+        probeSentTimes[serial] = ProcessInfo.processInfo.systemUptime
+        if probeSentTimes.count > 8, let oldest = probeSentTimes.keys.min() {
+            probeSentTimes.removeValue(forKey: oldest)
+        }
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
             if error != nil { self?.fallback() }
         })
-        // 初次协商可重试。桌面完全静止时用低频探测保持 UDP 映射。
-        queue.asyncAfter(deadline: .now() + (active ? 10 : 0.3)) { [weak self] in
-            self?.sendProbe()
+        // 初次协商未收到首个应答前可重试；激活后桌面静止时用低频探测保持 UDP 映射。
+        if active {
+            scheduleProbe(after: 10)
+        } else if lastProbeAck == 0 {
+            scheduleProbe(after: 0.3)
         }
     }
 
@@ -74,9 +99,17 @@ public final class UDPVideoReceiver {
             switch message {
             case let .probeAck(number):
                 guard number > self.lastProbeAck, number <= self.probe else { return }
+                if let sentAt = self.probeSentTimes.removeValue(forKey: number) {
+                    let sample = min(0.500, max(0.001, ProcessInfo.processInfo.systemUptime - sentAt))
+                    self.estimatedRTT = self.estimatedRTT > 0 ? (self.estimatedRTT * 0.7 + sample * 0.3) : sample
+                }
                 let first = self.lastProbeAck == 0
                 self.lastProbeAck = number
-                if first { self.sendControl(.ready(id: self.id, probe: number)) }
+                if first {
+                    self.probeWorkItem?.cancel()
+                    self.probeWorkItem = nil
+                    self.sendControl(.ready(id: self.id, probe: number))
+                }
             case .fragment:
                 guard self.lastProbeAck != 0 else { return }
                 let result = self.reassembler.receive(message, now: ProcessInfo.processInfo.systemUptime)
@@ -92,6 +125,9 @@ public final class UDPVideoReceiver {
         case let .began(id) where id == self.id:
             guard !active, lastProbeAck != 0 else { return }
             active = true
+            // 重置握手期可能在途的探测序号基线，避免高延迟下激活瞬间误判丢包回退。
+            lastProbeAck = probe
+            scheduleProbe(after: 10)
             // UDP 可能比 TCP 切换标记先到。必须先交付此前的所有 TCP 参考帧。
             if !earlyFrames.isEmpty {
                 let frames = earlyFrames
@@ -149,7 +185,7 @@ public final class UDPVideoReceiver {
             let now = ProcessInfo.processInfo.systemUptime
             if self.reassembler.tick(now: now) == .failed {
                 self.fallback()
-            } else if self.active, let repair = self.reassembler.takeRepairRequest(now: now) {
+            } else if self.active, let repair = self.reassembler.takeRepairRequest(now: now, rtt: self.estimatedRTT) {
                 self.sendControl(.repair(id: self.id, sequence: repair.sequence, indices: repair.indices))
             }
         }
@@ -166,6 +202,9 @@ public final class UDPVideoReceiver {
 
     public func stop() {
         active = false
+        probeWorkItem?.cancel()
+        probeWorkItem = nil
+        probeSentTimes.removeAll()
         connection?.cancel()
         connection = nil
         repairTimer?.cancel()

@@ -442,9 +442,14 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
             view.surfaceView.onNeedsKeyFrame = { [weak self] in
                 self?.boundSession?.requestKeyFrame()
             }
-            // 缓存可能仍是屏幕墙的缩略图，独立窗口等订阅升级后的关键帧。
-            view.surfaceView.awaitInitialKeyFrame()
-            token = session.videoFeed.addListener(replayCachedKeyFrame: false) { [weak view] packet in
+            // 若缓存已是正式高清关键帧则立即回放实现 0ms 秒开；若无缓存或仍为屏幕墙缩略图则等待升档关键帧并在 500ms 后兜底补求。
+            token = session.videoFeed.addListener(
+                replayCachedKeyFrame: true,
+                skipWallPreviewCache: true,
+                onSkippedOrMissingCache: { [weak view] in
+                    view?.surfaceView.awaitInitialKeyFrame()
+                }
+            ) { [weak view] packet in
                 view?.surfaceView.enqueue(packet)
             }
         }

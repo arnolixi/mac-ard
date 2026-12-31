@@ -60,3 +60,15 @@ public struct VideoReceptionStats: Sendable {
         return rates
     }
 }
+
+public extension VideoPacket {
+    var looksLikeWallPreview: Bool {
+        VideoReceptionStats.Format(
+            codec: codec,
+            encodedWidth: encodedWidth,
+            encodedHeight: encodedHeight,
+            logicalWidth: logicalWidth,
+            logicalHeight: logicalHeight
+        ).looksLikeWallPreview
+    }
+}

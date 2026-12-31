@@ -49,10 +49,13 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private func refreshKeyFrame() {
         guard stream != nil else { return }
         encoder.requestKeyFrame()
-        // 静止时 ScreenCaptureKit 不一定有新帧。仅复用当前流的缓冲。
+        // 静止时 ScreenCaptureKit 不一定有新帧。复用当前缓冲按档位码率生成 IDR，再由后续精修帧渐进锐化。
         if let buf = lastCompletePixelBuffer {
             lastCompletePTS = CMTimeAdd(lastCompletePTS, CMTime(value: 1, timescale: 60))
-            encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: lastCompletePTS)
+            encoder.encode(pixelBuffer: buf, presentationTime: lastCompletePTS)
+            if activePlan?.tier != .wallPreview {
+                scheduleStillFramePolishPass()
+            }
         }
     }
 

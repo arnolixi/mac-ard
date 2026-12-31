@@ -24,13 +24,36 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
             self.indices = indices
             self.count = indices?.count ?? ((payload.count - 1) / PacedUDPVideoSender.fragmentBytes + 1)
             self.bytesPerSecond = bytesPerSecond
-            // 给接收方的 600 ms 组帧期限预留余量。补片不能长期阻塞新帧。
-            self.deadline = .now() + .milliseconds(indices == nil ? 550 : 65)
+            // 给接收方的 600 ms 组帧期限预留余量；补片预留 250 ms 以容忍窄带发包与 Wi-Fi 空口抖动。
+            let transferMs = Int((Double(count * PacedUDPVideoSender.wireBytes) / Double(bytesPerSecond) * 1000).rounded(.up))
+            self.deadline = .now() + .milliseconds(indices == nil ? max(550, min(580, transferMs + 120)) : 250)
         }
 
         var remainingSeconds: Double {
             Double((count - cursor) * PacedUDPVideoSender.wireBytes) / Double(bytesPerSecond)
         }
+    }
+
+    static func transferBudget(payloadBytes: Int, tier: StreamQualityTier) -> (bytesPerSecond: Int, seconds: Double, maxQueuedSeconds: Double)? {
+        guard tier != .idle, (1...VideoDatagramCodec.maxFrameBytes).contains(payloadBytes) else { return nil }
+        let peak = tier.peakBytesPerSecond
+        let rate: Int
+        let maxQueuedSeconds: Double
+        if tier == .lanReference {
+            rate = peak * 5 / 2
+            maxQueuedSeconds = 0.40
+        } else if tier.is5MCappedTier {
+            // 严格遵守 ≤ 5 Mbps (625 KB/s) 物理线速上限，杜绝 4~5 倍线速突发冲爆窄带路由器队列。
+            let fiveMbpsWireCeiling = 625_000
+            rate = min(fiveMbpsWireCeiling, max(peak, 180_000, min(payloadBytes * 3, peak * 6 / 5)))
+            maxQueuedSeconds = 0.48
+        } else {
+            rate = max(peak * 3 / 2, min(payloadBytes * 8, peak * 3))
+            maxQueuedSeconds = 0.40
+        }
+        let count = (payloadBytes - 1) / fragmentBytes + 1
+        let seconds = Double(count * wireBytes) / Double(rate)
+        return (rate, seconds, maxQueuedSeconds)
     }
 
     // 每个数据报恰好回调一次。将实际发送与分片、调度分开，便于离线验证。
@@ -42,6 +65,7 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
     private let onFailure: () -> Void
     private var frames: [Frame] = []
     private var retransmission: Frame?
+    private var lastTierBytesPerSecond = 625_000
     private var nextBurst = DispatchTime.now()
     private var wakeTime = DispatchTime.distantFuture
     private var outstanding = 0
@@ -75,18 +99,16 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
 
     /// 拒绝超限帧时还未提交任何分片，由调用方立即处理回退。
     public func enqueue(_ payload: Data, sequence: UInt64, tier: StreamQualityTier) -> Bool {
-        guard !stopped, sequence > 0, tier != .idle, !payload.isEmpty, frames.count < 4,
-              payload.count <= VideoDatagramCodec.maxFrameBytes - frames.reduce(0, { $0 + $1.payload.count })
+        guard !stopped, sequence > 0, frames.count < 4,
+              payload.count <= VideoDatagramCodec.maxFrameBytes - frames.reduce(0, { $0 + $1.payload.count }),
+              let budget = Self.transferBudget(payloadBytes: payload.count, tier: tier)
         else { return false }
 
-        // 编码器控制长期码率。为大关键帧短时提速，目标约 140 ms 发完。
-        // 局域网保留较高起始速率，低带宽档限制峰值，超时的大帧交给 TCP。
-        let peak = tier.peakBytesPerSecond
-        let rate = tier == .lanReference
-            ? peak * 5 / 2
-            : max(peak * 3 / 2, 180_000, min(payload.count * 8, max(900_000, peak * 5)))
-        let frame = Frame(payload: payload, sequence: sequence, bytesPerSecond: rate)
-        guard frames.reduce(frame.remainingSeconds, { $0 + $1.remainingSeconds }) <= 0.4 else { return false }
+        let frame = Frame(payload: payload, sequence: sequence, bytesPerSecond: budget.bytesPerSecond)
+        guard frames.reduce(frame.remainingSeconds, { $0 + $1.remainingSeconds }) <= budget.maxQueuedSeconds else {
+            return false
+        }
+        lastTierBytesPerSecond = budget.bytesPerSecond
         frames.append(frame)
         if frames.count == 1 && retransmission == nil { schedule(nextBurst) }
         return true
@@ -99,8 +121,8 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
               (1...32).contains(indices.count), Set(indices).count == indices.count,
               indices.allSatisfy({ (0...((payload.count - 1) / Self.fragmentBytes)).contains($0) })
         else { return false }
-        retransmission = Frame(payload: payload, sequence: sequence, indices: indices,
-                               bytesPerSecond: max(2_000_000, frames.first?.bytesPerSecond ?? 0))
+        let repairRate = max(360_000, frames.first?.bytesPerSecond ?? lastTierBytesPerSecond)
+        retransmission = Frame(payload: payload, sequence: sequence, indices: indices, bytesPerSecond: repairRate)
         if outstanding == 0 { schedule(nextBurst) }
         return true
     }
@@ -151,14 +173,15 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         frame.cursor = end
         outstanding = packets.count
         nextBurst = now + .nanoseconds(bytes * 1_000_000_000 / frame.bytesPerSecond)
-        schedule(min(frame.deadline, now + .milliseconds(65)))
+        // 放宽单批内核发送挂起看门狗至 250ms，避免 macOS Wi-Fi 后台信道扫描引起的短时回调抖动误杀连接。
+        schedule(min(frame.deadline, now + .milliseconds(250)))
         sendBatch(packets) { [weak self, weak frame] success in
             guard let self, let frame, !self.stopped else { return }
             guard success else { self.fail(); return }
             self.outstanding -= 1
             guard self.outstanding == 0 else { return }
-            // 串行队列繁忙时，迟到的完成回调可能排在超时事件之前。
-            guard DispatchTime.now() < self.wakeTime else { self.fail(); return }
+            // 只要整帧未超过自身截止时间，单批调度抖动完成后允许继续推进。
+            guard DispatchTime.now() < frame.deadline else { self.fail(); return }
             if frame.cursor == frame.count {
                 if frame.indices != nil {
                     self.retransmission = nil

@@ -47,6 +47,12 @@ public final class ClipboardSyncEngine {
         }
     }
 
+    /// 手动发送时只向指定会话返回本次内容，不广播给其他订阅者。
+    public func currentMessage() -> ClipboardSyncMessage? {
+        guard AppSettings.shared.clipboardSyncEnabled else { return nil }
+        return extractClipboardMessage(from: .general)
+    }
+
     /// 将远端发来的剪贴板消息安全写入本地 NSPasteboard（自动登记哈希阻止反弹死循环）
     public func applyRemoteClipboard(_ msg: ClipboardSyncMessage) {
         guard AppSettings.shared.clipboardSyncEnabled else { return }

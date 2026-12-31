@@ -18,6 +18,9 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private let serverQueue = DispatchQueue(label: "com.macard.agent.server", qos: .userInteractive)
     private var listener: NWListener?
     private var clients: [UUID: ClientSession] = [:]
+    private lazy var videoListener = UDPVideoListener(queue: serverQueue) { [weak self] id in
+        self?.clients.values.first { $0.isAuthenticated && $0.udp?.id == id }?.udp
+    }
     private var telemetryTimer: DispatchSourceTimer?
     private var clipboardToken: UUID?
 
@@ -25,10 +28,9 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private let inputInjector = InputInjector()
     private var activeCaptureDisplayID: UInt32?
     private var isAutoSwitchingVirtualDisplay = false
+    private var activeVideoTier: StreamQualityTier = .idle
     private let backpressureLock = NSLock()
-    private var globalMaxInFlightVideoFrames: Int = 0
-    private var globalMaxInFlightVideoBytes: Int = 0
-    private var activeBytesWatermarkLimit: Int = 72 * 1024
+    private var canEncodeVideoFrame = false
 
     private init() {
         capturer.onVideoPacket = { [weak self] packet in
@@ -36,10 +38,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
         capturer.canAcceptFrameForEncoding = { [weak self] in
             guard let self else { return true }
-            return self.backpressureLock.withLock {
-                // 允许最高 4 帧并发流水线且受动态字节水位约束：小帧 60fps 满速跑满吞吐，大帧零积压
-                self.globalMaxInFlightVideoFrames < 4 && self.globalMaxInFlightVideoBytes < self.activeBytesWatermarkLimit
-            }
+            return self.backpressureLock.withLock { self.canEncodeVideoFrame }
         }
         capturer.onPhysicalDisplayUnavailable = { [weak self] in
             self?.handlePhysicalDisplayUnavailable()
@@ -170,10 +169,14 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         )
 
         newListener.stateUpdateHandler = { [weak self, weak newListener] state in
-            guard let self, let newListener else { return }
+            guard let self, let newListener, self.listener === newListener else { return }
             switch state {
             case .ready:
                 let boundPort = newListener.port?.rawValue ?? port
+                self.videoListener.start(port: boundPort) { [weak self] _ in
+                    guard let self else { return }
+                    for client in self.clients.values { self.offerUDPIfNeeded(to: client) }
+                }
                 DispatchQueue.main.async {
                     self.isListening = true
                     self.activePort = boundPort
@@ -215,11 +218,15 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             client.close()
         }
         clients.removeAll()
+        activeCaptureDisplayID = nil
+        activeVideoTier = .idle
+        refreshGlobalBackpressureOnQueue()
 
+        videoListener.stop()
         listener?.cancel()
         listener = nil
 
-        Task { await capturer.stopCapture() }
+        capturer.stopCapture()
         CurtainOverlayController.shared.setActive(false)
         VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
         VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
@@ -285,6 +292,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private func handleControlEnvelopeOnQueue(client: ClientSession, envelope: ControlEnvelope) {
         switch envelope {
         case let .authResponse(clientDeviceId, clientName, hmacHex):
+            guard !client.isAuthenticated else { return }
             // 服务端硬性拒绝自己连接自己
             if clientDeviceId == AppSettings.shared.deviceId {
                 client.sendControl(.authResult(accepted: false, reason: "已禁止连接本机自身", telemetry: nil))
@@ -317,9 +325,24 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             guard client.isAuthenticated else { return }
             client.sendControl(.pong(timestampMs: ts))
 
+        case let .videoTransport(message):
+            guard client.isAuthenticated else { return }
+            if case let .request(version) = message {
+                guard version == VideoTransportMessage.version, !client.supportsUDP else { return }
+                client.supportsUDP = true
+                offerUDPIfNeeded(to: client)
+            } else {
+                client.udp?.handle(message)
+            }
+
         case let .streamConfig(req):
             guard client.isAuthenticated else { return }
             client.streamRequest = req
+            if req.tier == .idle {
+                client.udp?.fallback()
+            } else {
+                offerUDPIfNeeded(to: client)
+            }
             client.needsKeyFrame = true
             reconcileCaptureStreamOnQueue(forceKeyFrame: req.forceKeyFrame || req.tier != .idle)
 
@@ -408,6 +431,43 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
     }
 
+    // UDP 仅承载视频。未完成双向验证、对端版本不支持或 UDP 端口不可用时继续发 TCP。
+    private func offerUDPIfNeeded(to client: ClientSession) {
+        guard client.isAuthenticated, client.supportsUDP, client.streamRequest.tier != .idle,
+              videoListener.isReady, client.udp == nil, client.retryUDPAfter <= .now(),
+              clients[client.id] === client else { return }
+        let id = UUID()
+        let codec = VideoDatagramCodec(sessionID: id, passcode: AppSettings.shared.accessPasscode,
+                                       challenge: client.challengeNonce, clientID: client.clientDeviceId)
+        client.udp = UDPVideoPublisher(
+            id: id, codec: codec, queue: serverQueue,
+            sendControl: { [weak client] message in client?.sendControl(.videoTransport(message)) },
+            onFeedback: { [weak self] in self?.refreshGlobalBackpressureOnQueue() },
+            onFallback: { [weak self, weak client] wasActive in
+                guard let self, let client, client.udp?.id == id else { return }
+                client.udp = nil
+                self.refreshGlobalBackpressureOnQueue()
+                guard client.streamRequest.tier != .idle else { return }
+                // 破损的引用链不能沿用。TCP 切换标记之后从新的同步帧开始。
+                if wasActive {
+                    client.needsKeyFrame = true
+                    // 若触发回退的正好是大关键帧，发送路径会立即将它交给 TCP，无需再编码一张。
+                    self.serverQueue.async { [weak self, weak client] in
+                        guard let self, let client, self.clients[client.id] === client, client.needsKeyFrame,
+                              client.streamRequest.tier != .idle else { return }
+                        self.capturer.requestKeyFrame()
+                    }
+                }
+                // 不在持续丢包的路径上反复切换。重试使用新的会话 ID 和密钥。
+                client.retryUDPAfter = .now() + (wasActive ? 60 : 30)
+                self.serverQueue.asyncAfter(deadline: client.retryUDPAfter) { [weak self, weak client] in
+                    if let client { self?.offerUDPIfNeeded(to: client) }
+                }
+            }
+        )
+        client.sendControl(.videoTransport(.offer(id: id, version: VideoTransportMessage.version)))
+    }
+
     // MARK: - Multi-Client Stream Arbitration & Backpressure
 
     private func onClientSetChangedOnQueue() {
@@ -438,48 +498,28 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     }
 
     private func reconcileCaptureStreamOnQueue(forceKeyFrame: Bool, forceRestart: Bool = false) {
-        let activeSubscribers = clients.values.filter { $0.isAuthenticated && $0.streamRequest.tier != .idle }
-        guard !activeSubscribers.isEmpty else {
-            activeCaptureDisplayID = nil
-            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
-            Task { await capturer.stopCapture() }
-            return
-        }
-
+        let requests = clients.values.filter(\.isAuthenticated).map(\.streamRequest)
+        let hasViewers = requests.contains { $0.tier != .idle }
         // 先通过 IOKit 唤醒休眠的显示管线；若机器无物理屏或物理屏关闭无法点亮，立即自动挂载原生虚拟显示屏
-        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
-        if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
+        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(hasViewers)
+        if hasViewers && VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
             _ = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
             broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
         }
 
-        // 选取订阅者中最高的画质/码率档位与最大窗口视口像素需求
-        let bestTier = activeSubscribers
-            .map(\.streamRequest.tier)
-            .max(by: { $0.targetAverageBitrate < $1.targetAverageBitrate }) ?? .wallPreview
-
-        backpressureLock.withLock {
-            activeBytesWatermarkLimit = bestTier.maxInFlightBytesWatermark
-        }
-
-        let maxVPWidth = activeSubscribers.map(\.streamRequest.viewportPixelWidth).max() ?? 0
-        let maxVPHeight = activeSubscribers.map(\.streamRequest.viewportPixelHeight).max() ?? 0
-        let chosenDisplay = activeSubscribers.compactMap(\.streamRequest.displayID).first
-            ?? VirtualDisplayAndPowerManager.shared.virtualDisplayID
-        let preferHEVC = activeSubscribers.allSatisfy(\.streamRequest.preferHEVC)
-
-        activeCaptureDisplayID = chosenDisplay
-        let merged = StreamConfigRequest(
-            tier: bestTier,
-            displayID: chosenDisplay,
-            viewportPixelWidth: maxVPWidth,
-            viewportPixelHeight: maxVPHeight,
-            preferHEVC: preferHEVC,
+        let merged = StreamConfigRequest.merged(
+            requests,
+            fallbackDisplayID: VirtualDisplayAndPowerManager.shared.virtualDisplayID,
             forceKeyFrame: forceKeyFrame
         )
-
-        Task {
-            await capturer.applyConfiguration(merged, forceRestartStream: forceRestart)
+        activeCaptureDisplayID = merged?.displayID
+        activeVideoTier = merged?.tier ?? .idle
+        // 断开或退订的客户端可能没有后续发送回调，必须立即移除其积压。
+        refreshGlobalBackpressureOnQueue()
+        if let merged {
+            capturer.applyConfiguration(merged, forceRestartStream: forceRestart)
+        } else {
+            capturer.stopCapture()
         }
     }
 
@@ -490,7 +530,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             guard let self else { return }
             var someoneNeedsInitialKeyFrame = false
             for client in self.clients.values where client.isAuthenticated && client.streamRequest.tier != .idle {
-                let sent = client.sendVideoRawFrame(frameData, isKeyFrame: packet.isKeyFrame) { [weak self] in
+                let sent = client.sendVideoRawFrame(frameData, isKeyFrame: packet.isKeyFrame, tier: self.activeVideoTier) { [weak self] in
                     self?.refreshGlobalBackpressureOnQueue()
                 }
                 if !sent {
@@ -505,13 +545,14 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     }
 
     private func refreshGlobalBackpressureOnQueue() {
-        let active = clients.values.filter { $0.isAuthenticated && $0.streamRequest.tier != .idle }
-        let maxFrames = active.map(\.inFlightVideoFrames).max() ?? 0
-        let maxBytes = active.map(\.inFlightVideoBytes).max() ?? 0
-        backpressureLock.withLock {
-            globalMaxInFlightVideoFrames = maxFrames
-            globalMaxInFlightVideoBytes = maxBytes
+        let byteLimit = activeVideoTier.maxInFlightBytesWatermark
+        let canEncode = activeVideoTier != .idle && clients.values.allSatisfy { client in
+            guard client.isAuthenticated, client.streamRequest.tier != .idle else { return true }
+            let frames = client.inFlightVideoFrames + (client.udp?.inFlightFrames ?? 0)
+            let bytes = client.inFlightVideoBytes + (client.udp?.inFlightBytes ?? 0)
+            return frames < 4 && bytes < byteLimit
         }
+        backpressureLock.withLock { canEncodeVideoFrame = canEncode }
     }
 
     private func ensureTelemetryTimerOnQueue() {
@@ -568,6 +609,9 @@ private final class ClientSession {
     var clientName: String = "未知控制端"
     var streamRequest = StreamConfigRequest(tier: .idle)
     var needsKeyFrame = true
+    var supportsUDP = false
+    var udp: UDPVideoPublisher?
+    var retryUDPAfter = DispatchTime.now()
 
     var onFrame: ((ClientSession, WireFrame) -> Void)?
     var onDisconnect: ((UUID) -> Void)?
@@ -607,6 +651,8 @@ private final class ClientSession {
     func close() {
         guard !isClosed else { return }
         isClosed = true
+        udp?.stop()
+        udp = nil
         closeAllFileHandles()
         connection.cancel()
     }
@@ -616,12 +662,12 @@ private final class ClientSession {
         connection.send(content: frame.encode(), completion: .contentProcessed { _ in })
     }
 
-    /// 可靠参考链视频帧发送：背压已在编码前源头节流，此处绝不随意丢弃已编码 P 帧，彻底杜绝 IDR 关键帧风暴雪崩
-    func sendVideoRawFrame(_ encodedFrame: Data, isKeyFrame: Bool, onFlightComplete: @escaping () -> Void) -> Bool {
+    /// 保持每个订阅者的参考链。UDP 仅切分视频载荷，TCP 复用已有的完整封包。
+    func sendVideoRawFrame(_ encodedFrame: Data, isKeyFrame: Bool, tier: StreamQualityTier,
+                           onFlightComplete: @escaping () -> Void) -> Bool {
         guard !isClosed else { return true }
-        if needsKeyFrame && !isKeyFrame {
-            return false
-        }
+        // 配置变更或回退时已经请求了 IDR，不对每个过渡帧重复发起请求。
+        if needsKeyFrame && !isKeyFrame { return true }
         // 仅当某客户端极端断网积压超过 30 帧（约 1 秒死连接）时才做紧急保护丢弃
         if !isKeyFrame && inFlightVideoFrames >= 30 {
             needsKeyFrame = true
@@ -631,6 +677,12 @@ private final class ClientSession {
             needsKeyFrame = false
         }
 
+        if let udp, udp.isActive {
+            if udp.send(encodedFrame.dropFirst(WireFrame.headerSize), tier: tier) { return true }
+            // 拒绝排队时已通知回退。当前关键帧可直接交 TCP，P 帧必须等待新关键帧。
+            guard isKeyFrame else { return true }
+            needsKeyFrame = false
+        }
         let byteCount = encodedFrame.count
         inFlightVideoFrames += 1
         inFlightVideoBytes += byteCount
@@ -722,6 +774,8 @@ private final class ClientSession {
     private func cleanupAndNotify() {
         guard !isClosed else { return }
         isClosed = true
+        udp?.stop()
+        udp = nil
         closeAllFileHandles()
         connection.cancel()
         onDisconnect?(id)

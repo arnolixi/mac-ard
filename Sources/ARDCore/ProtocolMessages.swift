@@ -29,7 +29,7 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
     case balanced5M    = "balanced5M"    // 5M 高清精修：3.8 Mbps @ 60 fps (2880w + RDO 高精度 + 双级静止超清)
     case ultra5M       = "ultra5M"       // 5M 满血超清：4.6 Mbps @ 60 fps (3200w)
     case highSpeed12M  = "highSpeed12M"  // 高速超清 4:4:4：12 Mbps @ 60 fps (4K 全色度)
-    case lanReference  = "lanReference"  // 原画无损 4:4:4：35 Mbps @ 60 fps (5K Retina 满血原生级)
+    case lanReference  = "lanReference"  // 原画优先，最长边 5120 像素，不跟随窗口缩小
 
     public var id: String { rawValue }
 
@@ -48,7 +48,7 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
         }
     }
 
-    /// 12M 及以上充裕带宽启用完整 HEVC Main 4:4:4 全色度无损编码；5M 窄带宽使用 Full-Range 高精度 RDO + 双级静止锐化
+    /// 请求 BGRA 采集，使用 HEVC 时尝试 4:4:4。实际输出取决于编码器支持。
     public var usesChroma444: Bool {
         self == .highSpeed12M || self == .lanReference
     }
@@ -59,9 +59,9 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
         case .wallPreview:  return "屏幕墙缩略图 (300 kbps)"
         case .ecoLowBW:     return "5M 省流顺滑 (1.8 Mbps / 60fps)"
         case .balanced5M:   return "5M 高清精修 (3.8 Mbps / 60fps · 双级锐化)"
-        case .ultra5M:      return "5M 极限超清 (4.6 Mbps / 60fps)"
-        case .highSpeed12M: return "高速超清 4:4:4 (12 Mbps / 60fps · 4K)"
-        case .lanReference: return "原画无损 4:4:4 (35 Mbps / 60fps · 原生级)"
+        case .ultra5M:      return "5M 极限超清 (4.5 Mbps / 60fps)"
+        case .highSpeed12M: return "高速超清 (12 Mbps / 60fps · 最高 4K)"
+        case .lanReference: return "原画优先 (35 Mbps / 60fps · 最高 5K)"
         }
     }
 
@@ -485,6 +485,7 @@ public enum ControlEnvelope: Codable, Equatable, Sendable {
 
     // 视频流与 HiDPI 显示器控制
     case streamConfig(StreamConfigRequest)
+    case videoTransport(VideoTransportMessage)
     case requestKeyFrame
     case setDisplayMode(SetDisplayModeRequest)
     case displayModeResult(success: Bool, message: String, telemetry: SystemTelemetry?)

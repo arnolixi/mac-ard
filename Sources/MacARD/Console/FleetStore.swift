@@ -3,22 +3,6 @@ import Combine
 import Foundation
 import Network
 
-/// 手动保存的远程服务器条目（支持跨网段/公网 IP 或域名直连）
-public struct SavedManualHost: Codable, Hashable, Identifiable {
-    public var id: String { "\(host):\(port)" }
-    public var alias: String
-    public var host: String
-    public var port: UInt16
-    public var savedPasscode: String
-
-    public init(alias: String, host: String, port: UInt16, savedPasscode: String = "") {
-        self.alias = alias
-        self.host = host
-        self.port = port
-        self.savedPasscode = savedPasscode
-    }
-}
-
 /// 单台远程（或本机回环）Mac 会话模型
 public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked Sendable {
     public enum ConnectionState: Equatable {
@@ -43,10 +27,10 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     @Published public private(set) var state: ConnectionState = .disconnected
     @Published public private(set) var telemetry: SystemTelemetry?
-    @Published public private(set) var currentMbps: Double = 0.0
+    @Published public private(set) var videoRates: VideoReceptionStats.Rates = .zero
+    @Published public private(set) var videoUsesUDP = false
+    @Published public private(set) var videoFormat: VideoReceptionStats.Format?
     @Published public private(set) var pingRTTMs: Int = 0
-    @Published public private(set) var activeVideoCodec: VideoCodecKind = .hevc
-    @Published public private(set) var activeEncodedResolution: String = "-"
     @Published public private(set) var statusBannerMessage: String?
     @Published public private(set) var fileTransferProgress: Double?
 
@@ -65,6 +49,29 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         }
     }
 
+    @Published public var devicePreferences: DevicePreferences {
+        didSet {
+            guard devicePreferences != oldValue else { return }
+            AppSettings.shared.setDevicePreferences(devicePreferences, for: id)
+            refreshDevicePreferences()
+        }
+    }
+    @Published public private(set) var videoSettings: DevicePreferences.VideoSettings
+    @Published public private(set) var selectedDisplayID: UInt32?
+    @Published public private(set) var isClipboardSyncEnabled = false
+    private var globalSettingsObserver: AnyCancellable?
+
+    public var automaticDisplay: RemoteDisplayDescriptor? {
+        guard let info = telemetry else { return nil }
+        let displays = info.displays
+        return displays.first { $0.displayID == info.virtualDisplayID }
+            ?? displays.first(where: \.isMain) ?? displays.first
+    }
+
+    public var currentDisplay: RemoteDisplayDescriptor? {
+        telemetry?.displays.first { $0.displayID == selectedDisplayID } ?? automaticDisplay
+    }
+
     public let videoFeed = VideoFrameBroadcaster()
 
     private var endpoint: NWEndpoint
@@ -72,7 +79,11 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var connection: NWConnection?
     private let decoder = WireFrameDecoder()
     private var pingTimer: DispatchSourceTimer?
-    private var rxBytesAccumulator: Int = 0
+    private var videoStats = VideoReceptionStats()
+    private var udpReceiver: UDPVideoReceiver?
+    private var videoChallenge: String?
+    private var authenticated = false
+    private var receivingUDP = false
     private var clipboardSubId: UUID?
 
     // 订阅状态合并：屏幕墙预览 vs 独立高清远控窗
@@ -83,10 +94,14 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var hasAuthenticatedOnce = false
     private var autoReconnectAttempts = 0
     private var autoReconnectWorkItem: DispatchWorkItem?
-    private var remoteWindowTier: StreamQualityTier = AppSettings.shared.defaultQualityTier
-    private var remoteWindowDisplayID: UInt32?
     private var remoteWindowViewportPixels: CGSize = .zero
     private var viewportDebounceWorkItem: DispatchWorkItem?
+    private var previewRecoveryWorkItem: DispatchWorkItem?
+    private var didRetryPreviewUpgrade = false
+
+    private var usesAdaptiveViewport: Bool {
+        videoSettings.adaptiveResolution
+    }
 
     private var pendingShellCallbacks: [UUID: (ShellCommandResponse) -> Void] = [:]
     private var pendingFileCallbacks: [UUID: (FileTransferStatus) -> Void] = [:]
@@ -114,16 +129,39 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         } else {
             self.passcodeInput = UserDefaults.standard.string(forKey: savedKey) ?? ""
         }
-        self.preferredResolution = AppSettings.shared.preferredResolution(for: id)
+        let settings = AppSettings.shared
+        self.preferredResolution = settings.preferredResolution(for: id)
+        let preferences = settings.devicePreferences(for: id)
+        self.devicePreferences = preferences
+        self.videoSettings = settings.videoSettings(for: preferences)
+        self.isClipboardSyncEnabled = preferences.allowsClipboard(globalEnabled: settings.clipboardSyncEnabled)
+        self.globalSettingsObserver = settings.$defaultQualityTier
+            .combineLatest(settings.$preferHEVC, settings.$adaptiveResolutionEnabled, settings.$clipboardSyncEnabled)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshDevicePreferences() }
 
         self.videoFeed.onNeedsKeyFrame = { [weak self] in
             self?.requestKeyFrame()
         }
     }
 
+    public private(set) var connectionAlias = ""
+    private var originalDisplayName: String?
+
+    fileprivate func setConnectionAlias(_ alias: String) {
+        originalDisplayName = originalDisplayName ?? displayName
+        connectionAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        displayName = connectionAlias.isEmpty ? (originalDisplayName ?? displayName) : connectionAlias
+    }
+
+    fileprivate func matchesManualEndpoint(_ candidate: NWEndpoint) -> Bool {
+        manualHostPort != nil && endpoint == candidate
+    }
+
     public func updateEndpoint(_ newEndpoint: NWEndpoint, name: String, sub: String) {
         self.endpoint = newEndpoint
-        self.displayName = name
+        self.originalDisplayName = name
+        self.displayName = connectionAlias.isEmpty ? name : connectionAlias
         self.subtitle = sub
     }
 
@@ -169,30 +207,54 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     // MARK: - Adaptive Stream Subscription (Wall vs Remote Window)
 
     public func setWallPreviewSubscribed(_ subscribed: Bool) {
+        guard subscribed != wallPreviewSubscribed else { return }
         wallPreviewSubscribed = subscribed
-        syncStreamConfig()
+        if !remoteWindowSubscribed {
+            syncStreamConfig()
+        }
     }
 
-    public func setRemoteWindowActive(
-        _ active: Bool,
-        tier: StreamQualityTier? = nil,
-        displayID: UInt32? = nil,
-        viewportPixels: CGSize? = nil
-    ) {
-        let switchedDisplay = (displayID != nil && displayID != remoteWindowDisplayID)
-        if active && (!remoteWindowSubscribed || switchedDisplay) {
-            hasAppliedPreferredResolution = false
-        }
+    public func setRemoteWindowActive(_ active: Bool) {
+        if active && !remoteWindowSubscribed { hasAppliedPreferredResolution = false }
         remoteWindowSubscribed = active
-        if let tier { remoteWindowTier = tier }
-        if let displayID { remoteWindowDisplayID = displayID }
-        if let viewportPixels { remoteWindowViewportPixels = viewportPixels }
-
+        viewportDebounceWorkItem?.cancel()
         updateClipboardBinding(remoteWindowActive: active)
         syncStreamConfig(forceKeyFrame: active)
-        if active {
-            applyPreferredResolutionIfNeeded()
+        monitorPreviewUpgrade(reset: true)
+        if active { applyPreferredResolutionIfNeeded() }
+    }
+
+    public func selectDisplay(_ displayID: UInt32?) {
+        guard selectedDisplayID != displayID else { return }
+        selectedDisplayID = displayID
+        hasAppliedPreferredResolution = false
+        syncStreamConfig(forceKeyFrame: true)
+        applyPreferredResolutionIfNeeded()
+    }
+
+    private func updateDisplays(_ info: SystemTelemetry) {
+        telemetry = info
+        // 物理屏断开或虚拟屏被移除时，清除失效的显示器 ID，同时修正输入目标。
+        if let selectedDisplayID, !info.displays.contains(where: { $0.displayID == selectedDisplayID }) {
+            selectDisplay(nil)
         }
+    }
+
+    private func refreshDevicePreferences() {
+        let settings = AppSettings.shared
+        let newVideo = settings.videoSettings(for: devicePreferences)
+        let clipboardEnabled = devicePreferences.allowsClipboard(globalEnabled: settings.clipboardSyncEnabled)
+        if isClipboardSyncEnabled != clipboardEnabled {
+            isClipboardSyncEnabled = clipboardEnabled
+            updateClipboardBinding(remoteWindowActive: remoteWindowSubscribed)
+        }
+        guard newVideo != videoSettings else { return }
+        let codecChanged = newVideo.preferHEVC != videoSettings.preferHEVC
+        videoSettings = newVideo
+        guard remoteWindowSubscribed || (wallPreviewSubscribed && codecChanged) else { return }
+        viewportDebounceWorkItem?.cancel()
+        syncStreamConfig(forceKeyFrame: true)
+        monitorPreviewUpgrade(reset: true)
     }
 
     /// 计算该主机实际生效的默认连接分辨率（单机绑定优先；若未单独指定，则远程主机回退至全局默认）
@@ -206,17 +268,10 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     /// 打开远控窗口建立会话后，自动将远程显示器切换至用户设定的默认分辨率/HiDPI 档位（同一次会话仅自动触发一次，不干扰用户后续临时手动调整）
     public func applyPreferredResolutionIfNeeded() {
         guard remoteWindowSubscribed, state.isConnected, !hasAppliedPreferredResolution else { return }
-        guard let displays = telemetry?.displays, !displays.isEmpty else { return }
+        guard let targetDisp = currentDisplay else { return }
         guard let spec = effectivePreferredResolution else {
             hasAppliedPreferredResolution = true
             return
-        }
-
-        let targetDisp: RemoteDisplayDescriptor
-        if let targetID = remoteWindowDisplayID, let matched = displays.first(where: { $0.displayID == targetID }) {
-            targetDisp = matched
-        } else {
-            targetDisp = displays.first(where: \.isMain) ?? displays[0]
         }
 
         hasAppliedPreferredResolution = true
@@ -234,25 +289,20 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     public func updateRemoteViewportPixels(_ pixelSize: CGSize) {
-        guard AppSettings.shared.adaptiveResolutionEnabled else { return }
         let dx = abs(pixelSize.width - remoteWindowViewportPixels.width)
         let dy = abs(pixelSize.height - remoteWindowViewportPixels.height)
         // 仅在窗口拉伸变化超过 48 像素时防抖更新远程编码分辨率，避免频繁重建编码器
         guard dx >= 48 || dy >= 48 else { return }
         remoteWindowViewportPixels = pixelSize
+        guard usesAdaptiveViewport else { return }
 
         viewportDebounceWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self, self.remoteWindowSubscribed else { return }
+            guard let self, self.remoteWindowSubscribed, self.usesAdaptiveViewport else { return }
             self.syncStreamConfig(forceKeyFrame: false)
         }
         viewportDebounceWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
-    }
-
-    public func setAdaptiveViewportEnabled(_ enabled: Bool) {
-        AppSettings.shared.adaptiveResolutionEnabled = enabled
-        syncStreamConfig(forceKeyFrame: true)
     }
 
     public func requestKeyFrame() {
@@ -286,6 +336,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     public func sendAdminAction(_ kind: AdminActionKind, message: String? = nil) {
+        if kind == .enableVirtualDisplayMain || kind == .disableVirtualDisplay {
+            selectedDisplayID = nil
+        }
         sendControl(.adminAction(AdminActionRequest(action: kind, message: message)))
     }
 
@@ -421,28 +474,58 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     // MARK: - Private Networking
 
+    private var needsPreviewUpgrade: Bool {
+        state.isConnected && remoteWindowSubscribed && !usesAdaptiveViewport
+            && videoSettings.tier.maxLongEdgePixels > StreamQualityTier.wallPreview.maxLongEdgePixels
+            && videoFormat?.looksLikeWallPreview == true
+    }
+
+    /// 只有收到过预览且两秒后仍未升档才重发一次。
+    private func monitorPreviewUpgrade(reset: Bool = false) {
+        if reset || !needsPreviewUpgrade {
+            previewRecoveryWorkItem?.cancel()
+            previewRecoveryWorkItem = nil
+            if reset { didRetryPreviewUpgrade = false }
+        }
+        guard needsPreviewUpgrade, previewRecoveryWorkItem == nil else { return }
+
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.needsPreviewUpgrade else { return }
+            if self.didRetryPreviewUpgrade {
+                self.showBanner("视频仍为预览分辨率，请检查被控端版本和采集状态")
+                return
+            }
+            self.didRetryPreviewUpgrade = true
+            self.syncStreamConfig(forceKeyFrame: true)
+            self.previewRecoveryWorkItem = nil
+            self.monitorPreviewUpgrade()
+        }
+        previewRecoveryWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: item)
+    }
+
     private func syncStreamConfig(forceKeyFrame: Bool = false) {
         guard state.isConnected else { return }
 
         let req: StreamConfigRequest
         if remoteWindowSubscribed {
-            let vpW = AppSettings.shared.adaptiveResolutionEnabled ? Int(remoteWindowViewportPixels.width) : 0
-            let vpH = AppSettings.shared.adaptiveResolutionEnabled ? Int(remoteWindowViewportPixels.height) : 0
+            let vpW = usesAdaptiveViewport ? Int(remoteWindowViewportPixels.width) : 0
+            let vpH = usesAdaptiveViewport ? Int(remoteWindowViewportPixels.height) : 0
             req = StreamConfigRequest(
-                tier: remoteWindowTier,
-                displayID: remoteWindowDisplayID,
+                tier: videoSettings.tier,
+                displayID: selectedDisplayID,
                 viewportPixelWidth: vpW,
                 viewportPixelHeight: vpH,
-                preferHEVC: AppSettings.shared.preferHEVC,
+                preferHEVC: videoSettings.preferHEVC,
                 forceKeyFrame: forceKeyFrame
             )
         } else if wallPreviewSubscribed {
             req = StreamConfigRequest(
                 tier: .wallPreview,
-                displayID: nil,
+                displayID: selectedDisplayID,
                 viewportPixelWidth: 800,
                 viewportPixelHeight: 500,
-                preferHEVC: AppSettings.shared.preferHEVC,
+                preferHEVC: videoSettings.preferHEVC,
                 forceKeyFrame: forceKeyFrame
             )
         } else {
@@ -452,11 +535,21 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         sendControl(.streamConfig(req))
     }
 
+    public func pushClipboardNow() {
+        guard state.isConnected, remoteWindowSubscribed, isClipboardSyncEnabled, !isLocalMachine else { return }
+        guard let message = ClipboardSyncEngine.shared.currentMessage() else {
+            showBanner("剪贴板为空或内容不支持同步")
+            return
+        }
+        sendControl(.clipboardSync(message))
+    }
+
     private func updateClipboardBinding(remoteWindowActive: Bool) {
-        if remoteWindowActive && !isLocalMachine {
+        if remoteWindowActive && state.isConnected && isClipboardSyncEnabled && !isLocalMachine {
             guard clipboardSubId == nil else { return }
             clipboardSubId = ClipboardSyncEngine.shared.subscribe { [weak self] msg in
-                self?.sendControl(.clipboardSync(msg))
+                guard let self, self.isClipboardSyncEnabled, self.remoteWindowSubscribed, self.state.isConnected else { return }
+                self.sendControl(.clipboardSync(msg))
             }
         } else if let sub = clipboardSubId {
             ClipboardSyncEngine.shared.unsubscribe(sub)
@@ -481,8 +574,8 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         let conn = NWConnection(to: endpoint, using: params)
         self.connection = conn
 
-        conn.stateUpdateHandler = { [weak self] st in
-            guard let self else { return }
+        conn.stateUpdateHandler = { [weak self, weak conn] st in
+            guard let self, let conn, self.connection === conn else { return }
             switch st {
             case .ready:
                 DispatchQueue.main.async {
@@ -509,7 +602,6 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             guard let self, self.connection === conn else { return }
 
             if let data = content, !data.isEmpty {
-                self.rxBytesAccumulator += data.count
                 do {
                     let frames = try self.decoder.feed(data)
                     for frame in frames {
@@ -544,27 +636,72 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             handleControlOnQueue(env, passcode: passcode)
 
         case .video:
-            guard let packet = VideoPacket.deserialize(frame.payload) else { return }
-            videoFeed.broadcast(packet)
-            let resLabel = "\(packet.encodedWidth)×\(packet.encodedHeight)"
-            let codec = packet.codec
-            DispatchQueue.main.async {
-                if self.activeEncodedResolution != resLabel {
-                    self.activeEncodedResolution = resLabel
-                }
-                if self.activeVideoCodec != codec {
-                    self.activeVideoCodec = codec
-                }
-            }
+            guard authenticated, let packet = VideoPacket.deserialize(frame.payload) else { return }
+            receiveVideo(packet, bytes: frame.payload.count, viaUDP: false)
 
         case .input, .fileChunk:
             break
         }
     }
 
+    // 两条媒体路径共用原有解码、统计和预览升档逻辑。只在收到完整视频时标记 UDP。
+    private func receiveVideo(_ packet: VideoPacket, bytes: Int, viaUDP: Bool) {
+        setVideoPath(udp: viaUDP)
+        videoFeed.broadcast(packet)
+        if let format = videoStats.record(packet, payloadBytes: bytes) {
+            DispatchQueue.main.async {
+                self.videoFormat = format
+                self.monitorPreviewUpgrade()
+            }
+        }
+    }
+
+    private func setVideoPath(udp: Bool) {
+        guard receivingUDP != udp else { return }
+        receivingUDP = udp
+        DispatchQueue.main.async { [weak self] in self?.videoUsesUDP = udp }
+    }
+
+    private func handleVideoTransport(_ message: VideoTransportMessage, passcode: String) {
+        guard authenticated, let connection, let videoChallenge else { return }
+        guard case let .offer(id, version) = message else {
+            udpReceiver?.handle(message)
+            return
+        }
+        // 使用已认证 TCP 连接实际解析出的远端地址，兼容 Bonjour 和直连的端口映射。
+        let target = connection.currentPath?.remoteEndpoint ?? connection.endpoint
+        guard version == VideoTransportMessage.version, udpReceiver == nil,
+              case .hostPort = target else {
+            sendControlOnQueue(.videoTransport(.fallback(id: id)))
+            return
+        }
+        let codec = VideoDatagramCodec(sessionID: id, passcode: passcode, challenge: videoChallenge,
+                                       clientID: AppSettings.shared.deviceId)
+        let receiver = UDPVideoReceiver(
+            id: id, codec: codec, queue: ioQueue,
+            sendControl: { [weak self] message in
+                guard let self, self.udpReceiver?.id == id else { return }
+                self.sendControlOnQueue(.videoTransport(message))
+            },
+            onVideo: { [weak self] packet, bytes in
+                guard let self, self.udpReceiver?.id == id else { return }
+                self.receiveVideo(packet, bytes: bytes, viaUDP: true)
+            },
+            onFallback: { [weak self] in
+                guard let self, self.udpReceiver?.id == id else { return }
+                self.udpReceiver = nil
+                self.setVideoPath(udp: false)
+            }
+        )
+        udpReceiver = receiver
+        receiver.start(to: target)
+    }
+
     private func handleControlOnQueue(_ env: ControlEnvelope, passcode: String) {
         switch env {
         case let .helloChallenge(nonce, serverDeviceId, serverHostName, _):
+            guard !authenticated else { return }
+            videoChallenge = nonce
             let myDeviceId = AppSettings.shared.deviceId
             // 客户端硬性拦截连接本机自身（即使手动输入了本机的局域网 IP 也会立即阻断）
             if serverDeviceId == myDeviceId {
@@ -579,23 +716,30 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             let hmac = AuthCrypto.computeResponse(passcode: passcode, nonce: nonce, clientDeviceId: myDeviceId)
             sendControlOnQueue(.authResponse(clientDeviceId: myDeviceId, clientName: myHost, hmacHex: hmac))
 
+            let challengedEndpoint = connection?.endpoint
             DispatchQueue.main.async {
                 self.isLocalMachine = false
-                if !serverHostName.isEmpty && self.manualHostPort != nil {
-                    self.displayName = serverHostName
+                if !serverHostName.isEmpty && self.manualHostPort != nil && self.endpoint == challengedEndpoint {
+                    self.originalDisplayName = serverHostName
+                    if self.connectionAlias.isEmpty { self.displayName = serverHostName }
                 }
             }
 
         case let .authResult(accepted, reason, initialTelemetry):
+            guard !authenticated else { return }
             if accepted {
+                authenticated = true
                 startBandwidthAndPingTimerOnQueue()
+                sendControlOnQueue(.videoTransport(.request(version: VideoTransportMessage.version)))
                 DispatchQueue.main.async {
                     self.hasAuthenticatedOnce = true
                     self.autoReconnectAttempts = 0
                     self.hasAppliedPreferredResolution = false
                     self.state = .connected
-                    if let initialTelemetry {
-                        self.telemetry = initialTelemetry
+                    self.updateClipboardBinding(remoteWindowActive: self.remoteWindowSubscribed)
+                    self.telemetry = initialTelemetry
+                    if let id = self.selectedDisplayID, initialTelemetry?.displays.contains(where: { $0.displayID == id }) != true {
+                        self.selectedDisplayID = nil
                     }
                     self.syncStreamConfig(forceKeyFrame: true)
                     self.applyPreferredResolutionIfNeeded()
@@ -607,6 +751,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                 teardownOnQueue(newState: .failed(reason ?? "鉴权被拒绝"))
             }
 
+        case let .videoTransport(message):
+            handleVideoTransport(message, passcode: passcode)
+
         case let .pong(sentMs):
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let rtt = max(1, Int(nowMs - sentMs))
@@ -616,21 +763,24 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
         case let .telemetryUpdate(t):
             DispatchQueue.main.async {
-                self.telemetry = t
+                self.updateDisplays(t)
                 self.applyPreferredResolutionIfNeeded()
             }
 
         case let .displayModeResult(_, message, updatedTelemetry):
             DispatchQueue.main.async {
                 if let updatedTelemetry {
-                    self.telemetry = updatedTelemetry
+                    self.updateDisplays(updatedTelemetry)
                 }
                 self.showBanner(message)
             }
 
         case let .clipboardSync(clip):
-            guard !isLocalMachine else { return }
-            ClipboardSyncEngine.shared.applyRemoteClipboard(clip)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isClipboardSyncEnabled, self.remoteWindowSubscribed,
+                      self.state.isConnected, !self.isLocalMachine else { return }
+                ClipboardSyncEngine.shared.applyRemoteClipboard(clip)
+            }
 
         case let .shellResponse(res):
             if let cb = pendingShellCallbacks.removeValue(forKey: res.requestId) {
@@ -654,20 +804,20 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     private func startBandwidthAndPingTimerOnQueue() {
         pingTimer?.cancel()
-        rxBytesAccumulator = 0
+        videoStats = VideoReceptionStats()
         let t = DispatchSource.makeTimerSource(queue: ioQueue)
         t.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(150))
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            let bytes = self.rxBytesAccumulator
-            self.rxBytesAccumulator = 0
-            let mbps = (Double(bytes) * 8.0) / 1_000_000.0
+            let rates = self.videoStats.sample()
 
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             self.sendControlOnQueue(.ping(timestampMs: nowMs))
 
-            DispatchQueue.main.async {
-                self.currentMbps = mbps
+            if let rates {
+                DispatchQueue.main.async {
+                    if self.videoRates != rates { self.videoRates = rates }
+                }
             }
         }
         t.resume()
@@ -686,8 +836,14 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func teardownOnQueue(newState: ConnectionState?) {
+        authenticated = false
+        videoChallenge = nil
+        udpReceiver?.stop()
+        udpReceiver = nil
+        setVideoPath(udp: false)
         pingTimer?.cancel()
         pingTimer = nil
+        videoStats = VideoReceptionStats()
 
         let pendingShells = pendingShellCallbacks
         pendingShellCallbacks.removeAll()
@@ -708,7 +864,11 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.updateClipboardBinding(remoteWindowActive: false)
-            self.currentMbps = 0
+            self.videoRates = .zero
+            self.videoFormat = nil
+            self.pingRTTMs = 0
+            self.viewportDebounceWorkItem?.cancel()
+            self.monitorPreviewUpgrade(reset: true)
             self.fileTransferProgress = nil
             if let newState {
                 self.state = newState
@@ -757,6 +917,7 @@ public final class FleetStore: ObservableObject {
     private var browser: NWBrowser?
     private let browseQueue = DispatchQueue(label: "com.macard.bonjour.browser", qos: .utility)
     private let savedHostsKey = "macard.savedManualHosts"
+    private let bonjourAliasPrefix = "macard.bonjourAlias."
 
     private init() {
         loadSavedManualHosts()
@@ -802,47 +963,60 @@ public final class FleetStore: ObservableObject {
         passcode: String,
         preferredResolution: PreferredResolutionSpec? = nil
     ) -> RemotePeerSession? {
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmedHost.lowercased()
-        if lower == "127.0.0.1" || lower == "localhost" || lower == "::1" || lower == "0.0.0.0" {
-            return nil
-        }
-        let cleanAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? trimmedHost : alias
-        let peerId = "manual:\(trimmedHost):\(port)"
-        let nwHost = NWEndpoint.Host(trimmedHost)
-        let nwPort = NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(integerLiteral: ARDConstants.defaultPort)
-        let endpoint = NWEndpoint.hostPort(host: nwHost, port: nwPort)
-
-        if let existing = peers.first(where: { $0.id == peerId }) {
-            existing.updateEndpoint(endpoint, name: cleanAlias, sub: "\(trimmedHost):\(port)")
-            if !passcode.isEmpty {
-                existing.passcodeInput = passcode
+        guard let address = try? ManualHostAddress(host: host, port: port) else { return nil }
+        let session: RemotePeerSession
+        if let existing = peers.first(where: { $0.matchesManualEndpoint(address.endpoint) }) {
+            session = existing
+            if !alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                session.setConnectionAlias(alias)
             }
-            if let preferredResolution {
-                existing.preferredResolution = preferredResolution
-            }
-            persistManualHosts()
-            return existing
+        } else {
+            let item = SavedManualHost(alias: alias, host: address.host, port: address.port)
+            session = createManualPeer(item, address: address)
         }
-
-        let session = RemotePeerSession(
-            id: peerId,
-            displayName: cleanAlias,
-            subtitle: "\(trimmedHost):\(port)",
-            endpoint: endpoint,
-            isLocalMachine: false,
-            isBonjourDiscovered: false,
-            manualHostPort: (trimmedHost, port)
-        )
         if !passcode.isEmpty {
             session.passcodeInput = passcode
         }
         if let preferredResolution {
             session.preferredResolution = preferredResolution
         }
-        peers.append(session)
         persistManualHosts()
         return session
+    }
+
+    /// 只更新下次连接所需的信息，正在使用的 NWConnection 和远控窗口保持不变。
+    public func updateConnection(
+        for peer: RemotePeerSession,
+        alias: String,
+        host: String,
+        port: UInt16,
+        passcode: String
+    ) throws {
+        guard peers.contains(where: { $0 === peer }), !peer.isLocalMachine else {
+            throw ConnectionEditError.missingPeer
+        }
+        if peer.manualHostPort != nil {
+            let address = try ManualHostAddress(host: host, port: port)
+            guard !peers.contains(where: { $0 !== peer && $0.matchesManualEndpoint(address.endpoint) }) else {
+                throw ConnectionEditError.duplicate
+            }
+            if !peer.matchesManualEndpoint(address.endpoint) {
+                peer.updateEndpoint(address.endpoint, name: address.host, sub: address.subtitle)
+                peer.manualHostPort = (address.host, address.port)
+            }
+        }
+        peer.setConnectionAlias(alias)
+        peer.passcodeInput = passcode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if peer.manualHostPort != nil {
+            persistManualHosts()
+        } else {
+            let key = bonjourAliasPrefix + peer.id
+            if peer.connectionAlias.isEmpty {
+                UserDefaults.standard.removeObject(forKey: key)
+            } else {
+                UserDefaults.standard.set(peer.connectionAlias, forKey: key)
+            }
+        }
     }
 
     public func removeManualHost(_ peer: RemotePeerSession) {
@@ -876,8 +1050,8 @@ public final class FleetStore: ObservableObject {
             }
 
             let isLocal = (deviceId == myDeviceId)
-            // 彻底过滤本机节点，不在发现列表或屏幕墙中显示自己
-            if isLocal {
+            // Bonjour 声明的 ID 不得覆盖本地的直连节点。
+            if isLocal || deviceId.hasPrefix("manual:") {
                 continue
             }
 
@@ -901,6 +1075,7 @@ public final class FleetStore: ObservableObject {
                     isLocalMachine: false,
                     isBonjourDiscovered: true
                 )
+                session.setConnectionAlias(UserDefaults.standard.string(forKey: bonjourAliasPrefix + peerId) ?? "")
                 peers.append(session)
             }
         }
@@ -927,14 +1102,37 @@ public final class FleetStore: ObservableObject {
             return
         }
         for item in saved {
-            _ = addManualHost(alias: item.alias, host: item.host, port: item.port, passcode: item.savedPasscode)
+            guard let address = try? ManualHostAddress(host: item.host, port: item.port),
+                  !peers.contains(where: { $0.id == item.id || $0.matchesManualEndpoint(address.endpoint) }) else {
+                continue
+            }
+            let session = createManualPeer(item, address: address)
+            let current = UserDefaults.standard.string(forKey: "macard.passcode.\(session.id)")
+            if let legacy = item.passcodeForMigration(current: current) {
+                session.passcodeInput = legacy
+            }
         }
+    }
+
+    private func createManualPeer(_ item: SavedManualHost, address: ManualHostAddress) -> RemotePeerSession {
+        let session = RemotePeerSession(
+            id: item.id,
+            displayName: address.host,
+            subtitle: address.subtitle,
+            endpoint: address.endpoint,
+            isLocalMachine: false,
+            isBonjourDiscovered: false,
+            manualHostPort: (address.host, address.port)
+        )
+        session.setConnectionAlias(item.connectionAlias)
+        peers.append(session)
+        return session
     }
 
     private func persistManualHosts() {
         let items: [SavedManualHost] = peers.compactMap { peer in
             guard let (host, port) = peer.manualHostPort else { return nil }
-            return SavedManualHost(alias: peer.displayName, host: host, port: port, savedPasscode: peer.passcodeInput)
+            return SavedManualHost(id: peer.id, alias: peer.connectionAlias, host: host, port: port)
         }
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: savedHostsKey)

@@ -439,10 +439,12 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
             if boundSession === session, token != nil { return }
             detach()
             boundSession = session
-            view.surfaceView.onNeedsKeyFrame = { [weak session] in
-                session?.requestKeyFrame()
+            view.surfaceView.onNeedsKeyFrame = { [weak self] in
+                self?.boundSession?.requestKeyFrame()
             }
-            token = session.videoFeed.addListener { [weak view] packet in
+            // 缓存可能仍是屏幕墙的缩略图，独立窗口等订阅升级后的关键帧。
+            view.surfaceView.awaitInitialKeyFrame()
+            token = session.videoFeed.addListener(replayCachedKeyFrame: false) { [weak view] packet in
                 view?.surfaceView.enqueue(packet)
             }
         }

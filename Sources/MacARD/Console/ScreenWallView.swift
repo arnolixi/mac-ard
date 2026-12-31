@@ -5,6 +5,7 @@ import SwiftUI
 public struct ScreenWallView: View {
     @ObservedObject public var fleet: FleetStore
     public let onOpenRemoteWindow: (RemotePeerSession) -> Void
+    public let onConfigurePeer: (RemotePeerSession) -> Void
     public let onShowAddManualHost: () -> Void
 
     @State private var cardMinWidth: Double = 340
@@ -12,10 +13,12 @@ public struct ScreenWallView: View {
     public init(
         fleet: FleetStore,
         onOpenRemoteWindow: @escaping (RemotePeerSession) -> Void,
+        onConfigurePeer: @escaping (RemotePeerSession) -> Void,
         onShowAddManualHost: @escaping () -> Void
     ) {
         self.fleet = fleet
         self.onOpenRemoteWindow = onOpenRemoteWindow
+        self.onConfigurePeer = onConfigurePeer
         self.onShowAddManualHost = onShowAddManualHost
     }
 
@@ -36,7 +39,8 @@ public struct ScreenWallView: View {
                         ForEach(displayedPeers) { peer in
                             MinimalScreenTileCard(
                                 peer: peer,
-                                onOpenRemote: { onOpenRemoteWindow(peer) }
+                                onOpenRemote: { onOpenRemoteWindow(peer) },
+                                onConfigure: { onConfigurePeer(peer) }
                             )
                         }
                     }
@@ -128,6 +132,7 @@ public struct ScreenWallView: View {
 private struct MinimalScreenTileCard: View {
     @ObservedObject var peer: RemotePeerSession
     let onOpenRemote: () -> Void
+    let onConfigure: () -> Void
     @State private var isHovered = false
 
     var body: some View {
@@ -153,8 +158,10 @@ private struct MinimalScreenTileCard: View {
                                     .foregroundStyle(.black)
                             }
                             Spacer()
-                            Text(String(format: "%.2f M", peer.currentMbps))
+                            Text(String(format: "%.2f Mbps · %.0f fps", peer.videoRates.mbps, peer.videoRates.fps))
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .lineLimit(1)
+                                .help("视频使用 \(peer.videoUsesUDP ? "UDP" : "TCP")，近期实收视频码率和接收帧率在桌面静止时可降至零")
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2.5)
                                 .background(.black.opacity(0.55), in: Capsule())
@@ -181,12 +188,16 @@ private struct MinimalScreenTileCard: View {
                 Spacer()
 
                 if let t = peer.telemetry {
-                    let res = t.displays.first.map { "\($0.currentWidth)×\($0.currentHeight)\($0.isHiDPI ? " 2x" : "")" } ?? ""
+                    let res = peer.videoFormat.map { "\($0.encodedWidth)×\($0.encodedHeight)" } ?? ""
                     Text(String(format: "%.0f%% · %.1fG%@", t.cpuUsagePercent, t.memoryUsedGB, res.isEmpty ? "" : " · \(res)"))
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .help(peer.videoFormat.map { "视频编码 \(res) 像素，远程桌面 \($0.logicalWidth)×\($0.logicalHeight) 逻辑点" } ?? "")
                 }
+
+                DeviceConfigurationButton(action: onConfigure)
+                    .background(Color.primary.opacity(isHovered ? 0.1 : 0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
 
                 Button {
                     onOpenRemote()

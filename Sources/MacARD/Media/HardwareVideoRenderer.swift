@@ -14,13 +14,20 @@ public final class HardwareVideoSurfaceView: NSView {
     /// 当发生解码缺关键帧时请求上游补发 IDR
     public var onNeedsKeyFrame: (() -> Void)?
 
+    private var rendererStatusObserver: NSKeyValueObservation?
+    // 解码状态只在 decodeQueue 上读写。没有格式描述时，丢弃依赖旧参考帧的 P 帧。
     private let decodeQueue = DispatchQueue(label: "com.macard.video.decoder", qos: .userInteractive)
     private var formatDescription: CMVideoFormatDescription?
     private var activeCodec: VideoCodecKind?
     private var activeEncodedWidth: UInt16 = 0
     private var activeEncodedHeight: UInt16 = 0
+    private var activeLogicalSize: CGSize = .zero
+    private var pendingKeyFrameRequest: DispatchWorkItem?
+    private var nextKeyFrameRequest = DispatchTime.now()
+
+    // 布局和键鼠坐标只使用主线程上的尺寸快照。
+    private var remoteEncodedSize = CGSize(width: 1, height: 1)
     private(set) public var remoteLogicalSize: CGSize = .zero
-    private var waitingForKeyFrame = true
     public var scalingMode: CanvasScalingMode = .aspectFit {
         didSet {
             guard oldValue != scalingMode else { return }
@@ -53,6 +60,15 @@ public final class HardwareVideoSurfaceView: NSView {
         videoLayer.minificationFilter = .trilinear
         layer?.addSublayer(videoLayer)
         syncRetinaBackingScale()
+
+        // 解码失败可能发生在最后一帧入队之后，静止桌面未必再有下一帧。
+        rendererStatusObserver = videoLayer.sampleBufferRenderer.observe(\.status, options: .new) { [weak self] _, change in
+            guard change.newValue == .failed else { return }
+            self?.decodeQueue.async { [weak self] in
+                guard let self, self.videoLayer.sampleBufferRenderer.status == .failed else { return }
+                self.requestKeyFrameOnQueue()
+            }
+        }
     }
 
     public override func viewDidMoveToWindow() {
@@ -94,7 +110,7 @@ public final class HardwareVideoSurfaceView: NSView {
         }
         let refSize = remoteLogicalSize.width > 0 && remoteLogicalSize.height > 0
             ? remoteLogicalSize
-            : CGSize(width: CGFloat(max(1, activeEncodedWidth)), height: CGFloat(max(1, activeEncodedHeight)))
+            : remoteEncodedSize
 
         guard refSize.width > 0, refSize.height > 0 else { return viewBounds }
 
@@ -139,25 +155,38 @@ public final class HardwareVideoSurfaceView: NSView {
     public func resetDecoder() {
         decodeQueue.async { [weak self] in
             guard let self else { return }
+            self.pendingKeyFrameRequest?.cancel()
+            self.pendingKeyFrameRequest = nil
             self.formatDescription = nil
-            self.waitingForKeyFrame = true
-            DispatchQueue.main.async {
-                self.videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-            }
+            self.activeCodec = nil
+            self.videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
+    }
+
+    /// 窗口挂接可能早于订阅升级，先等 streamConfig 触发的关键帧，超时再补请求。
+    func awaitInitialKeyFrame() {
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.nextKeyFrameRequest = .now() + .milliseconds(500)
+            self.requestKeyFrameOnQueue()
+        }
+    }
+
+    private func requestKeyFrameOnQueue() {
+        formatDescription = nil
+        guard pendingKeyFrameRequest == nil else { return }
+        let request = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingKeyFrameRequest = nil
+            self.nextKeyFrameRequest = .now() + .milliseconds(500)
+            DispatchQueue.main.async { [weak self] in self?.onNeedsKeyFrame?() }
+        }
+        pendingKeyFrameRequest = request
+        decodeQueue.asyncAfter(deadline: nextKeyFrameRequest, execute: request)
     }
 
     /// 送入网络收到的二进制 HEVC/H.264 视频帧，由 GPU 直接零拷贝硬解上屏
     public func enqueue(_ packet: VideoPacket) {
-        let newLogical = CGSize(width: CGFloat(packet.logicalWidth), height: CGFloat(packet.logicalHeight))
-        if newLogical.width > 0 && newLogical.height > 0 && newLogical != remoteLogicalSize {
-            remoteLogicalSize = newLogical
-            let cb = onRemoteDimensionsChanged
-            DispatchQueue.main.async {
-                cb?(newLogical)
-            }
-        }
-
         decodeQueue.async { [weak self] in
             self?.decodePacketOnQueue(packet)
         }
@@ -168,24 +197,22 @@ public final class HardwareVideoSurfaceView: NSView {
             || (packet.encodedHeight != activeEncodedHeight)
             || (packet.codec != activeCodec)
 
-        if packet.isKeyFrame, !packet.parameterSets.isEmpty {
-            if let desc = Self.buildFormatDescription(codec: packet.codec, parameterSets: packet.parameterSets) {
-                formatDescription = desc
-                activeCodec = packet.codec
-                activeEncodedWidth = packet.encodedWidth
-                activeEncodedHeight = packet.encodedHeight
-                waitingForKeyFrame = false
+        let renderer = videoLayer.sampleBufferRenderer
+        let formatDesc: CMVideoFormatDescription
+        if packet.isKeyFrame {
+            guard let desc = Self.buildFormatDescription(codec: packet.codec, parameterSets: packet.parameterSets) else {
+                requestKeyFrameOnQueue()
+                return
             }
-        } else if resolutionChanged {
-            waitingForKeyFrame = true
-            formatDescription = nil
-            onNeedsKeyFrame?()
-            return
-        }
-
-        guard !waitingForKeyFrame, let formatDesc = formatDescription else {
-            onNeedsKeyFrame?()
-            return
+            formatDesc = desc
+        } else {
+            guard !resolutionChanged, let desc = formatDescription,
+                  renderer.status != .failed, renderer.isReadyForMoreMediaData else {
+                // 丢掉一帧后不能继续送依赖它的后续帧，合并请求直到下一帧 IDR。
+                requestKeyFrameOnQueue()
+                return
+            }
+            formatDesc = desc
         }
 
         guard let sampleBuffer = Self.createSampleBuffer(
@@ -194,29 +221,43 @@ public final class HardwareVideoSurfaceView: NSView {
             timestampUs: packet.timestampUs,
             isKeyFrame: packet.isKeyFrame
         ) else {
+            requestKeyFrameOnQueue()
             return
         }
 
-        // 直接在 .userInteractive 解码队列送入线程安全的 sampleBufferRenderer，绕过主线程高频滚轮/键鼠事件拥塞
-        let renderer = self.videoLayer.sampleBufferRenderer
-        if renderer.status == .failed {
+        if packet.isKeyFrame {
+            // 切档、队列拥塞或解码失败时清除旧队列，保留当前画面并立即提交新 IDR。
+            if renderer.status == .failed || !renderer.isReadyForMoreMediaData ||
+                (activeCodec != nil && (resolutionChanged || formatDescription == nil)) {
+                renderer.flush()
+            }
+            pendingKeyFrameRequest?.cancel()
+            pendingKeyFrameRequest = nil
+            formatDescription = formatDesc
+            activeCodec = packet.codec
+            activeEncodedWidth = packet.encodedWidth
+            activeEncodedHeight = packet.encodedHeight
+        }
+        renderer.enqueue(sampleBuffer)
+
+        let logical = CGSize(width: CGFloat(packet.logicalWidth), height: CGFloat(packet.logicalHeight))
+        if resolutionChanged || logical != activeLogicalSize {
+            activeLogicalSize = logical
+            let encoded = CGSize(width: CGFloat(max(1, packet.encodedWidth)), height: CGFloat(max(1, packet.encodedHeight)))
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.videoLayer.sampleBufferRenderer.flush()
-                self.waitingForKeyFrame = true
-                self.onNeedsKeyFrame?()
+                self.remoteEncodedSize = encoded
+                guard logical.width > 0, logical.height > 0, logical != self.remoteLogicalSize else { return }
+                self.remoteLogicalSize = logical
+                self.onRemoteDimensionsChanged?(logical)
             }
-            return
-        }
-        if renderer.isReadyForMoreMediaData {
-            renderer.enqueue(sampleBuffer)
         }
     }
 
     // MARK: - CoreMedia Builders
 
     private static func buildFormatDescription(codec: VideoCodecKind, parameterSets: [Data]) -> CMVideoFormatDescription? {
-        guard !parameterSets.isEmpty else { return nil }
+        guard !parameterSets.isEmpty, parameterSets.allSatisfy({ !$0.isEmpty }) else { return nil }
         return withPinnedPointers(of: parameterSets) { pointers, sizes in
             var desc: CMFormatDescription?
             let status: OSStatus
@@ -404,13 +445,14 @@ public final class VideoFrameBroadcaster {
     public init() {}
 
     @discardableResult
-    public func addListener(_ handler: @escaping (VideoPacket) -> Void) -> UUID {
+    public func addListener(replayCachedKeyFrame: Bool = true, _ handler: @escaping (VideoPacket) -> Void) -> UUID {
         let id = UUID()
         lock.lock()
         listeners[id] = handler
         let lastKey = cachedKeyFrame
         lock.unlock()
 
+        guard replayCachedKeyFrame else { return id }
         if let lastKey {
             handler(lastKey)
         } else {

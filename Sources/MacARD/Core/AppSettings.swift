@@ -17,6 +17,7 @@ public final class AppSettings: ObservableObject {
         static let preferHEVC = "macard.preferHEVC"
         static let globalDefaultResolution = "macard.globalDefaultResolution"
         static let perHostResolutionPrefix = "macard.hostDefaultRes."
+        static let devicePreferencesPrefix = "macard.devicePreferences."
     }
 
     public let deviceId: String
@@ -118,6 +119,28 @@ public final class AppSettings: ObservableObject {
 
     public func regeneratePasscode() {
         accessPasscode = String(format: "%06d", Int.random(in: 100_000...999_999))
+    }
+
+    public func devicePreferences(for id: String) -> DevicePreferences {
+        guard let data = defaults.data(forKey: Keys.devicePreferencesPrefix + id),
+              let prefs = try? JSONDecoder().decode(DevicePreferences.self, from: data) else {
+            return DevicePreferences()
+        }
+        return prefs
+    }
+
+    public func setDevicePreferences(_ prefs: DevicePreferences, for id: String) {
+        let key = Keys.devicePreferencesPrefix + id
+        if prefs == DevicePreferences() {
+            defaults.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder().encode(prefs) {
+            defaults.set(data, forKey: key)
+        }
+    }
+
+    func videoSettings(for prefs: DevicePreferences) -> DevicePreferences.VideoSettings {
+        prefs.videoSettings(defaultTier: defaultQualityTier, preferHEVC: preferHEVC,
+                            adaptiveResolution: adaptiveResolutionEnabled)
     }
 
     /// 读取单台远程主机绑定的专属默认连接分辨率

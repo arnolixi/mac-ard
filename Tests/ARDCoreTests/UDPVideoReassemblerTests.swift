@@ -1,0 +1,186 @@
+import XCTest
+@testable import ARDCore
+
+final class UDPVideoReassemblerTests: XCTestCase {
+    private let chunk = VideoDatagramCodec.fragmentBytes
+
+    private func video(bytes: Int) -> Data {
+        VideoPacket(
+            codec: .hevc, isKeyFrame: false,
+            encodedWidth: 3840, encodedHeight: 2056, logicalWidth: 1920, logicalHeight: 1028,
+            timestampUs: 1234, parameterSets: [], naluData: Data((19..<bytes).map { UInt8(truncatingIfNeeded: $0) })
+        ).serialize()
+    }
+
+    private func fragment(_ sequence: UInt64, _ index: Int, of frame: Data) -> VideoDatagram {
+        let start = index * chunk
+        return .fragment(sequence: sequence, index: index, totalBytes: frame.count,
+                         payload: frame[start..<min(start + chunk, frame.count)])
+    }
+
+    func testFrameAndFragmentReorderingDeliversOriginalVideoBytesExactlyOnce() {
+        var receiver = UDPVideoReassembler()
+        let a = video(bytes: 2 * chunk + 7)
+        let b = video(bytes: chunk)
+        XCTAssertFalse(receiver.hasPendingFrames)
+        XCTAssertEqual(receiver.receive(fragment(2, 0, of: b), now: 0), .waiting)
+        XCTAssertTrue(receiver.hasPendingFrames)
+        XCTAssertEqual(receiver.receive(fragment(1, 2, of: a), now: 0.001), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: a), now: 0.002), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: a), now: 0.003), .waiting)
+        XCTAssertEqual(receiver.lastDeliveredSequence, 0)
+        XCTAssertEqual(receiver.receive(fragment(1, 1, of: a), now: 0.004), .frames([a, b]))
+        XCTAssertFalse(receiver.hasPendingFrames)
+        XCTAssertEqual(receiver.lastDeliveredSequence, 2)
+        XCTAssertEqual(receiver.receive(fragment(2, 0, of: b), now: 0.010), .waiting)
+        XCTAssertEqual(receiver.noteSent(through: 2, now: 1), .waiting)
+        XCTAssertEqual(receiver.tick(now: 100), .waiting)
+    }
+
+    func testIdleAndProbesDoNotStartAGapTimer() {
+        var receiver = UDPVideoReassembler()
+        XCTAssertEqual(receiver.noteSent(through: 0, now: 0), .waiting)
+        XCTAssertEqual(receiver.receive(.probe(12), now: 1), .waiting)
+        XCTAssertEqual(receiver.receive(.probeAck(12), now: 2), .waiting)
+        XCTAssertEqual(receiver.tick(now: 1000), .waiting)
+    }
+
+    func testStaleFinalFragmentFailsWithoutATimerTick() {
+        var receiver = UDPVideoReassembler()
+        let frame = video(bytes: chunk + 1)
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0.070), .waiting)
+        XCTAssertEqual(receiver.noteSent(through: 1, now: 0.075), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 1, of: frame), now: 0.090), .failed)
+        XCTAssertEqual(receiver.lastDeliveredSequence, 0)
+        XCTAssertEqual(receiver.tick(now: 1), .failed)
+    }
+
+    func testProgressExtendsStallDeadlineButNotTotalLifetime() {
+        var receiver = UDPVideoReassembler()
+        let a = video(bytes: 3 * chunk)
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: a), now: 0), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 1, of: a), now: 0.060), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 2, of: a), now: 0.120), .frames([a]))
+        let b = video(bytes: 13 * chunk)
+        for index in 0..<12 {
+            XCTAssertEqual(receiver.receive(fragment(2, index, of: b), now: 1 + Double(index) * 0.05), .waiting)
+        }
+        XCTAssertEqual(receiver.receive(fragment(2, 12, of: b), now: 1.605), .failed)
+        XCTAssertEqual(receiver.lastDeliveredSequence, 1)
+    }
+
+    func testWholeFrameMissingFromGapOrTCPReport() {
+        let frame = video(bytes: 128)
+        var gap = UDPVideoReassembler()
+        XCTAssertEqual(gap.receive(fragment(2, 0, of: frame), now: 0), .waiting)
+        XCTAssertEqual(gap.receive(fragment(3, 0, of: frame), now: 0.050), .waiting)
+        XCTAssertEqual(gap.tick(now: 0.090), .failed)
+
+        var tail = UDPVideoReassembler()
+        XCTAssertEqual(tail.receive(fragment(1, 0, of: frame), now: 0), .frames([frame]))
+        XCTAssertEqual(tail.noteSent(through: 2, now: 1), .waiting)
+        XCTAssertTrue(tail.hasPendingFrames)
+        XCTAssertEqual(tail.noteSent(through: 2, now: 1.060), .waiting)
+        XCTAssertNil(tail.takeRepairRequest(now: 1.065))
+        XCTAssertNil(tail.takeRepairRequest(now: 1.090))
+        XCTAssertTrue(tail.hasPendingFrames)
+        XCTAssertEqual(tail.tick(now: 1.090), .failed)
+        XCTAssertFalse(tail.hasPendingFrames)
+    }
+
+    func testMissingFragmentsRequestedOnceAfterReorderingDelay() {
+        var receiver = UDPVideoReassembler()
+        let frame = video(bytes: chunk * 3 + 5)
+        XCTAssertEqual(receiver.receive(fragment(1, 3, of: frame), now: 0), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 1, of: frame), now: 0.001), .waiting)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.010))
+        let repair = receiver.takeRepairRequest(now: 0.015)
+        XCTAssertEqual(repair?.sequence, 1)
+        XCTAssertEqual(repair?.indices, [0, 2])
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.035))
+        XCTAssertEqual(receiver.receive(fragment(1, 2, of: frame), now: 0.036), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0.037), .frames([frame]))
+        XCTAssertNil(receiver.takeRepairRequest(now: 1))
+    }
+
+    func testReportCanRecoverAnEntireLostCursorFrameOnce() {
+        var receiver = UDPVideoReassembler()
+        let frame = video(bytes: 98)
+        XCTAssertEqual(receiver.noteSent(through: 1, totalBytes: frame.count, now: 0), .waiting)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.006))
+        XCTAssertEqual(receiver.takeRepairRequest(now: 0.016)?.indices, [0])
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.03))
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0.04), .frames([frame]))
+        XCTAssertFalse(receiver.hasPendingFrames)
+        XCTAssertEqual(receiver.noteSent(through: 2, totalBytes: Int.max, now: 0.05), .failed)
+    }
+
+    func testTCPReportAllowsRepairOfMissingLastFragmentOnlyAtHead() {
+        var receiver = UDPVideoReassembler()
+        let a = video(bytes: 75)
+        let b = video(bytes: chunk + 123)
+        XCTAssertEqual(receiver.receive(fragment(2, 0, of: b), now: 0), .waiting)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.015))
+        XCTAssertEqual(receiver.noteSent(through: 2, now: 0.020), .waiting)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.038))
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: a), now: 0.040), .frames([a]))
+        let repair = receiver.takeRepairRequest(now: 0.041)
+        XCTAssertEqual(repair?.sequence, 2)
+        XCTAssertEqual(repair?.indices, [1])
+        XCTAssertEqual(receiver.receive(fragment(2, 1, of: b), now: 0.050), .frames([b]))
+    }
+
+    func testRepairLimitAndTimeoutAfterUnsuccessfulRepair() {
+        var receiver = UDPVideoReassembler()
+        let frame = video(bytes: chunk * 34)
+        XCTAssertEqual(receiver.receive(fragment(1, 33, of: frame), now: 0), .waiting)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.020))
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0.021), .waiting)
+        XCTAssertEqual(receiver.takeRepairRequest(now: 0.040)?.indices, Array(1...32))
+        XCTAssertEqual(receiver.tick(now: 0.110), .failed)
+    }
+
+    func testWindowAndAggregateMemoryLimits() {
+        var receiver = UDPVideoReassembler()
+        let payload = Data(repeating: 42, count: chunk)
+        for sequence in UInt64(1)...2 {
+            let part = VideoDatagram.fragment(sequence: sequence, index: 0,
+                                              totalBytes: VideoDatagramCodec.maxFrameBytes, payload: payload)
+            XCTAssertEqual(receiver.receive(part, now: 0), .waiting)
+        }
+        XCTAssertEqual(receiver.receive(fragment(3, 0, of: video(bytes: 80)), now: 0), .failed)
+
+        var window = UDPVideoReassembler()
+        XCTAssertEqual(window.noteSent(through: 8, now: 0), .waiting)
+        XCTAssertEqual(window.noteSent(through: 9, now: 0), .failed)
+    }
+
+    func testRejectsInvalidBoundariesAndConflictingDuplicates() {
+        let payload = Data(repeating: 1, count: chunk)
+        let invalid: [VideoDatagram] = [
+            .fragment(sequence: 0, index: 0, totalBytes: chunk, payload: payload),
+            .fragment(sequence: .max, index: 0, totalBytes: chunk, payload: payload),
+            .fragment(sequence: 1, index: .max, totalBytes: chunk, payload: payload),
+            .fragment(sequence: 1, index: -1, totalBytes: chunk, payload: payload),
+            .fragment(sequence: 1, index: 0, totalBytes: .max, payload: payload),
+            .fragment(sequence: 1, index: 0, totalBytes: 0, payload: Data()),
+            .fragment(sequence: 1, index: 1, totalBytes: chunk + 1, payload: payload),
+            .fragment(sequence: 1, index: 0, totalBytes: chunk + 1, payload: Data())
+        ]
+        for datagram in invalid {
+            var receiver = UDPVideoReassembler()
+            XCTAssertEqual(receiver.receive(datagram, now: 0), .failed)
+        }
+        let frame = video(bytes: chunk + 2)
+        let conflicts: [VideoDatagram] = [
+            .fragment(sequence: 1, index: 0, totalBytes: frame.count, payload: payload),
+            .fragment(sequence: 1, index: 0, totalBytes: frame.count + 1, payload: frame.prefix(chunk))
+        ]
+        for changed in conflicts {
+            var receiver = UDPVideoReassembler()
+            XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0), .waiting)
+            XCTAssertEqual(receiver.receive(changed, now: 0), .failed)
+        }
+    }
+}

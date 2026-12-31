@@ -29,6 +29,7 @@ public struct MainConsoleWorkspaceView: View {
 
     @State private var activeTab: WorkspaceTab = .screenWall
     @State private var showingAddHostSheet = false
+    @State private var configuringPeer: RemotePeerSession?
     @State private var copiedPasscodeToast = false
 
     public init() {}
@@ -46,6 +47,7 @@ public struct MainConsoleWorkspaceView: View {
                         onOpenRemoteWindow: { peer in
                             openRemoteSessionWindow(for: peer)
                         },
+                        onConfigurePeer: { configuringPeer = $0 },
                         onShowAddManualHost: {
                             showingAddHostSheet = true
                         }
@@ -70,6 +72,9 @@ public struct MainConsoleWorkspaceView: View {
                     updatePillButton
                 }
             }
+        }
+        .sheet(item: $configuringPeer) { peer in
+            DeviceConfigurationSheet(session: peer)
         }
         .sheet(isPresented: $showingAddHostSheet) {
             AddManualServerSheet { alias, host, port, passcode, defaultRes, connectNow in
@@ -308,6 +313,45 @@ public struct MainConsoleWorkspaceView: View {
     }
 
     private func peerSidebarRow(_ peer: RemotePeerSession) -> some View {
+        PeerSidebarRow(
+            peer: peer,
+            onOpenRemote: { openRemoteSessionWindow(for: peer) },
+            onConfigure: { configuringPeer = peer },
+            onRemove: { fleet.removeManualHost(peer) }
+        )
+    }
+
+    private func openRemoteSessionWindow(for peer: RemotePeerSession) {
+        if !peer.state.isConnected {
+            peer.connect()
+        }
+        openWindow(id: "remote-session", value: peer.id)
+    }
+}
+
+struct DeviceConfigurationButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("设备配置", systemImage: "gearshape")
+                .labelStyle(.iconOnly)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 24, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("设备配置…")
+    }
+}
+
+private struct PeerSidebarRow: View {
+    @ObservedObject var peer: RemotePeerSession
+    let onOpenRemote: () -> Void
+    let onConfigure: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
         HStack(spacing: 8) {
             MinimalStatusDot(
                 color: peer.state.isConnected ? MinimalTheme.onlineGreen : Color.primary.opacity(0.22),
@@ -330,43 +374,15 @@ public struct MainConsoleWorkspaceView: View {
                         .lineLimit(1)
                 }
             }
-            Spacer()
+            Spacer(minLength: 0)
+            DeviceConfigurationButton(action: onConfigure)
         }
         .padding(.vertical, 1)
         .contentShape(Rectangle())
         .contextMenu {
-            Button("打开远程桌面") {
-                openRemoteSessionWindow(for: peer)
-            }
-            Menu("连接默认分辨率") {
-                Button {
-                    peer.preferredResolution = nil
-                } label: {
-                    HStack {
-                        Text(settings.globalDefaultResolution.map { "跟随全局 (\($0.displayName))" } ?? "保持远程当前分辨率")
-                        if peer.preferredResolution == nil {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-                Divider()
-                ForEach(PreferredResolutionSpec.commonPresets) { preset in
-                    Button {
-                        peer.preferredResolution = preset
-                    } label: {
-                        HStack {
-                            Text(preset.displayName)
-                            if peer.preferredResolution == preset {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            }
+            Button("打开远程桌面", action: onOpenRemote)
+            Button("设备配置…", action: onConfigure)
             if peer.state.isConnected {
-                Button("切换 2K HiDPI") {
-                    peer.switchToRecommended2KHiDPI(displayID: nil)
-                }
                 Button("断开连接") {
                     peer.disconnect()
                 }
@@ -377,18 +393,9 @@ public struct MainConsoleWorkspaceView: View {
             }
             if !peer.isBonjourDiscovered {
                 Divider()
-                Button("移除节点", role: .destructive) {
-                    fleet.removeManualHost(peer)
-                }
+                Button("移除节点", role: .destructive, action: onRemove)
             }
         }
-    }
-
-    private func openRemoteSessionWindow(for peer: RemotePeerSession) {
-        if !peer.state.isConnected {
-            peer.connect()
-        }
-        openWindow(id: "remote-session", value: peer.id)
     }
 }
 
@@ -404,6 +411,7 @@ private struct AddManualServerSheet: View {
     @State private var passcode = ""
     @State private var selectedDefaultRes: PreferredResolutionSpec? = nil
     @State private var connectImmediately = true
+    @State private var validationError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -423,23 +431,40 @@ private struct AddManualServerSheet: View {
                 }
                 Toggle("保存后立即打开远程窗口", isOn: $connectImmediately)
             }
+            .onChange(of: host) { validationError = nil }
+            .onChange(of: portText) { validationError = nil }
+
+            if let validationError {
+                Text(validationError)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                     .controlSize(.small)
-                Button("连接") {
-                    let port = UInt16(portText) ?? ARDConstants.defaultPort
-                    onAdd(alias, host, port, passcode, selectedDefaultRes, connectImmediately)
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(host.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button(connectImmediately ? "连接" : "保存", action: submit)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
             }
         }
         .padding(22)
         .frame(width: 420)
+    }
+
+    private func submit() {
+        do {
+            guard let port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw ConnectionEditError.invalidPort
+            }
+            let address = try ManualHostAddress(host: host, port: port)
+            onAdd(alias, address.host, address.port, passcode, selectedDefaultRes, connectImmediately)
+            dismiss()
+        } catch {
+            validationError = error.localizedDescription
+        }
     }
 }
 
@@ -455,7 +480,7 @@ private struct PreferencesDetailPane: View {
 
     var body: some View {
         Form {
-            Section("画面与 HEVC 4:4:4 带宽策略") {
+            Section {
                 Picker("默认画质档位", selection: $settings.defaultQualityTier) {
                     ForEach(StreamQualityTier.remoteSelectableTiers) { tier in
                         Text(tier.displayName).tag(tier)
@@ -469,9 +494,20 @@ private struct PreferencesDetailPane: View {
                     }
                 }
 
-                Toggle("HEVC 4:4:4 全色度硬件编码 + 静止无损精修", isOn: $settings.preferHEVC)
-                Toggle("弱网按本地窗口缩小推流像素 (关闭以获得原生级锐利文字)", isOn: $settings.adaptiveResolutionEnabled)
-                Toggle("双向自动同步复制粘贴剪贴板", isOn: $settings.clipboardSyncEnabled)
+                Toggle("优先使用 HEVC（高速超清和原画档尝试 4:4:4）", isOn: $settings.preferHEVC)
+                Toggle("弱网按本地窗口缩小推流像素（原画档除外）", isOn: $settings.adaptiveResolutionEnabled)
+            } header: {
+                Text("远程画面默认设置")
+            } footer: {
+                Text("未在「设备配置」中单独设置的选项会沿用这里的全局默认值。")
+            }
+
+            Section {
+                Toggle("双向剪贴板同步（全局总开关）", isOn: $settings.clipboardSyncEnabled)
+            } header: {
+                Text("剪贴板")
+            } footer: {
+                Text("关闭后，所有设备都将停止同步。开启后，可在「设备配置」中单独关闭同步。")
             }
 
             Section("本机被控守护") {

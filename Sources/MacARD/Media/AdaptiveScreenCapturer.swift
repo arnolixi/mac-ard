@@ -5,28 +5,24 @@ import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
-/// 基于 ScreenCaptureKit 的高保真自适应抓屏引擎
-/// - 远控模式采用原生 32BGRA + sRGB 直通 HEVC 4:4:4 编码器，零色度预降采样损失
-/// - 静止 140ms 后自动触发 2 帧「静止桌面无损精修 (Still-Frame Polish)」，随后归零至 0.00 Mbps
-/// - 自动监测物理显示器关闭/休眠/连续空帧，回调触发 CGVirtualDisplay 虚拟显示屏无缝接管
+/// 采集状态、流切换和静止补帧都由 captureQueue 协调。
 public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public var onVideoPacket: ((VideoPacket) -> Void)?
     /// 当物理显示器处于关闭/休眠/离线导致无法采集有效画面时触发，以便自动挂载虚拟显示屏接管
     public var onPhysicalDisplayUnavailable: (() -> Void)?
-    /// 编码前源头背压门控：当 TCP 发送队列在途未发完帧 >= 2 时在编码前直接跳过采样，保持编码器参考链 100% 不断裂、零 IDR 风暴
+    /// 在编码之前跳过拥塞期间的采样，保留已编码帧的引用关系。
     public var canAcceptFrameForEncoding: (() -> Bool)?
 
     private let captureQueue = DispatchQueue(label: "com.macard.screencapture.sample", qos: .userInteractive)
     private let encoder = HardwareVideoEncoder()
-    private let stateLock = NSLock()
 
     private var stream: SCStream?
-    private var activeTier: StreamQualityTier = .idle
-    private var activeDisplayID: UInt32?
-    private var activeEncodeWidth: Int = 0
-    private var activeEncodeHeight: Int = 0
+    private var activePlan: CapturePlan?
     private var excludedWindowIDs: Set<CGWindowID> = []
-    private var lastAppliedRequest: StreamConfigRequest?
+    private var latestRequest = StreamConfigRequest(tier: .idle)
+    private var applyingConfiguration = false
+    private var pendingConfiguration = false
+    private var pendingRestart = false
 
     // 静止精修与空帧健康监测状态（仅在 captureQueue 访问）
     private var lastCompletePixelBuffer: CVPixelBuffer?
@@ -45,63 +41,89 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     }
 
     public func requestKeyFrame() {
-        encoder.requestKeyFrame()
-        // 若桌面正处于完全静止状态，立即复用最近一帧完整缓冲补发关键帧，避免静止屏幕黑屏等待
         captureQueue.async { [weak self] in
-            guard let self, let buf = self.lastCompletePixelBuffer else { return }
-            let nextPTS = CMTimeAdd(self.lastCompletePTS, CMTime(value: 1, timescale: 60))
-            self.lastCompletePTS = nextPTS
-            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: nextPTS)
+            self?.refreshKeyFrame()
+        }
+    }
+
+    private func refreshKeyFrame() {
+        guard stream != nil else { return }
+        encoder.requestKeyFrame()
+        // 静止时 ScreenCaptureKit 不一定有新帧。仅复用当前流的缓冲。
+        if let buf = lastCompletePixelBuffer {
+            lastCompletePTS = CMTimeAdd(lastCompletePTS, CMTime(value: 1, timescale: 60))
+            encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: lastCompletePTS)
         }
     }
 
     public func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) {
-        let req: StreamConfigRequest? = stateLock.withLock {
-            let changed = excludedWindowIDs != windowIDs
-            excludedWindowIDs = windowIDs
-            return changed ? lastAppliedRequest : nil
-        }
-
-        if let req, req.tier != .idle {
-            Task { await applyConfiguration(req, forceRestartStream: true) }
-        }
-    }
-
-    public func stopCapture() async {
-        let oldStream: SCStream? = stateLock.withLock {
-            let current = stream
-            stream = nil
-            activeTier = .idle
-            activeEncodeWidth = 0
-            activeEncodeHeight = 0
-            lastAppliedRequest = nil
-            return current
-        }
-
         captureQueue.async { [weak self] in
-            self?.polishWorkItem?.cancel()
-            self?.polishWorkItem = nil
-            self?.deepPolishWorkItem?.cancel()
-            self?.deepPolishWorkItem = nil
-            self?.deadDisplayCheckTimer?.cancel()
-            self?.deadDisplayCheckTimer = nil
-            self?.lastCompletePixelBuffer = nil
-            self?.consecutiveBlankFrames = 0
+            guard let self, self.excludedWindowIDs != windowIDs else { return }
+            self.excludedWindowIDs = windowIDs
+            if self.latestRequest.tier != .idle {
+                self.enqueueConfiguration(self.latestRequest, restart: true)
+            }
         }
-
-        if let oldStream {
-            try? await oldStream.stopCapture()
-        }
-        encoder.stop()
     }
 
-    public func applyConfiguration(_ request: StreamConfigRequest, forceRestartStream: Bool = false) async {
-        if request.tier == .idle {
-            await stopCapture()
-            return
-        }
+    public func stopCapture() {
+        applyConfiguration(StreamConfigRequest(tier: .idle), forceRestartStream: true)
+    }
 
-        guard CGPreflightScreenCaptureAccess() else {
+    public func applyConfiguration(_ request: StreamConfigRequest, forceRestartStream: Bool = false) {
+        captureQueue.async { [weak self] in
+            self?.enqueueConfiguration(request, restart: forceRestartStream)
+        }
+    }
+
+    // 只允许一个异步切换在执行。等待期间新到的配置合并到最后一次，避免旧预览后完成覆盖远控。
+    private func enqueueConfiguration(_ request: StreamConfigRequest, restart: Bool) {
+        latestRequest = request
+        pendingConfiguration = true
+        pendingRestart = pendingRestart || restart
+        applyPendingConfiguration()
+    }
+
+    private func applyPendingConfiguration() {
+        guard !applyingConfiguration, pendingConfiguration else { return }
+        let request = latestRequest
+        let restart = pendingRestart
+        let excludedIDs = excludedWindowIDs
+        pendingConfiguration = false
+        pendingRestart = false
+        applyingConfiguration = true
+        Task {
+            await performConfiguration(request, restart: restart, excludedIDs: excludedIDs)
+            captureQueue.async {
+                self.applyingConfiguration = false
+                self.applyPendingConfiguration()
+            }
+        }
+    }
+
+    private func detachStream() -> SCStream? {
+        let oldStream = stream
+        stream = nil
+        activePlan = nil
+        polishWorkItem?.cancel()
+        polishWorkItem = nil
+        deepPolishWorkItem?.cancel()
+        deepPolishWorkItem = nil
+        deadDisplayCheckTimer?.cancel()
+        deadDisplayCheckTimer = nil
+        lastCompletePixelBuffer = nil
+        lastCompletePTS = .zero
+        consecutiveBlankFrames = 0
+        receivedAnyValidFrame = false
+        encoder.stop()
+        return oldStream
+    }
+
+    private func performConfiguration(_ request: StreamConfigRequest, restart: Bool,
+                                      excludedIDs: Set<CGWindowID>) async {
+        guard request.tier != .idle, CGPreflightScreenCaptureAccess() else {
+            let old = captureQueue.sync { detachStream() }
+            try? await old?.stopCapture()
             return
         }
 
@@ -140,95 +162,66 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             let sourcePixelW = max(logicalW, cgMode?.pixelWidth ?? logicalW)
             let sourcePixelH = max(logicalH, cgMode?.pixelHeight ?? logicalH)
 
-            let (targetW, targetH) = Self.computeOptimalEncodeSize(
-                sourcePixelWidth: sourcePixelW,
-                sourcePixelHeight: sourcePixelH,
-                logicalWidth: logicalW,
-                logicalHeight: logicalH,
-                viewportPixelWidth: request.viewportPixelWidth,
-                viewportPixelHeight: request.viewportPixelHeight,
-                maxLongEdge: request.tier.maxLongEdgePixels
+            let plan = CapturePlan(
+                request: request, displayID: targetDisplay.displayID,
+                logicalWidth: logicalW, logicalHeight: logicalH,
+                sourcePixelWidth: sourcePixelW, sourcePixelHeight: sourcePixelH
             )
 
-            encoder.configure(
-                width: targetW,
-                height: targetH,
-                logicalWidth: logicalW,
-                logicalHeight: logicalH,
-                tier: request.tier,
-                preferHEVC: request.preferHEVC
-            )
-            if request.forceKeyFrame {
-                encoder.requestKeyFrame()
+            let reused = captureQueue.sync {
+                guard !restart, stream != nil, receivedAnyValidFrame,
+                      let old = activePlan, plan.canReuseCapture(from: old) else { return false }
+                activePlan = plan
+                encoder.configure(plan)
+                if request.forceKeyFrame || plan != old { refreshKeyFrame() }
+                return true
             }
+            if reused { return }
 
-            let streamConfig = SCStreamConfiguration()
-            streamConfig.width = targetW
-            streamConfig.height = targetH
-            streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, request.tier.maxFPS)))
-            // 核心画质升级：高清远控使用原生 32BGRA + sRGB 喂给 HEVC 4:4:4 编码器，100% 保留彩色文字边缘锐度
-            if request.tier.usesChroma444 {
-                streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
-                streamConfig.colorSpaceName = CGColorSpace.sRGB
-            } else {
-                // GPU 硬件显示引擎零拷贝直出 Full-Range YCbCr 4:2:0 + sRGB，60fps 采集耗时 < 0.5ms
-                streamConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                streamConfig.colorSpaceName = CGColorSpace.sRGB
+            // 在停流前先注销身份和定时器，旧流即使还有回调也不能喂给新编码器。
+            let old = captureQueue.sync { detachStream() }
+            try? await old?.stopCapture()
+            guard !captureQueue.sync(execute: { pendingConfiguration }) else { return }
+
+            let filter = SCContentFilter(display: targetDisplay, excludingWindows: content.windows.filter {
+                excludedIDs.contains($0.windowID)
+            })
+            let config = SCStreamConfiguration()
+            config.width = plan.width
+            config.height = plan.height
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(plan.tier.maxFPS))
+            config.pixelFormat = plan.tier.usesChroma444 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            config.colorSpaceName = CGColorSpace.sRGB
+            if plan.tier.usesChroma444 { config.captureResolution = .best }
+            config.showsCursor = true
+            // 静止补帧会保留最近一帧，为采集和异步编码各留一个缓冲。
+            config.queueDepth = 3
+            config.capturesAudio = false
+
+            let newStream = SCStream(filter: filter, configuration: config, delegate: self)
+            try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+            // startCapture 返回前就可能收到唯一的一帧静止桌面。
+            captureQueue.sync {
+                stream = newStream
+                activePlan = plan
+                encoder.configure(plan)
             }
-            streamConfig.showsCursor = true
-            streamConfig.queueDepth = 2
-            streamConfig.capturesAudio = false
-
-            let (currentStream, sameDisplay, prevTier, excludedIDs): (SCStream?, Bool, StreamQualityTier, Set<CGWindowID>) = stateLock.withLock {
-                self.lastAppliedRequest = request
-                return (
-                    self.stream,
-                    self.activeDisplayID == targetDisplay.displayID,
-                    self.activeTier,
-                    self.excludedWindowIDs
-                )
-            }
-
-            let pixelFormatChanged = (prevTier.usesChroma444 != request.tier.usesChroma444)
-            let excludedWindows = content.windows.filter { excludedIDs.contains($0.windowID) }
-            let filter = SCContentFilter(display: targetDisplay, excludingWindows: excludedWindows)
-
-            if let currentStream, sameDisplay, !forceRestartStream, !pixelFormatChanged {
-                try await currentStream.updateContentFilter(filter)
-                try await currentStream.updateConfiguration(streamConfig)
-                stateLock.withLock {
-                    self.activeTier = request.tier
-                    self.activeEncodeWidth = targetW
-                    self.activeEncodeHeight = targetH
-                }
-                requestKeyFrame()
-            } else {
-                if let currentStream {
-                    try? await currentStream.stopCapture()
-                }
-                let newStream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
-                try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-                try await newStream.startCapture()
-
-                stateLock.withLock {
-                    self.stream = newStream
-                    self.activeDisplayID = targetDisplay.displayID
-                    self.activeTier = request.tier
-                    self.activeEncodeWidth = targetW
-                    self.activeEncodeHeight = targetH
-                }
-                scheduleDeadPhysicalDisplayWatchdog(for: targetDisplay.displayID)
-                encoder.requestKeyFrame()
-            }
+            try await newStream.startCapture()
+            scheduleDeadPhysicalDisplayWatchdog(for: newStream, displayID: plan.displayID)
         } catch {
-            onPhysicalDisplayUnavailable?()
+            let old = captureQueue.sync { detachStream() }
+            try? await old?.stopCapture()
+            if !captureQueue.sync(execute: { pendingConfiguration }) {
+                onPhysicalDisplayUnavailable?()
+            }
         }
     }
 
     // MARK: - SCStreamOutput
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
-        guard outputType == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+        guard self.stream === stream, let plan = activePlan,
+              outputType == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
 
         guard let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let attachments = attachmentsArray.first,
@@ -241,7 +234,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             consecutiveBlankFrames += 1
             // 连续收到空白/挂起帧说明远程物理显示器已关闭电源或睡眠，立即触发虚拟显示屏接管
             if consecutiveBlankFrames == 8 {
-                let dispID = stateLock.withLock { activeDisplayID }
+                let dispID = plan.displayID
                 if dispID != VirtualDisplayAndPowerManager.shared.virtualDisplayID {
                     onPhysicalDisplayUnavailable?()
                 }
@@ -249,7 +242,9 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             return
         }
 
-        guard status == .complete, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+        guard status == .complete, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              CVPixelBufferGetWidth(pixelBuffer) == plan.width,
+              CVPixelBufferGetHeight(pixelBuffer) == plan.height else {
             return
         }
 
@@ -259,39 +254,27 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         lastCompletePixelBuffer = pixelBuffer
         lastCompletePTS = pts
 
-        let tier = stateLock.withLock { activeTier }
-
-        // 编码前源头背压门控：若网络发送队列正忙（在途 >= 2 帧），跳过本帧送编，绝不破坏已编码参考链；
-        // 同时保留 320ms 静止补偿定时器，确保手势一停立刻补齐最新静止高清帧！
-        if let canAccept = canAcceptFrameForEncoding, !canAccept() {
-            if tier != .wallPreview && tier != .idle {
-                scheduleStillFramePolishPass()
-            }
-            return
+        if canAcceptFrameForEncoding?() != false {
+            encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts)
         }
-
-        encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts)
-
-        if tier != .wallPreview && tier != .idle {
+        if plan.tier != .wallPreview {
             scheduleStillFramePolishPass()
         }
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let wasActivePhysical: Bool = stateLock.withLock {
-            if self.stream === stream {
-                self.stream = nil
+        captureQueue.async { [weak self] in
+            guard let self, self.stream === stream, let plan = self.activePlan else { return }
+            _ = self.detachStream()
+            if plan.displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID {
+                self.onPhysicalDisplayUnavailable?()
             }
-            return self.activeDisplayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID && self.activeTier != .idle
-        }
-        if wasActivePhysical {
-            onPhysicalDisplayUnavailable?()
         }
     }
 
     // MARK: - Still-Frame Polish & Dead Display Watchdog
 
-    /// 双级渐进超清锐化（Stage 1: 停手 200ms 快速收敛边缘；Stage 2: 静止阅读 620ms 深度雕琢静态文字至近乎无损原画）
+    /// 停止变化后分两次补发，拥塞时等待编码前的背压解除。
     private func scheduleStillFramePolishPass() {
         polishWorkItem?.cancel()
         deepPolishWorkItem?.cancel()
@@ -322,18 +305,17 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         captureQueue.asyncAfter(deadline: .now() + 0.62, execute: stage2)
     }
 
-    private func scheduleDeadPhysicalDisplayWatchdog(for displayID: UInt32) {
-        captureQueue.async { [weak self] in
-            guard let self else { return }
+    private func scheduleDeadPhysicalDisplayWatchdog(for watchedStream: SCStream, displayID: UInt32) {
+        captureQueue.async { [weak self, weak watchedStream] in
+            guard let self, let watchedStream, self.stream === watchedStream else { return }
             self.deadDisplayCheckTimer?.cancel()
-            self.receivedAnyValidFrame = false
 
             guard displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID else { return }
 
             let timer = DispatchSource.makeTimerSource(queue: self.captureQueue)
             timer.schedule(deadline: .now() + 1.4)
-            timer.setEventHandler { [weak self] in
-                guard let self else { return }
+            timer.setEventHandler { [weak self, weak watchedStream] in
+                guard let self, let watchedStream, self.stream === watchedStream else { return }
                 self.deadDisplayCheckTimer?.cancel()
                 self.deadDisplayCheckTimer = nil
                 if !self.receivedAnyValidFrame || CGDisplayIsAsleep(displayID) != 0 {
@@ -343,47 +325,5 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             timer.resume()
             self.deadDisplayCheckTimer = timer
         }
-    }
-
-    // MARK: - Integer-Aligned Sharp Resolution Math
-
-    public static func computeOptimalEncodeSize(
-        sourcePixelWidth: Int,
-        sourcePixelHeight: Int,
-        logicalWidth: Int = 0,
-        logicalHeight: Int = 0,
-        viewportPixelWidth: Int,
-        viewportPixelHeight: Int,
-        maxLongEdge: Int
-    ) -> (Int, Int) {
-        let srcW = Double(max(320, sourcePixelWidth))
-        let srcH = Double(max(240, sourcePixelHeight))
-        let srcLong = max(srcW, srcH)
-
-        // 当未开启视口下采样 (viewportPixelWidth == 0) 且源像素在档位上限内时，100% 原始物理像素 1:1 直出
-        if viewportPixelWidth <= 0 || viewportPixelHeight <= 0 {
-            if maxLongEdge <= 0 || srcLong <= Double(maxLongEdge) {
-                return (Int(srcW) & ~1, Int(srcH) & ~1)
-            }
-            // 若源为 5K (5120x2880) 而档位上限为 3840，优先判断是否可精准对齐到整数 1x 逻辑像素或等比高清偶数尺寸
-            let scale = Double(maxLongEdge) / srcLong
-            let w = max(320, Int((srcW * scale).rounded()) & ~1)
-            let h = max(200, Int((srcH * scale).rounded()) & ~1)
-            return (w, h)
-        }
-
-        // 用户主动开启了弱网窗口下采样时才按视口缩小
-        var scale = 1.0
-        if maxLongEdge > 0 && srcLong > Double(maxLongEdge) {
-            scale = min(scale, Double(maxLongEdge) / srcLong)
-        }
-        if viewportPixelWidth >= 320 && viewportPixelHeight >= 240 {
-            let vpScale = min(Double(viewportPixelWidth) / srcW, Double(viewportPixelHeight) / srcH)
-            scale = min(scale, min(1.0, vpScale * 1.1))
-        }
-
-        let finalW = max(320, Int((srcW * scale).rounded()) & ~1)
-        let finalH = max(200, Int((srcH * scale).rounded()) & ~1)
-        return (finalW, finalH)
     }
 }

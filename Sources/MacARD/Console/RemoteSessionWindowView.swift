@@ -3,20 +3,13 @@ import ARDCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 现代化工具极简风独立高清远控窗口：
-/// - 真 100% 零空地全屏：进入全屏自动隐藏系统原生 Toolbar + ignoresSafeArea(.all) 消除头部空地，
-///   并默认启用无黑边全屏铺满（或一键将远程分辨率切换为与本地全屏显示器完全相同比例的 HiDPI 模式）消除左右两边空地
-/// - 全屏顶部边缘触碰自动滑出极简悬浮控制胶囊（Auto-Hide Floating Edge HUD）
-/// - 原生支持 Control + 方向键 透传切换远程桌面空间
+/// 窗口与全屏共用会话操作，显示和传输偏好统一在设备配置中管理。
 public struct RemoteSessionWindowView: View {
     @ObservedObject public var session: RemotePeerSession
-    @ObservedObject private var settings = AppSettings.shared
 
-    @State private var controlModeEnabled: Bool = true
-    @State private var selectedTier: StreamQualityTier = AppSettings.shared.defaultQualityTier
-    @State private var selectedDisplayID: UInt32?
+    @State private var controlModeEnabled: Bool
+    @State private var showingDeviceConfiguration = false
     @State private var remoteLogicalSize: CGSize = .zero
-    @State private var scalingMode: CanvasScalingMode = .aspectFit
     @State private var isFullScreen: Bool = false
     @State private var showFullScreenHUD: Bool = false
     @State private var isHoveringHUD: Bool = false
@@ -28,6 +21,16 @@ public struct RemoteSessionWindowView: View {
 
     public init(session: RemotePeerSession) {
         self.session = session
+        _controlModeEnabled = State(initialValue: !session.isLocalMachine)
+    }
+
+    private var scalingMode: CanvasScalingMode {
+        session.devicePreferences.scalingMode ?? (isFullScreen ? .fillScreen : .aspectFit)
+    }
+
+    private var fullScreenHUDVisible: Bool {
+        // 断线后画布无法响应顶部悬停，保留配置与退出全屏入口。
+        isFullScreen && (showFullScreenHUD || !session.state.isConnected)
     }
 
     public var body: some View {
@@ -38,7 +41,7 @@ public struct RemoteSessionWindowView: View {
             if session.state.isConnected {
                 InteractiveRemoteCanvasRepresentable(
                     session: session,
-                    isControlEnabled: controlModeEnabled,
+                    isControlEnabled: controlModeEnabled && !showingDeviceConfiguration,
                     scalingMode: scalingMode,
                     onRemoteLogicalSizeChanged: { logicalSize in
                         let aspectChanged = abs(logicalSize.width - remoteLogicalSize.width) > 2
@@ -72,8 +75,7 @@ public struct RemoteSessionWindowView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            // 全屏模式下顶部自动隐藏极简悬浮抽屉（平时 0 像素遮挡，移至屏幕最上沿即滑出）
-            if isFullScreen && showFullScreenHUD {
+            if fullScreenHUDVisible {
                 fullScreenFloatingHUD
                     .padding(.top, 10)
                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -81,7 +83,7 @@ public struct RemoteSessionWindowView: View {
             }
 
             floatingStatusToasts
-                .padding(.top, (isFullScreen && showFullScreenHUD) ? 54 : 10)
+                .padding(.top, fullScreenHUDVisible ? 54 : 10)
         }
         .ignoresSafeArea(.all)
         .background(FullScreenWindowObserver(
@@ -101,18 +103,19 @@ public struct RemoteSessionWindowView: View {
             }
         }
         .onAppear {
-            controlModeEnabled = !session.isLocalMachine
-            selectedTier = settings.defaultQualityTier
             if !session.state.isConnected {
                 session.connect()
             }
-            session.setRemoteWindowActive(true, tier: selectedTier, displayID: selectedDisplayID)
+            session.setRemoteWindowActive(true)
         }
         .onDisappear {
             if let win = hostNSWindow {
                 win.toolbar?.isVisible = true
             }
             session.setRemoteWindowActive(false)
+        }
+        .sheet(isPresented: $showingDeviceConfiguration) {
+            DeviceConfigurationSheet(session: session)
         }
         .fileImporter(
             isPresented: $showingFileImporter,
@@ -138,12 +141,9 @@ public struct RemoteSessionWindowView: View {
     private func handleFullScreenTransition(entering: Bool, window: NSWindow?) {
         isFullScreen = entering
         if entering {
-            // 1. 彻底隐藏系统原生 Toolbar 并启用全尺寸内容视图，消灭全屏头部空地
             window?.toolbar?.isVisible = false
             window?.titleVisibility = .hidden
             window?.titlebarAppearsTransparent = true
-            // 2. 默认开启无黑边全屏铺满，彻底消灭左右两边空地（同时可一键切换远程为本机同比例原生 HiDPI）
-            scalingMode = .fillScreen
             withAnimation(.easeOut(duration: 0.18)) {
                 showFullScreenHUD = true
             }
@@ -152,7 +152,6 @@ public struct RemoteSessionWindowView: View {
             showFullScreenHUD = false
             isHoveringHUD = false
             window?.toolbar?.isVisible = true
-            scalingMode = .aspectFit
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 fitWindowToRemoteAspectRatio(remoteLogicalSize)
             }
@@ -176,60 +175,7 @@ public struct RemoteSessionWindowView: View {
             Divider()
                 .frame(height: 14)
 
-            Picker("", selection: $controlModeEnabled) {
-                Image(systemName: "eye").tag(false)
-                Image(systemName: "cursorarrow").tag(true)
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(width: 64)
-
-            // 快捷远程桌面空间左右切换按钮（键盘直接按 Control + ←/→ 同样生效）
-            HStack(spacing: 3) {
-                Button {
-                    switchRemoteDesktopSpace(directionLeft: true)
-                } label: {
-                    Image(systemName: "chevron.left.2")
-                        .font(.system(size: 10.5, weight: .semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("切换到远程左侧桌面空间 (Control + ←)")
-
-                Button {
-                    switchRemoteDesktopSpace(directionLeft: false)
-                } label: {
-                    Image(systemName: "chevron.right.2")
-                        .font(.system(size: 10.5, weight: .semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("切换到远程右侧桌面空间 (Control + →)")
-            }
-
-            Menu {
-                displayAndHiDPIMenuItems
-            } label: {
-                Image(systemName: "display")
-            }
-            .menuStyle(.borderlessButton)
-            .frame(width: 26)
-
-            Menu {
-                qualityMenuItems
-            } label: {
-                Image(systemName: "speedometer")
-            }
-            .menuStyle(.borderlessButton)
-            .frame(width: 26)
-
-            Menu {
-                adminAndClipboardMenuItems
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .menuStyle(.borderlessButton)
-            .frame(width: 26)
+            sessionControls
 
             Button {
                 hostNSWindow?.toggleFullScreen(nil)
@@ -298,14 +244,6 @@ public struct RemoteSessionWindowView: View {
         }
     }
 
-    private var currentDisplay: RemoteDisplayDescriptor? {
-        guard let list = session.telemetry?.displays, !list.isEmpty else { return nil }
-        if let id = selectedDisplayID, let found = list.first(where: { $0.displayID == id }) {
-            return found
-        }
-        return list.first(where: \.isMain) ?? list[0]
-    }
-
     private var telemetryLabelContent: some View {
         HStack(spacing: 7) {
             MinimalStatusDot(
@@ -319,17 +257,24 @@ public struct RemoteSessionWindowView: View {
             if session.state.isConnected {
                 Text("·")
                     .foregroundStyle(.tertiary)
-                let codec = session.activeVideoCodec == .hevc
-                    ? (selectedTier.usesChroma444 ? "HEVC 4:4:4" : "HEVC 60fps")
-                    : "H264"
-                let vTag = session.telemetry?.virtualDisplayActive == true ? "虚拟屏 " : ""
-                let hiDPI = currentDisplay?.isHiDPI == true ? " HiDPI" : ""
-                let res = remoteLogicalSize.width > 0
-                    ? "\(vTag)\(Int(remoteLogicalSize.width))×\(Int(remoteLogicalSize.height))\(hiDPI)"
-                    : session.activeEncodedResolution
-                Text(String(format: "%@ · %@ · %.2fM · %dms", codec, res, session.currentMbps, session.pingRTTMs))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                if let format = session.videoFormat {
+                    let codec = format.codec == .hevc ? "HEVC" : "H.264"
+                    let pixels = "\(format.encodedWidth)×\(format.encodedHeight)"
+                    let logical = "\(format.logicalWidth)×\(format.logicalHeight)"
+                    let hiDPI = session.currentDisplay?.isHiDPI == true ? " HiDPI" : ""
+                    let rtt = session.pingRTTMs > 0 ? "\(session.pingRTTMs) ms" : "— ms"
+                    let rates = String(format: "%.2f Mbps · %.0f fps", session.videoRates.mbps, session.videoRates.fps)
+                    let transport = session.videoUsesUDP ? "UDP" : "TCP"
+                    Text("\(transport) · \(codec) · \(pixels) · \(rates) · \(rtt)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help("视频使用 \(transport)，控制指令使用 TCP。\n视频编码 \(pixels) 像素，远程桌面 \(logical) 逻辑点\(hiDPI)\n显示近期实收视频码率、接收帧率和往返延迟。静止时码率和帧率可降至零。")
+                } else {
+                    Text("等待视频…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -346,280 +291,106 @@ public struct RemoteSessionWindowView: View {
                 .overlay(Capsule().stroke(MinimalTheme.hairline, lineWidth: 0.8))
         }
 
-        ToolbarItem(placement: .primaryAction) {
-            Picker("模式", selection: $controlModeEnabled) {
-                Image(systemName: "eye").tag(false)
-                Image(systemName: "cursorarrow").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 68)
-            .help(controlModeEnabled ? "当前：键鼠控制模式 (Control+方向键可直接切远程桌面，⌃⌥⌘Esc 释放)" : "当前：仅观察模式")
-        }
-
-        ToolbarItem(placement: .primaryAction) {
-            Menu {
-                displayAndHiDPIMenuItems
-            } label: {
-                Image(systemName: "display")
-            }
-            .help("全屏比例铺满、虚拟显示屏与 HiDPI 分辨率")
-        }
-
-        ToolbarItem(placement: .primaryAction) {
-            Menu {
-                qualityMenuItems
-            } label: {
-                Image(systemName: "speedometer")
-            }
-            .help("60fps 高刷运动画质与带宽控制")
-        }
-
-        ToolbarItem(placement: .primaryAction) {
-            Menu {
-                adminAndClipboardMenuItems
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .help("桌面空间切换、剪贴板、文件传输与 ARD 管控")
+        ToolbarItemGroup(placement: .primaryAction) {
+            sessionControls
         }
     }
 
-    // MARK: - Shared Menu Contents
+    @ViewBuilder
+    private var sessionControls: some View {
+        Picker("远程模式", selection: $controlModeEnabled) {
+            Image(systemName: "eye").accessibilityLabel("仅观察").tag(false)
+            Image(systemName: "cursorarrow").accessibilityLabel("控制").tag(true)
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .frame(width: 68)
+        .help(controlModeEnabled ? "键鼠控制中，按 ⌃⌥⌘Esc 切换为仅观察" : "仅观察")
+        .disabled(!session.state.isConnected)
+
+        Button {
+            showingDeviceConfiguration = true
+        } label: {
+            Label("设备配置", systemImage: "gearshape")
+                .labelStyle(.iconOnly)
+        }
+        .help("设备配置")
+
+        Menu {
+            sessionActions
+        } label: {
+            Label("更多操作", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 26)
+        .help("更多操作")
+        .disabled(!session.state.isConnected)
+    }
 
     @ViewBuilder
-    private var displayAndHiDPIMenuItems: some View {
-        Section("画面铺满与全屏零空地") {
-            ForEach(CanvasScalingMode.allCases) { mode in
-                Button {
-                    scalingMode = mode
-                } label: {
-                    HStack {
-                        Text(mode.displayName)
-                        if scalingMode == mode {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-
+    private var sessionActions: some View {
+        if !isFullScreen {
             Button {
-                matchRemoteResolutionToLocalScreenAspect()
+                fitWindowToRemoteAspectRatio(remoteLogicalSize)
             } label: {
-                Label("切换远程为本机屏幕原生比例 HiDPI (零拉伸零黑边)", systemImage: "rectangle.expand.vertical")
+                Label("本地窗口贴合画面比例", systemImage: "aspectratio")
             }
-
-            if !isFullScreen {
-                Button {
-                    fitWindowToRemoteAspectRatio(remoteLogicalSize)
-                } label: {
-                    Label("本地窗口贴合画面比例", systemImage: "aspectratio")
-                }
-            }
-        }
-
-        Divider()
-
-        Section("虚拟显示屏 (远程关屏 / 合盖 / 无屏幕专用)") {
-            let vActive = session.telemetry?.virtualDisplayActive == true
-            Button {
-                selectedDisplayID = nil
-                session.sendAdminAction(.enableVirtualDisplayMain)
-            } label: {
-                HStack {
-                    Label("启用虚拟主显示屏 (2K HiDPI · 关物理屏正常远控)", systemImage: "rectangle.on.rectangle.angled")
-                    if vActive {
-                        Image(systemName: "checkmark")
-                    }
-                }
-            }
-
-            Button {
-                session.sendAdminAction(.enableVirtualDisplayExtended)
-            } label: {
-                Label("挂载虚拟扩展副屏 (新增第二块 2K 屏幕)", systemImage: "plus.rectangle.on.rectangle")
-            }
-
-            if vActive {
-                Button {
-                    selectedDisplayID = nil
-                    session.sendAdminAction(.disableVirtualDisplay)
-                } label: {
-                    Label("关闭虚拟显示屏 (切回物理显示器)", systemImage: "xmark.rectangle")
-                }
-            }
-        }
-
-        Divider()
-
-        if let displays = session.telemetry?.displays, displays.count > 1 {
-            Section("切换显示器") {
-                ForEach(displays) { disp in
-                    Button {
-                        selectedDisplayID = disp.displayID
-                        session.setRemoteWindowActive(true, tier: selectedTier, displayID: disp.displayID)
-                    } label: {
-                        HStack {
-                            Text("\(disp.name) (\(disp.currentWidth)×\(disp.currentHeight))")
-                            if disp.displayID == currentDisplay?.displayID {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            }
+            .disabled(remoteLogicalSize == .zero)
         }
 
         Button {
-            session.switchToRecommended2KHiDPI(displayID: currentDisplay?.displayID)
+            session.requestKeyFrame()
         } label: {
-            Label("一键 2K HiDPI (2560w)", systemImage: "sparkles.tv")
+            Label("请求关键帧刷新", systemImage: "arrow.clockwise")
         }
 
         Menu {
-            Button {
-                session.preferredResolution = nil
-            } label: {
-                HStack {
-                    Text(settings.globalDefaultResolution.map { "跟随全局 (\($0.displayName))" } ?? "保持远程当前分辨率")
-                    if session.preferredResolution == nil {
-                        Image(systemName: "checkmark")
-                    }
-                }
-            }
-
-            if let disp = currentDisplay {
-                let curSpec = PreferredResolutionSpec(width: disp.currentWidth, height: disp.currentHeight, isHiDPI: disp.isHiDPI)
-                Button {
-                    session.preferredResolution = curSpec
-                } label: {
-                    Label("固定当前 (\(curSpec.displayName)) 为默认", systemImage: "pin.fill")
-                }
-            }
-
+            Button("切换到左侧桌面 (⌃←)") { switchRemoteDesktopSpace(directionLeft: true) }
+            Button("切换到右侧桌面 (⌃→)") { switchRemoteDesktopSpace(directionLeft: false) }
             Divider()
-
-            ForEach(PreferredResolutionSpec.commonPresets) { preset in
-                Button {
-                    session.preferredResolution = preset
-                } label: {
-                    HStack {
-                        Text(preset.displayName)
-                        if session.preferredResolution == preset {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
+            Button("调度中心 (⌃↑)") { sendRemoteArrowWithControl(keyCode: 126) }
+            Button("聚焦搜索 (⌘Space)") { sendRemoteShortcut(keyCode: 49, modifiers: .maskCommand) }
+            Button("切换应用 (⌘Tab)") { sendRemoteShortcut(keyCode: 48, modifiers: .maskCommand) }
         } label: {
-            Label(
-                session.preferredResolution.map { "默认: \($0.displayName)" } ?? "连接默认分辨率",
-                systemImage: "pin"
-            )
-        }
-
-        if let disp = currentDisplay, !disp.availableModes.isEmpty {
-            Divider()
-            Section("可用分辨率") {
-                ForEach(disp.availableModes.prefix(20)) { mode in
-                    Button {
-                        session.switchDisplayHiDPIMode(displayID: disp.displayID, modeID: mode.modeID)
-                    } label: {
-                        HStack {
-                            Text(mode.label)
-                            if mode.isCurrent {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var qualityMenuItems: some View {
-        Section("60fps 高刷运动画质档位") {
-            ForEach(StreamQualityTier.remoteSelectableTiers) { tier in
-                Button {
-                    selectedTier = tier
-                    settings.defaultQualityTier = tier
-                    session.setRemoteWindowActive(true, tier: tier, displayID: selectedDisplayID)
-                } label: {
-                    HStack {
-                        Text(tier.displayName)
-                        if selectedTier == tier {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
+            Label("桌面与快捷键", systemImage: "keyboard")
         }
 
         Divider()
 
-        Toggle("弱网按窗口缩小像素 (默认关闭以保持原生锐度)", isOn: Binding(
-            get: { settings.adaptiveResolutionEnabled },
-            set: { session.setAdaptiveViewportEnabled($0) }
-        ))
-
-        Toggle("HEVC (H.265) 硬件编码加速", isOn: Binding(
-            get: { settings.preferHEVC },
-            set: { val in
-                settings.preferHEVC = val
-                session.setRemoteWindowActive(true, tier: selectedTier, displayID: selectedDisplayID)
-            }
-        ))
-
-        Button("请求关键帧刷新") {
-            session.requestKeyFrame()
-        }
-    }
-
-    @ViewBuilder
-    private var adminAndClipboardMenuItems: some View {
-        Section("远程桌面空间与系统快捷键") {
-            Button("切换到左侧桌面空间 (Control + ←)") {
-                switchRemoteDesktopSpace(directionLeft: true)
-            }
-            Button("切换到右侧桌面空间 (Control + →)") {
-                switchRemoteDesktopSpace(directionLeft: false)
-            }
-            Button("打开调度中心 Mission Control (Control + ↑)") {
-                sendRemoteArrowWithControl(keyCode: 126)
-            }
-            Button("打开 Spotlight 聚焦 (⌘Space)") {
-                sendRemoteShortcut(keyCode: 49, modifiers: .maskCommand)
-            }
-            Button("切换远程前台应用 (⌘Tab)") {
-                sendRemoteShortcut(keyCode: 48, modifiers: .maskCommand)
-            }
-        }
-
-        Divider()
-
-        Toggle("双向剪贴板同步", isOn: $settings.clipboardSyncEnabled)
-        Button("立即推送本地剪贴板") {
-            ClipboardSyncEngine.shared.triggerImmediateCheck()
-        }
         Button {
             showingFileImporter = true
         } label: {
             Label("发送文件到 Downloads…", systemImage: "arrow.up.doc")
         }
+        Button {
+            session.pushClipboardNow()
+        } label: {
+            Label("推送本地剪贴板", systemImage: "clipboard")
+        }
+        .disabled(!session.isClipboardSyncEnabled)
+
+        Button {
+            showingMessagePrompt = true
+        } label: {
+            Label("发送弹窗消息…", systemImage: "message")
+        }
 
         Divider()
 
-        let curtainOn = session.telemetry?.curtainModeActive == true
-        Button {
-            session.sendAdminAction(curtainOn ? .disableCurtain : .enableCurtain)
+        Menu {
+            let curtainOn = session.telemetry?.curtainModeActive == true
+            Button(curtainOn ? "解除窗帘遮罩" : "开启窗帘遮罩") {
+                session.sendAdminAction(curtainOn ? .disableCurtain : .enableCurtain)
+            }
+            Button("唤醒远程显示器") { session.sendAdminAction(.wakeDisplay) }
+            Button("黑屏远控（遮蔽物理屏并切换到虚拟屏）") { session.sendAdminAction(.sleepDisplay) }
+            Divider()
+            Button("锁定远程屏幕 (⌃⌘Q)") { session.sendAdminAction(.lockScreen) }
         } label: {
-            Label(curtainOn ? "解除窗帘隐私遮罩" : "开启 ARD 窗帘遮罩", systemImage: "lock.desktopcomputer")
+            Label("系统操作", systemImage: "desktopcomputer")
         }
-
-        Button("弹窗消息…") { showingMessagePrompt = true }
-        Button("唤醒显示管线 / 自动兜底虚拟屏") { session.sendAdminAction(.wakeDisplay) }
-        Button("黑屏省电远控 (切虚拟屏 + 遮蔽物理屏)") { session.sendAdminAction(.sleepDisplay) }
-        Button("系统锁屏 (⌃⌘Q)") { session.sendAdminAction(.lockScreen) }
     }
 
     private var connectionOverlay: some View {
@@ -663,31 +434,6 @@ public struct RemoteSessionWindowView: View {
     }
 
     // MARK: - Helpers
-
-    /// 自动在远程可用 HiDPI 分辨率中挑选与本机当前屏幕宽高比最一致的分辨率切换过去（若物理屏无匹配比例则自动启用包含全系比例的虚拟显示屏）
-    private func matchRemoteResolutionToLocalScreenAspect() {
-        let screen = hostNSWindow?.screen ?? NSScreen.main
-        let localSize = screen?.frame.size ?? CGSize(width: 2560, height: 1440)
-        let targetAspect = localSize.width / max(1, localSize.height)
-
-        guard let disp = currentDisplay else { return }
-        let candidates = disp.availableModes.filter { $0.width >= 1440 }
-        let matched = candidates.min { a, b in
-            let diffA = abs((CGFloat(a.width) / CGFloat(max(1, a.height))) - targetAspect) - (a.isHiDPI ? 0.015 : 0)
-            let diffB = abs((CGFloat(b.width) / CGFloat(max(1, b.height))) - targetAspect) - (b.isHiDPI ? 0.015 : 0)
-            return diffA < diffB
-        }
-
-        if let best = matched {
-            let bestAspect = CGFloat(best.width) / CGFloat(max(1, best.height))
-            // 若远程物理显示器没有接近本机比例（例如本机 16:10 MacBook 连远程 16:9 显示器，比例差 > 0.05），引导启用内置全比例的虚拟显示屏
-            if abs(bestAspect - targetAspect) > 0.05 && session.telemetry?.virtualDisplayActive != true {
-                session.sendAdminAction(.enableVirtualDisplayMain)
-            } else {
-                session.switchDisplayHiDPIMode(displayID: disp.displayID, modeID: best.modeID)
-            }
-        }
-    }
 
     private func switchRemoteDesktopSpace(directionLeft: Bool) {
         sendRemoteArrowWithControl(keyCode: directionLeft ? 123 : 124)

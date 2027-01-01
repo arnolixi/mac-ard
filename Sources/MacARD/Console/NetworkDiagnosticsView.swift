@@ -111,11 +111,18 @@ private struct NetworkDiagnosticsView: View {
                 let codec = format.codec == .hevc ? "HEVC" : "H.264"
                 let encoded = "\(format.encodedWidth)×\(format.encodedHeight)"
                 let logical = "\(format.logicalWidth)×\(format.logicalHeight)"
-                pair("视频编码", "\(codec) · \(snapshot?.chroma ?? "—")", "远端桌面", "\(logical) 点")
-                if let width = encoding?.sourceWidth, let height = encoding?.sourceHeight {
-                    pair("源像素", "\(width)×\(height) px", "编码方式",
-                         encoding?.hardwareAccelerated.map { $0 ? "硬件" : "软件" } ?? "—")
+                pair("接收码流", "\(codec) · \(snapshot?.chroma ?? "—")", "发送色度", encoding?.verifiedChroma ?? "—")
+                if snapshot != nil, let message = VideoRenderDiagnostics.chromaNotice(
+                    requested444: session.videoSettings.tier.usesChroma444,
+                    preferHEVC: session.videoSettings.preferHEVC, received: snapshot?.chroma,
+                    sent: encoding?.verifiedChroma, reason: encoding?.chromaFallbackReason
+                ) {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(MinimalTheme.warningAmber)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                pair("远端桌面", "\(logical) 点", "源像素", sourceSize)
                 pair("编码尺寸", "\(encoded) px", "本机显示", dimensions(snapshot?.viewportPixels))
                 let mode = source.surface.map { $0.scalingMode == .fillScreen ? "铺满" : "等比适应" } ?? "—"
                 pair("显示模式", mode, "像素缩放", scale(format))
@@ -127,9 +134,16 @@ private struct NetworkDiagnosticsView: View {
                 if let rates, let dropped = rates.dropped {
                     note("系统在最近采样间隔内丢弃 \(dropped) 帧。上屏帧率按系统总帧数扣除丢帧估算。")
                 }
-                note("送显耗时包含本机排队与提交。系统未单独提供解码用时，缺少上屏统计时显示 —。")
+                note("色度取自关键帧参数，系统解码与显示时可能再次转换。送显耗时包含本机排队与提交，系统未单独提供解码用时。")
             } else {
                 note(session.telemetry?.videoStartupStatus?.message ?? "收到远程视频首帧后显示画面信息。")
+                if let reason = encoding?.chromaFallbackReason, !reason.isEmpty {
+                    note("远端色度回退 · " + reason)
+                }
+            }
+            if let encoding, encoding.encoderProfile != nil || encoding.chromaRetryCount != nil {
+                pair("编码配置", encoding.encoderProfile ?? "—", "4:4:4 重试",
+                     encoding.chromaRetryCount.map { "\($0) 次" } ?? "—")
             }
         }
     }
@@ -164,11 +178,14 @@ private struct NetworkDiagnosticsView: View {
             heading("远端编码", icon: "film")
             note("本机请求 · " + session.videoSettings.tier.displayName)
             if let encoding {
-                if let tier = encoding.tier { note("远端生效 · " + tier.displayName) }
-                pair("编码耗时", ms(encoding.encodeMs), "最近关键帧", size(encoding.keyFrameBytes))
-                pair("跳过采样", count(encoding.skippedSamples), "最近精修", encoding.polishStage.map { "第 \($0) 次" } ?? "—")
+                if let tier = encoding.tier { note("远端目标档位 · " + tier.displayName) }
+                pair("编码前排队", ms(encoding.queueMs), "动态帧编码", ms(encoding.motionEncodeMs))
+                pair("整体编码", ms(encoding.encodeMs), "编码方式", encoding.hardwareAccelerated.map { $0 ? "硬件" : "软件" } ?? "—")
+                pair("跳过采样", count(encoding.skippedSamples), "其中合并", count(encoding.coalescedSamples))
+                pair("最近关键帧", size(encoding.keyFrameBytes), "最近精修", encoding.polishStage.map { "第 \($0) 次" } ?? "—")
                 pair("精修编码", ms(encoding.polishMs), "精修帧大小", size(encoding.polishBytes))
                 pair("精修总耗时", ms(encoding.polishElapsedMs), "窗口降采样", session.videoSettings.adaptiveResolution ? "开启" : "关闭")
+                note("动态帧统计不含关键帧和静止精修帧。编码前排队与网络发包排队分别计时。")
             } else {
                 note("远端暂未提供编码统计。")
             }
@@ -223,6 +240,11 @@ private struct NetworkDiagnosticsView: View {
 
     private func size(_ bytes: Int?) -> String {
         bytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "—"
+    }
+
+    private var sourceSize: String {
+        guard let width = encoding?.sourceWidth, let height = encoding?.sourceHeight else { return "—" }
+        return "\(width)×\(height) px"
     }
 
     private func dimensions(_ size: CGSize?) -> String {

@@ -37,9 +37,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private var setupTask: Task<Void, Never>?
     private var startupTimeout: DispatchWorkItem?
     private var retryWorkItem: DispatchWorkItem?
-    private static let retryDelays: [TimeInterval] = [0.25, 0.5, 1, 2]
-    private var retries = 0
-    private var encoderFallbackLevel = 0
+    private var recovery = CaptureRetryPolicy()
     private var firstKeyFrameAt: DispatchTime?
     private var refreshTask: Task<Void, Never>?
     private var refreshTimeout: DispatchWorkItem?
@@ -49,11 +47,13 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private var stoppedTimeout: DispatchWorkItem?
 
     // 静止精修与空帧健康监测状态（仅在 captureQueue 访问）
+    // 首帧状态独立于缓存寿命。静止精修完成后即可归还 5K 采集缓冲。
+    private var hasCapturedPixel = false
     private var lastCompletePixelBuffer: CVPixelBuffer?
     private var lastCompletePTS: CMTime = .zero
-    private var lastSampledAt: DispatchTime?
-    private var polishWorkItem: DispatchWorkItem?
-    private var deepPolishWorkItem: DispatchWorkItem?
+    private var delivery = CaptureDeliverySchedule()
+    private var deliveryTimer: DispatchSourceTimer?
+    private var polishTicket: CapturePolishTicket?
     private var consecutiveBlankFrames: Int = 0
     private var consecutiveMismatchedSizeFrames: Int = 0
 
@@ -67,10 +67,18 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         }
     }
 
+    /// 网络在途量重新低于水位时触发。串行队列再次检查容量，避免唤醒与后续拥塞交错。
+    public func encodingCapacityAvailable() {
+        captureQueue.async { [weak self] in
+            self?.deliverPendingSample(capacityRestored: true)
+        }
+    }
+
     private func refreshKeyFrame() {
         guard let source, let stream, let plan = activePlan, firstKeyFrameAt != nil,
               stoppedTimeout == nil, refreshTimeout == nil else { return }
         // 优先等新采样，静止时按同一过滤器取一张当前截图。重复请求共用截止时间。
+        cancelDeferredDelivery()
         awaitingRefreshPixel = true
         let token = generation
         let timeout = DispatchWorkItem { [weak self] in
@@ -148,8 +156,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             return
         }
 
-        retries = 0
-        encoderFallbackLevel = 0
+        recovery = CaptureRetryPolicy()
         if !restart, firstKeyFrameAt != nil, previous.displayID == request.displayID,
            request.tier != .idle, let old = activePlan, let encoder,
            let mode = CGDisplayCopyDisplayMode(old.displayID) {
@@ -191,13 +198,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         stream = nil
         source = nil
         activePlan = nil
-        polishWorkItem?.cancel()
-        polishWorkItem = nil
-        deepPolishWorkItem?.cancel()
-        deepPolishWorkItem = nil
-        lastCompletePixelBuffer = nil
-        lastCompletePTS = .zero
-        lastSampledAt = nil
+        cancelDeferredDelivery()
+        hasCapturedPixel = false
         consecutiveBlankFrames = 0
         consecutiveMismatchedSizeFrames = 0
         firstKeyFrameAt = nil
@@ -223,18 +225,17 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
 
     private func recover(_ reason: String, encoding: Bool = false, physicalUnavailable: Bool = false) {
         // 一开流就停止、尺寸不对或一直空白，都计入同一个预算。稳定工作后再发生的中断另计。
-        if let firstKeyFrameAt, DispatchTime.now() >= firstKeyFrameAt + 10 { retries = 0 }
+        let next = recovery.retry(at: .now(), firstKeyFrameAt: firstKeyFrameAt, encoding: encoding,
+                                  hadStream: stream != nil,
+                                  prefers444: latestRequest.preferHEVC && latestRequest.tier.usesChroma444)
         detachStream()
         guard latestRequest.tier != .idle else { return }
         if physicalUnavailable { onPhysicalDisplayUnavailable?() }
-        guard retries < Self.retryDelays.count else {
+        guard let delay = next else {
             onStartupStatus?(VideoStartupStatus(reason + "，请刷新视频", failed: true))
             return
         }
-        let delay = Self.retryDelays[retries]
-        retries += 1
-        if encoding { encoderFallbackLevel += 1 }
-        onStartupStatus?(VideoStartupStatus("\(reason)，正在重试（\(retries)/\(Self.retryDelays.count)）"))
+        onStartupStatus?(VideoStartupStatus("\(reason)，正在重试（\(recovery.attempts)/\(CaptureRetryPolicy.delays.count)）"))
         let token = generation
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.generation == token else { return }
@@ -333,7 +334,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         config.height = plan.height
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(plan.tier.maxFPS))
         // 在采集本身失败后，改由 VideoToolbox 做色彩转换，避免反复要求系统按同一组合缩放并输出 NV12。
-        let alternateCapture = retries > 0 && encoderFallbackLevel == 0
+        let alternateCapture = recovery.alternateCapture
         config.pixelFormat = plan.tier.usesChroma444 || alternateCapture ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.colorSpaceName = CGColorSpace.sRGB
         if plan.tier != .wallPreview && !alternateCapture { config.captureResolution = .best }
@@ -374,7 +375,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                 self.recover("远端视频编码连续失败", encoding: true)
             }
         }
-        newEncoder.configure(plan, fallbackLevel: encoderFallbackLevel)
+        newEncoder.configure(plan, fallbackLevel: recovery.fallbackLevel)
         waitForStartup("正在启动远端屏幕采集", timeout: "启动远端屏幕采集超时")
         setupTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard !Task.isCancelled else { return }
@@ -393,7 +394,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                     return
                 }
                 self.setupTask = nil
-                guard self.lastCompletePixelBuffer == nil, self.stoppedTimeout == nil else { return }
+                guard !self.hasCapturedPixel, self.stoppedTimeout == nil else { return }
                 self.waitForStartup("等待远端采集首帧", timeout: "远端未采集到画面",
                                     physicalUnavailable: virtualID == nil)
                 self.setupTask = self.captureStillFrame(for: newStream, filter: filter, configuration: config,
@@ -422,14 +423,16 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     }
 
     private func acceptPixelBuffer(_ buffer: CVPixelBuffer, pts: CMTime) {
-        let isFirst = lastCompletePixelBuffer == nil
+        let isFirst = !hasCapturedPixel
         if isFirst {
+            hasCapturedPixel = true
             waitForStartup("正在编码远端首帧", timeout: "远端已采集画面，但未生成视频关键帧", encoding: true)
         }
         consecutiveMismatchedSizeFrames = 0
         consecutiveBlankFrames = 0
+        polishTicket?.cancel()
+        polishTicket = nil
         lastCompletePixelBuffer = buffer
-        lastSampledAt = .now()
         lastCompletePTS = pts.isNumeric && pts > .zero ? pts : CMClockGetTime(CMClockGetHostTimeClock())
         let refreshing = awaitingRefreshPixel
         if refreshing {
@@ -438,15 +441,15 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             refreshTask = nil
             encoder?.requestKeyFrame()
         }
-        if isFirst || refreshing || canAcceptFrameForEncoding?() != false {
-            trackSubmittedSample()
-            encoder?.encode(pixelBuffer: buffer, presentationTime: lastCompletePTS)
-        } else {
+        let submit = isFirst || refreshing || canAcceptFrameForEncoding?() != false
+        if delivery.sample(at: .now(), submitted: submit, polish: activePlan?.tier != .wallPreview) {
             encoder?.recordSkippedSample()
         }
-        if activePlan?.tier != .wallPreview {
-            scheduleStillFramePolishPass()
+        if submit {
+            trackSubmittedSample()
+            encoder?.encode(pixelBuffer: buffer, presentationTime: lastCompletePTS)
         }
+        scheduleDelivery()
     }
 
     // MARK: - SCStreamOutput
@@ -468,8 +471,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             setupTask?.cancel()
             cancelRefresh()
             resetEncodingWatchdog()
-            polishWorkItem?.cancel()
-            deepPolishWorkItem?.cancel()
+            cancelDeferredDelivery()
             let timeout = DispatchWorkItem { [weak self, weak stream] in
                 guard let self, let stream, self.stream === stream else { return }
                 self.recover("远端屏幕采集已中断")
@@ -479,6 +481,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             return
         }
         if status == .blank || status == .suspended {
+            cancelDeferredDelivery()
             consecutiveBlankFrames += 1
             if consecutiveBlankFrames == 8 {
                 let physical = plan.displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID
@@ -493,6 +496,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         }
 
         if CVPixelBufferGetWidth(pixelBuffer) != plan.width || CVPixelBufferGetHeight(pixelBuffer) != plan.height {
+            cancelDeferredDelivery()
             consecutiveMismatchedSizeFrames += 1
             if consecutiveMismatchedSizeFrames >= 3 {
                 recover("远端采集画面与请求尺寸不一致")
@@ -528,7 +532,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                 guard !Task.isCancelled, let queue = self?.captureQueue, let watchedStream else { return }
                 let stillWaiting = queue.sync {
                     guard let self, self.stream === watchedStream, self.stoppedTimeout == nil else { return false }
-                    return refreshing ? self.awaitingRefreshPixel : self.lastCompletePixelBuffer == nil
+                    return refreshing ? self.awaitingRefreshPixel : !self.hasCapturedPixel
                 }
                 guard stillWaiting else { return }
 
@@ -551,7 +555,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                 let delivered = queue.sync { () -> Bool in
                     guard let self, !Task.isCancelled, self.stream === watchedStream,
                           self.stoppedTimeout == nil,
-                          (refreshing ? self.awaitingRefreshPixel : self.lastCompletePixelBuffer == nil),
+                          (refreshing ? self.awaitingRefreshPixel : !self.hasCapturedPixel),
                           let currentPlan = self.activePlan,
                           currentPlan.canReuseCapture(from: plan),
                           CMSampleBufferIsValid(sampleBuffer),
@@ -570,38 +574,57 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         }
     }
 
-    /// 停止变化后分两次压低硬件 MaxAllowedFrameQP 补发超清残差帧，拥塞时等待编码前的背压解除。
-    private func scheduleStillFramePolishPass() {
-        polishWorkItem?.cancel()
-        deepPolishWorkItem?.cancel()
-        guard let tier = activePlan?.tier, tier != .idle, tier != .wallPreview else { return }
-        let qps = tier.stillPolishQPs
+    private func cancelDeferredDelivery() {
+        deliveryTimer?.cancel()
+        deliveryTimer = nil
+        delivery = CaptureDeliverySchedule()
+        polishTicket?.cancel()
+        polishTicket = nil
+        lastCompletePixelBuffer = nil
+        lastCompletePTS = .zero
+    }
 
-        let stage1 = DispatchWorkItem { [weak self] in
-            guard let self, let buf = self.lastCompletePixelBuffer else { return }
-            if let canAccept = self.canAcceptFrameForEncoding, !canAccept() {
-                self.scheduleStillFramePolishPass()
-                return
-            }
-            let pts1 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 1, timescale: 120))
-            self.lastCompletePTS = pts1
-            self.encoder?.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1, maxQP: qps.stage1,
-                                                 sampledAt: self.lastSampledAt)
+    /// 持续运动时只改同一个定时器的截止时间，避免为每个样本排入两项延时任务。
+    private func scheduleDelivery() {
+        guard let deadline = delivery.deadline else {
+            deliveryTimer?.schedule(deadline: .distantFuture)
+            lastCompletePixelBuffer = nil
+            return
         }
-        polishWorkItem = stage1
-        captureQueue.asyncAfter(deadline: .now() + 0.14, execute: stage1)
+        if deliveryTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: captureQueue)
+            timer.setEventHandler { [weak self] in self?.deliverPendingSample(capacityRestored: false) }
+            timer.activate()
+            deliveryTimer = timer
+        }
+        deliveryTimer?.schedule(deadline: deadline, leeway: .milliseconds(1))
+    }
 
-        let stage2 = DispatchWorkItem { [weak self] in
-            guard let self, let buf = self.lastCompletePixelBuffer else { return }
-            if let canAccept = self.canAcceptFrameForEncoding, !canAccept() {
-                return
-            }
-            let pts2 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 2, timescale: 120))
-            self.lastCompletePTS = pts2
-            self.encoder?.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2, maxQP: qps.stage2,
-                                                 sampledAt: self.lastSampledAt)
+    private func deliverPendingSample(capacityRestored: Bool) {
+        guard let buffer = lastCompletePixelBuffer, let plan = activePlan, let encoder,
+              stoppedTimeout == nil, !awaitingRefreshPixel else { return }
+        let available = canAcceptFrameForEncoding?() != false
+        guard let step = delivery.take(at: .now(), canSubmit: available, capacityRestored: capacityRestored) else {
+            scheduleDelivery()
+            return
         }
-        deepPolishWorkItem = stage2
-        captureQueue.asyncAfter(deadline: .now() + 0.42, execute: stage2)
+
+        switch step {
+        case .motion:
+            trackSubmittedSample()
+            encoder.encode(pixelBuffer: buffer, presentationTime: lastCompletePTS)
+        case .firstPolish, .deepPolish:
+            polishTicket?.cancel()
+            let ticket = CapturePolishTicket()
+            polishTicket = ticket
+            let first = step == .firstPolish
+            let qps = plan.tier.stillPolishQPs
+            let pts = CMTimeAdd(lastCompletePTS, CMTime(value: first ? 1 : 3, timescale: 120))
+            encoder.encodeStillPolishFrame(pixelBuffer: buffer, presentationTime: pts,
+                                          maxQP: first ? qps.stage1 : qps.stage2,
+                                          sampledAt: delivery.sampledAt,
+                                          shouldEncode: { ticket.isCurrent })
+        }
+        scheduleDelivery()
     }
 }

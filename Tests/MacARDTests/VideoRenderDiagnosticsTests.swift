@@ -43,21 +43,39 @@ final class VideoRenderDiagnosticsTests: XCTestCase {
         XCTAssertNil(Diagnostics.rates(from: a, to: snapshot(2, frames: 0, generation: 1)))
     }
 
-    func testChromaFromHEVCConfigurationAndAVCParameterSets() {
-        var hvcc = Data(repeating: 0, count: 24)
-        hvcc[1] = 1
-        for (index, expected) in ["单色", "4:2:0", "4:2:2", "4:4:4"].enumerated() {
-            hvcc[17] = UInt8(index) | 0xfc
-            XCTAssertEqual(Diagnostics.hevcChroma(hvcc.dropFirst()), expected)
-        }
-        XCTAssertNil(Diagnostics.hevcChroma(Data([1])))
-        XCTAssertNil(Diagnostics.hevcChroma(Data(repeating: 0, count: 23)))
-        XCTAssertEqual(Diagnostics.h264Chroma(Data([0x67, 77, 0, 31, 0x80])), "4:2:0")
-        XCTAssertEqual(Diagnostics.h264Chroma(Data([0, 0x67, 100, 0, 31, 0xa0]).dropFirst()), "4:2:0")
-        XCTAssertEqual(Diagnostics.h264Chroma(Data([0x67, 122, 0, 31, 0xb0])), "4:2:2")
-        XCTAssertEqual(Diagnostics.h264Chroma(Data([0x67, 244, 0, 31, 0x90])), "4:4:4")
-        XCTAssertNil(Diagnostics.h264Chroma(Data([0x67, 100, 0, 31, 0])))
-        XCTAssertNil(Diagnostics.h264Chroma(Data([0x68, 77, 0, 31, 0x80])))
+    func testChromaNoticeDoesNotConfuseRequestedAndReceivedSampling() {
+        XCTAssertNil(Diagnostics.chromaNotice(requested444: true, preferHEVC: true, received: "4:4:4",
+                                              sent: "4:4:4", reason: "已恢复"))
+        XCTAssertNil(Diagnostics.chromaNotice(requested444: false, preferHEVC: true, received: "4:2:0",
+                                              sent: nil, reason: nil))
+        XCTAssertEqual(Diagnostics.chromaNotice(requested444: true, preferHEVC: true, received: "4:2:0",
+                                                sent: "4:2:0", reason: "编码器未提供所需格式"),
+                       "未采用 4:4:4。编码器未提供所需格式")
+        XCTAssertTrue(Diagnostics.chromaNotice(requested444: true, preferHEVC: true, received: "4:2:0",
+                                               sent: nil, reason: nil)?.contains("未提供原因") == true)
+        XCTAssertTrue(Diagnostics.chromaNotice(requested444: true, preferHEVC: false, received: "4:2:0",
+                                               sent: nil, reason: nil)?.contains("H.264") == true)
+    }
+
+    func testChromaNoticeKeepsUnknownAndTransientMismatchDistinct() {
+        let unknown = Diagnostics.chromaNotice(requested444: true, preferHEVC: true, received: nil,
+                                               sent: "4:4:4", reason: nil)
+        XCTAssertTrue(unknown?.contains("未能确认") == true)
+        let mismatch = Diagnostics.chromaNotice(requested444: true, preferHEVC: true, received: "4:4:4",
+                                                sent: "4:2:0", reason: "过期原因")
+        XCTAssertTrue(mismatch?.contains("不一致") == true)
+        XCTAssertFalse(mismatch?.contains("过期原因") == true)
+    }
+
+    func testVersion14TelemetryDoesNotClaimAMeasuredChromaOrDynamicLatency() throws {
+        let legacy = Data(#"{"skippedSamples":2,"tier":"lanReference","encodeMs":4.5,"hardwareAccelerated":true}"#.utf8)
+        let encoding = try JSONDecoder().decode(VideoEncodingDiagnostics.self, from: legacy)
+        XCTAssertEqual(encoding.encodeMs, 4.5)
+        XCTAssertNil(encoding.verifiedChroma)
+        XCTAssertNil(encoding.chromaRetryCount)
+        XCTAssertNil(encoding.motionEncodeMs)
+        XCTAssertNil(encoding.queueMs)
+        XCTAssertNil(encoding.coalescedSamples)
     }
 
     func testScaleUsesLocalBackingPixelsAndPreservesStretch() {

@@ -37,16 +37,31 @@ public struct VideoEncodingDiagnostics: Codable, Equatable, Sendable {
     public var sourceHeight: Int?
     public var tier: StreamQualityTier?
     public var hardwareAccelerated: Bool?
+    // 0.0.15 及以上可用，保留旧版本的综合耗时口径。
+    public private(set) var motionEncodeMs: Double?
+    public private(set) var queueMs: Double?
+    public var verifiedChroma: String?
+    public var chromaFallbackReason: String?
+    public var chromaRetryCount: Int?
+    public var coalescedSamples: Int?
+    public var encoderProfile: String?
 
     public init() {}
 
     /// 编码时长做指数平滑。只保留最近一次关键帧和精修帧的数值，不复制或存储码流。
     public mutating func record(_ packet: VideoPacket, submittedAt: DispatchTime, completedAt: DispatchTime,
-                                polishStage: Int? = nil, sampledAt: DispatchTime? = nil) {
+                                polishStage: Int? = nil, sampledAt: DispatchTime? = nil, queuedAt: DispatchTime? = nil) {
         guard completedAt >= submittedAt else { return }
         let milliseconds = completedAt.videoMilliseconds(since: submittedAt)
         encodeMs = encodeMs.map { $0 * 0.875 + milliseconds * 0.125 } ?? milliseconds
-        guard packet.isKeyFrame || polishStage != nil else { return }
+        if let queuedAt, queuedAt <= submittedAt, polishStage == nil {
+            let delay = submittedAt.videoMilliseconds(since: queuedAt)
+            queueMs = queueMs.map { $0 * 0.875 + delay * 0.125 } ?? delay
+        }
+        guard packet.isKeyFrame || polishStage != nil else {
+            motionEncodeMs = motionEncodeMs.map { $0 * 0.875 + milliseconds * 0.125 } ?? milliseconds
+            return
+        }
         let bytes = packet.parameterSets.prefix(16).reduce(19 + packet.naluData.count) { $0 + 2 + $1.count }
         if packet.isKeyFrame { keyFrameBytes = bytes }
         if let polishStage {

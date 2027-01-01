@@ -16,6 +16,23 @@ struct VideoRenderDiagnostics {
         return receiver ?? sender
     }
 
+    /// 发送端遥测和接收端关键帧分开到达，切档期间不能把上一次回退原因套到新画面上。
+    static func chromaNotice(requested444: Bool, preferHEVC: Bool, received: String?,
+                             sent: String?, reason: String?) -> String? {
+        guard let received else {
+            if let reason, !reason.isEmpty { return "本机未能确认接收色度。远端报告回退，" + reason }
+            return requested444 ? "本机未能确认收到的码流色度。" : nil
+        }
+        if let sent, sent != received {
+            return "收发两端的色度报告暂时不一致。切换画质后请等待远端统计刷新。"
+        }
+        guard received != VideoChromaFormat.yuv444.rawValue else { return nil }
+        if let reason, !reason.isEmpty { return "未采用 4:4:4。" + reason }
+        guard requested444 else { return nil }
+        if !preferHEVC { return "本机选择了 H.264 兼容模式。要尝试 4:4:4，请在设备配置里优先使用 HEVC。" }
+        return "当前码流未采用 4:4:4，远端未提供原因。"
+    }
+
     struct RendererCounters: Equatable {
         let total: Int
         let dropped: Int
@@ -67,59 +84,10 @@ struct VideoRenderDiagnostics {
                      displayedFPS: fps, dropped: dropped, delayMs: delay)
     }
 
-    /// 以实际码流为准，无法辨认的格式保持未知，不根据画质档位推断。
     static func chroma(codec: VideoCodecKind, description: CMVideoFormatDescription, parameterSets: [Data]) -> String? {
-        switch codec {
-        case .hevc:
-            let atoms = CMFormatDescriptionGetExtension(description,
-                extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any]
-            guard let configuration = atoms?["hvcC"] as? Data else { return nil }
-            return hevcChroma(configuration)
-        case .h264:
-            guard let sps = parameterSets.first else { return nil }
-            return h264Chroma(sps)
-        }
-    }
-
-    private static let chromaNames = ["单色", "4:2:0", "4:2:2", "4:4:4"]
-
-    static func hevcChroma(_ configuration: Data) -> String? {
-        // HEVCDecoderConfigurationRecord 的 chromaFormat 占第 17 字节的低 2 位。
-        guard configuration.count >= 23, configuration.first == 1 else { return nil }
-        return chromaNames[Int(configuration[configuration.startIndex + 16] & 3)]
-    }
-
-    static func h264Chroma(_ sps: Data) -> String? {
-        guard sps.count >= 5, sps.first.map({ $0 & 31 == 7 }) == true else { return nil }
-        switch sps[sps.startIndex + 1] {
-        case 66, 77, 88: return "4:2:0" // Baseline、Main、Extended
-        case 100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135: break
-        default: return nil
-        }
-        // 跳过 profile、约束和 level 后，读取两个无符号 Exp-Golomb 字段。
-        // seq_parameter_set_id <= 31、chroma_format_idc <= 3，共最多 16 位。
-        let header = sps.dropFirst(4).prefix(2)
-        var cursor = 0
-        func bit() -> Int? {
-            guard cursor < header.count * 8 else { return nil }
-            defer { cursor += 1 }
-            return Int(header[header.startIndex + cursor / 8] >> (7 - cursor % 8)) & 1
-        }
-        func readUE() -> Int? {
-            var zeros = 0
-            while true {
-                guard let next = bit(), zeros <= 5 else { return nil }
-                if next != 0 { break }
-                zeros += 1
-            }
-            var value = 1
-            for _ in 0..<zeros {
-                guard let next = bit() else { return nil }
-                value = value * 2 + next
-            }
-            return value - 1
-        }
-        guard let id = readUE(), id <= 31, let chroma = readUE(), chroma < chromaNames.count else { return nil }
-        return chromaNames[chroma]
+        let atoms = CMFormatDescriptionGetExtension(description,
+            extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any]
+        return VideoChromaFormat.detect(codec: codec, parameterSets: parameterSets,
+                                        hevcConfiguration: atoms?["hvcC"] as? Data)?.rawValue
     }
 }

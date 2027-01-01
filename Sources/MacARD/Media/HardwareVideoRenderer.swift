@@ -232,8 +232,11 @@ public final class HardwareVideoSurfaceView: NSView {
         }
 
         if packet.isKeyFrame {
-            // 切档、队列拥塞或解码失败时清除旧队列，保留当前画面并立即提交新 IDR。
-            if renderer.status == .failed || !renderer.isReadyForMoreMediaData ||
+            // 4:2:0 恢复到 4:4:4 时编码尺寸和 codec 可能完全相同，仍要切断旧参考链。
+            let incoming = VideoRenderDiagnostics.chroma(codec: packet.codec, description: formatDesc,
+                                                         parameterSets: packet.parameterSets)
+            let chromaChanged = chroma != nil && incoming != nil && chroma != incoming
+            if renderer.status == .failed || !renderer.isReadyForMoreMediaData || chromaChanged ||
                 (activeCodec != nil && (resolutionChanged || formatDescription == nil)) {
                 renderer.flush()
                 resetDiagnosticsOnQueue()
@@ -241,6 +244,7 @@ public final class HardwareVideoSurfaceView: NSView {
             pendingKeyFrameRequest?.cancel()
             pendingKeyFrameRequest = nil
             formatDescription = formatDesc
+            chroma = incoming
             activeCodec = packet.codec
             activeEncodedWidth = packet.encodedWidth
             activeEncodedHeight = packet.encodedHeight
@@ -249,10 +253,6 @@ public final class HardwareVideoSurfaceView: NSView {
         if let start {
             submissionNs &+= DispatchTime.now().uptimeNanoseconds - start
             submittedFrames += 1
-            if packet.isKeyFrame {
-                chroma = VideoRenderDiagnostics.chroma(codec: packet.codec, description: formatDesc,
-                                                        parameterSets: packet.parameterSets)
-            }
         }
 
         let logical = CGSize(width: CGFloat(packet.logicalWidth), height: CGFloat(packet.logicalHeight))

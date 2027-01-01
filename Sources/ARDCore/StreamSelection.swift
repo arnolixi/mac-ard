@@ -21,7 +21,8 @@ public extension StreamConfigRequest {
             displayID: best.displayID ?? viewers.compactMap(\.displayID).first ?? fallbackDisplayID,
             viewportPixelWidth: unconstrained ? 0 : (viewers.map(\.viewportPixelWidth).max() ?? 0),
             viewportPixelHeight: unconstrained ? 0 : (viewers.map(\.viewportPixelHeight).max() ?? 0),
-            preferHEVC: active.allSatisfy(\.preferHEVC),
+            // 高色度交互流按前台主控的解码偏好协商。被动预览不能把 5K 会话改为 H.264。
+            preferHEVC: (best.tier.usesChroma444 ? viewers : active).allSatisfy(\.preferHEVC),
             forceKeyFrame: forceKeyFrame
         )
     }

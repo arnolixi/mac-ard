@@ -57,4 +57,17 @@ final class StreamSelectionTests: XCTestCase {
             )
         )
     }
+
+    func testPassiveWallCannotChangeInteractive444RequestToH264() {
+        let wall = StreamConfigRequest(tier: .wallPreview, preferHEVC: false)
+        for tier in [StreamQualityTier.highSpeed12M, .lanReference] {
+            let interactive = StreamConfigRequest(tier: tier, preferHEVC: true)
+            let legacy = StreamConfigRequest(tier: .balanced5M, preferHEVC: false)
+            for pair in [[wall, interactive], [interactive, wall]] {
+                XCTAssertEqual(StreamConfigRequest.merged(pair, forceKeyFrame: false)?.preferHEVC, true)
+                XCTAssertEqual(StreamConfigRequest.merged(pair + [legacy], forceKeyFrame: false)?.preferHEVC, false)
+            }
+            XCTAssertEqual(StreamConfigRequest.merged([wall], forceKeyFrame: false)?.preferHEVC, false)
+        }
+    }
 }

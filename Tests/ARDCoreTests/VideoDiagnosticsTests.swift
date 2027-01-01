@@ -136,4 +136,27 @@ final class VideoDiagnosticsTests: XCTestCase {
         XCTAssertEqual(try ControlEnvelope.decode(from: data), update)
         XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(key.naluData.base64EncodedString()))
     }
+
+    func testMotionCostIsIndependentOfKeyFramesAndPolish() throws {
+        let start = DispatchTime.now()
+        var stats = VideoEncodingDiagnostics()
+        XCTAssertNil(stats.motionEncodeMs)
+        for i in 0..<3 {
+            let frame = VideoPacket(codec: .hevc, isKeyFrame: i == 0, encodedWidth: 5120,
+                                    encodedHeight: 2880, logicalWidth: 2560, logicalHeight: 1440,
+                                    timestampUs: UInt64(i), parameterSets: [], naluData: Data([1]))
+            stats.record(frame, submittedAt: start + .milliseconds(4),
+                         completedAt: start + .milliseconds([120, 39, 90][i]),
+                         polishStage: i == 2 ? 1 : nil, queuedAt: start)
+        }
+        XCTAssertEqual(stats.motionEncodeMs, 35)
+        XCTAssertEqual(stats.queueMs, 4)
+        XCTAssertEqual(stats.polishMs, 86)
+        stats.chromaRetryCount = 2
+        stats.encoderProfile = "Main444"
+        stats.verifiedChroma = "4:4:4"
+        stats.coalescedSamples = 4
+        let data = try JSONEncoder().encode(stats)
+        XCTAssertEqual(try JSONDecoder().decode(VideoEncodingDiagnostics.self, from: data), stats)
+    }
 }

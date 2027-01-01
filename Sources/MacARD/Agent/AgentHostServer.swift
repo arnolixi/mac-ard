@@ -88,6 +88,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private func invalidateInput(_ client: ClientSession) {
         inputOwner.release(client.id, reset: inputInjector.resetAllInputState)
         client.inputTarget = InputTarget()
+        client.udpRetry.resetBoundary()
         if client.usesTransferProtocol {
             client.sendControl(.inputTarget(ready: false, message: nil))
         }
@@ -596,7 +597,11 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                                           forceRestart: restart)
 
         case let .receivedKeyFrame(timestampUs):
-            guard client.isAuthenticated, client.hasSentKeyFrame, client.inputTarget.confirm(timestampUs) else { return }
+            guard client.isAuthenticated, client.hasSentKeyFrame else { return }
+            if client.udp == nil, let delay = client.udpRetry.confirm(timestampUs) {
+                scheduleUDPProbe(for: client, at: min(client.retryUDPAfter, .now() + delay))
+            }
+            guard client.inputTarget.confirm(timestampUs) else { return }
             client.sendControl(.inputTarget(ready: true, message: nil))
 
         case .releaseInput:
@@ -800,6 +805,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
               videoListener.isReady, client.udp == nil, client.retryUDPAfter <= .now(),
               clients[client.id] === client else { return }
         let id = UUID()
+        client.udpRetry.resetBoundary()
         let codec = VideoDatagramCodec(sessionID: id, passcode: client.sessionPasscode,
                                        challenge: client.challengeNonce, clientID: client.clientDeviceId)
         client.udp = UDPVideoPublisher(
@@ -808,6 +814,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             onFeedback: { [weak self] in self?.refreshGlobalBackpressureOnQueue() },
             onFallback: { [weak self, weak client] wasActive in
                 guard let self, let client, client.udp?.id == id else { return }
+                client.udpRetry.didFallBack(client.udp?.fallbackReason, at: .now())
                 if let snapshot = client.udp?.diagnostics { client.previousDiagnostics = snapshot }
                 client.udp = nil
                 self.refreshGlobalBackpressureOnQueue()
@@ -823,13 +830,18 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                     }
                 }
                 // 不在持续丢包的路径上反复切换。重试使用新的会话 ID 和密钥。
-                client.retryUDPAfter = .now() + (wasActive ? 60 : 30)
-                self.serverQueue.asyncAfter(deadline: client.retryUDPAfter) { [weak self, weak client] in
-                    if let client { self?.offerUDPIfNeeded(to: client) }
-                }
+                self.scheduleUDPProbe(for: client, at: .now() + (wasActive ? 60 : 30))
             }
         )
         client.sendControl(.videoTransport(.offer(id: id, version: VideoTransportMessage.version)))
+    }
+
+    private func scheduleUDPProbe(for client: ClientSession, at deadline: DispatchTime) {
+        client.retryUDPAfter = deadline
+        serverQueue.asyncAfter(deadline: deadline) { [weak self, weak client] in
+            guard let client, client.retryUDPAfter == deadline else { return }
+            self?.offerUDPIfNeeded(to: client)
+        }
     }
 
     // MARK: - Multi-Client Stream Arbitration & Backpressure
@@ -970,6 +982,9 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                 let sent = client.sendVideoRawFrame(frameData, isKeyFrame: packet.isKeyFrame, tier: self.activeVideoTier) { [weak self] in
                     self?.refreshGlobalBackpressureOnQueue()
                 }
+                if sent, !client.needsKeyFrame, packet.hasKeyFrameData, client.udp == nil {
+                    client.udpRetry.sentTCPSyncFrame(packet.timestampUs)
+                }
                 if sent, !client.needsKeyFrame, packet.hasKeyFrameData, client.streamRequest.tier != .wallPreview {
                     let conflict = client.inputTarget.conflict
                     client.inputTarget.observeKeyFrame(timestampUs: packet.timestampUs, displayID: displayID,
@@ -1010,7 +1025,12 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             let bytes = client.inFlightVideoBytes + (client.udp?.inFlightBytes ?? 0)
             return frames < frameLimit && bytes < byteLimit && client.udp?.canAcceptFrameForEncoding != false
         }
-        backpressureLock.withLock { canEncodeVideoFrame = canEncode }
+        let resumed = backpressureLock.withLock {
+            let changed = canEncode && !canEncodeVideoFrame
+            canEncodeVideoFrame = canEncode
+            return changed
+        }
+        if resumed { capturer.encodingCapacityAvailable() }
     }
 
     private func ensureTelemetryTimerOnQueue() {
@@ -1119,6 +1139,7 @@ final class ClientSession: @unchecked Sendable {
     var udp: UDPVideoPublisher?
     var previousDiagnostics = VideoSenderDiagnostics()
     var retryUDPAfter = DispatchTime.now()
+    var udpRetry = UDPVideoRetry()
 
     var onFrame: ((ClientSession, WireFrame) -> Void)?
     var onDisconnect: ((UUID) -> Void)?

@@ -9,12 +9,11 @@ public struct UDPVideoReassembler: Sendable {
         case failed
     }
 
-    private static let window = 8
-    private static let byteLimit = 2 * VideoDatagramCodec.maxFrameBytes
     private static let stallTimeout: TimeInterval = 0.080
+    private static let pendingBatchTimeout = Double(UDPVideoLimits.batchTimeoutMs) / 1000 + 0.020
     private static let assemblyTimeout: TimeInterval = 0.600
     private static let reorderDelay: TimeInterval = 0.012
-    private static let repairLimit = 32
+    private static let repairSchedulingTime = reorderDelay + 0.024
 
     static func repairGrace(forRTT rtt: TimeInterval) -> TimeInterval {
         let clampedRTT = rtt.isFinite ? max(0, min(rtt, 0.500)) : 0
@@ -24,7 +23,7 @@ public struct UDPVideoReassembler: Sendable {
     // slots[0] 始终对应 lastDeliveredSequence + 1。后续帧先到时为缺失帧留空位，
     // 这样即使整个帧丢失，也能从第一次观察到间隙时开始计时。
     private var slots: [Slot] = []
-    private var reservedBytes = 0
+    private(set) var reservedBytes = 0
     private var failed = false
     public private(set) var lastDeliveredSequence: UInt64 = 0
     public var hasPendingFrames: Bool { !slots.isEmpty }
@@ -41,7 +40,7 @@ public struct UDPVideoReassembler: Sendable {
               let position = reserve(through: sequence, now: now) else { return fail() }
 
         if slots[position].bytes.isEmpty {
-            guard reservedBytes + totalBytes <= Self.byteLimit else { return fail() }
+            guard reservedBytes + totalBytes <= UDPVideoLimits.windowBytes else { return fail() }
             reservedBytes += totalBytes
             slots[position].allocate(totalBytes: totalBytes)
         }
@@ -57,7 +56,7 @@ public struct UDPVideoReassembler: Sendable {
         }
         if !ready.isEmpty, slots.first?.complete == false {
             // 队首补片刚完成并推进窗口后，给新晋队首留出发起补片请求的调度窗口。
-            slots[0].stallDeadline = max(slots[0].stallDeadline, now + Self.reorderDelay + 0.024)
+            slots[0].stallDeadline = max(slots[0].stallDeadline, now + Self.repairSchedulingTime)
         }
         return ready.isEmpty ? .waiting : .frames(ready)
     }
@@ -71,7 +70,7 @@ public struct UDPVideoReassembler: Sendable {
         if let totalBytes {
             guard (1...VideoDatagramCodec.maxFrameBytes).contains(totalBytes) else { return fail() }
             if slots[last].bytes.isEmpty {
-                guard reservedBytes + totalBytes <= Self.byteLimit else { return fail() }
+                guard reservedBytes + totalBytes <= UDPVideoLimits.windowBytes else { return fail() }
                 reservedBytes += totalBytes
                 slots[last].allocate(totalBytes: totalBytes)
             } else if slots[last].bytes.count != totalBytes {
@@ -80,6 +79,8 @@ public struct UDPVideoReassembler: Sendable {
         }
         for position in 0...last where slots[position].sentAt == nil {
             slots[position].sentAt = now
+            // 发完标记本身可能因分批发包而较迟，首次标记给尾片补发留一次调度机会。
+            slots[position].stallDeadline = max(slots[position].stallDeadline, now + Self.repairSchedulingTime)
         }
         return .waiting
     }
@@ -88,7 +89,7 @@ public struct UDPVideoReassembler: Sendable {
     public mutating func takeRepairRequest(now: TimeInterval, rtt: TimeInterval = 0) -> (sequence: UInt64, indices: [Int])? {
         guard !isExpired(now: now),
               let first = slots.first, !first.requestedRepair, let sentAt = first.sentAt,
-              (1...Self.repairLimit).contains(first.missing),
+              (1...UDPVideoLimits.maxRepairFragments).contains(first.missing),
               now >= max(sentAt, first.lastProgress) + Self.reorderDelay else { return nil }
         slots[0].requestedRepair = true
         slots[0].stallDeadline = max(slots[0].stallDeadline, now + Self.repairGrace(forRTT: rtt))
@@ -102,20 +103,20 @@ public struct UDPVideoReassembler: Sendable {
     // 查询补发时不消费超时，只有能向调用方返回 .failed 的入口才清空缓冲区。
     private func isExpired(now: TimeInterval) -> Bool {
         if failed || !now.isFinite { return true }
-        let headRepairDeadline = (slots.first?.requestedRepair == true) ? slots.first?.stallDeadline : nil
-        for (index, slot) in slots.enumerated() where !slot.complete {
-            if now >= slot.startedAt + Self.assemblyTimeout { return true }
-            let effectiveStall = (index > 0 && headRepairDeadline != nil)
-                ? max(slot.stallDeadline, headRepairDeadline!)
-                : slot.stallDeadline
-            if now >= effectiveStall { return true }
+        // 槽位按观察时间依次创建，队首最早到达绝对期限。只有队首可以请求补片，
+        // 后续帧尚无机会修复，不能因它们原来的停滞期限而提前终止整个窗口。
+        guard let first = slots.first else { return false }
+        if now >= first.startedAt + Self.assemblyTimeout { return true }
+        if first.sentAt == nil && !first.bytes.isEmpty {
+            // 当前帧可能仍在等待上一批内核回调。只对真正收到部分分片的帧放宽期限。
+            return now >= max(first.stallDeadline, first.lastProgress + Self.pendingBatchTimeout)
         }
-        return false
+        return now >= first.stallDeadline
     }
 
     private mutating func reserve(through sequence: UInt64, now: TimeInterval) -> Int? {
         let distance = sequence - lastDeliveredSequence
-        guard distance <= UInt64(Self.window) else { return nil }
+        guard distance <= UInt64(UDPVideoLimits.windowFrames) else { return nil }
         while slots.count < Int(distance) {
             slots.append(Slot(startedAt: now, lastProgress: now, stallDeadline: now + Self.stallTimeout))
         }

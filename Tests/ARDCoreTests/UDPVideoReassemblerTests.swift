@@ -51,9 +51,22 @@ final class UDPVideoReassemblerTests: XCTestCase {
         XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0), .waiting)
         XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0.070), .waiting)
         XCTAssertEqual(receiver.noteSent(through: 1, now: 0.075), .waiting)
-        XCTAssertEqual(receiver.receive(fragment(1, 1, of: frame), now: 0.090), .failed)
+        XCTAssertEqual(receiver.receive(fragment(1, 1, of: frame), now: 0.120), .failed)
         XCTAssertEqual(receiver.lastDeliveredSequence, 0)
         XCTAssertEqual(receiver.tick(now: 1), .failed)
+    }
+
+    func testPartiallySentFrameGetsBatchGraceButStillTimesOut() {
+        let frame = video(bytes: chunk + 1)
+        var receiver = UDPVideoReassembler()
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0), .waiting)
+        XCTAssertEqual(receiver.tick(now: 0.095), .waiting)
+        XCTAssertEqual(receiver.noteSent(through: 1, totalBytes: frame.count, now: 0.100), .waiting)
+        XCTAssertEqual(receiver.takeRepairRequest(now: 0.116)?.indices, [1])
+        XCTAssertEqual(receiver.receive(fragment(1, 1, of: frame), now: 0.130), .frames([frame]))
+        XCTAssertEqual(receiver.receive(fragment(2, 0, of: frame), now: 1), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(2, 0, of: frame), now: 1.190), .waiting)
+        XCTAssertEqual(receiver.tick(now: 1.280), .failed)
     }
 
     func testProgressExtendsStallDeadlineButNotTotalLifetime() {
@@ -152,8 +165,40 @@ final class UDPVideoReassemblerTests: XCTestCase {
         XCTAssertEqual(receiver.receive(fragment(3, 0, of: video(bytes: 80)), now: 0), .failed)
 
         var window = UDPVideoReassembler()
-        XCTAssertEqual(window.noteSent(through: 8, now: 0), .waiting)
-        XCTAssertEqual(window.noteSent(through: 9, now: 0), .failed)
+        XCTAssertEqual(window.noteSent(through: 12, now: 0), .waiting)
+        XCTAssertEqual(window.noteSent(through: 13, now: 0), .failed)
+    }
+
+    func testRepairAtHighRTTCanHoldTheFullSenderWindow() {
+        var receiver = UDPVideoReassembler()
+        let first = video(bytes: chunk + 80)
+        XCTAssertEqual(receiver.receive(fragment(1, 1, of: first), now: 0), .waiting)
+        XCTAssertEqual(receiver.takeRepairRequest(now: 0.015, rtt: 0.180)?.indices, [0])
+        var expected = [first]
+        for number in 2...StreamQualityTier.lanReference.maxInFlightFramesWatermark {
+            let next = video(bytes: 128 + number)
+            let at = Double(number - 1) / 60
+            XCTAssertEqual(receiver.receive(fragment(UInt64(number), 0, of: next), now: at), .waiting)
+            expected.append(next)
+        }
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: first), now: 0.195), .frames(expected))
+        XCTAssertFalse(receiver.hasPendingFrames)
+    }
+
+    func testThirdIncompleteFrameDoesNotExpireWhenFirstRepairAdvancesHead() {
+        var receiver = UDPVideoReassembler()
+        let frame = video(bytes: chunk + 80)
+        XCTAssertEqual(receiver.receive(fragment(1, 1, of: frame), now: 0), .waiting)
+        XCTAssertEqual(receiver.takeRepairRequest(now: 0.015, rtt: 0.110)?.sequence, 1)
+        XCTAssertEqual(receiver.receive(fragment(2, 1, of: frame), now: 0.017), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(3, 1, of: frame), now: 0.033), .waiting)
+        XCTAssertEqual(receiver.receive(fragment(1, 0, of: frame), now: 0.125), .frames([frame]))
+        XCTAssertEqual(receiver.tick(now: 0.126), .waiting)
+        XCTAssertEqual(receiver.takeRepairRequest(now: 0.130, rtt: 0.110)?.sequence, 2)
+        XCTAssertEqual(receiver.receive(fragment(2, 0, of: frame), now: 0.240), .frames([frame]))
+        XCTAssertEqual(receiver.takeRepairRequest(now: 0.245, rtt: 0.110)?.sequence, 3)
+        XCTAssertEqual(receiver.receive(fragment(3, 0, of: frame), now: 0.355), .frames([frame]))
+        XCTAssertFalse(receiver.hasPendingFrames)
     }
 
     func testRejectsInvalidBoundariesAndConflictingDuplicates() {

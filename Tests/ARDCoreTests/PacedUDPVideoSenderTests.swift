@@ -58,13 +58,69 @@ final class PacedUDPVideoSenderTests: XCTestCase {
             for indices in [[], [0, 0], [-1], [1], Array(0...32)] {
                 XCTAssertFalse(sender.repair(small, sequence: 1, indices: indices))
             }
-            for seq in 1...4 {
+            for seq in 1...8 {
                 XCTAssertTrue(sender.enqueue(small, sequence: UInt64(seq), tier: .lanReference))
             }
-            XCTAssertFalse(sender.enqueue(small, sequence: 5, tier: .lanReference))
+            XCTAssertFalse(sender.enqueue(small, sequence: 9, tier: .lanReference))
             sender.stop()
-            XCTAssertFalse(sender.enqueue(small, sequence: 5, tier: .lanReference))
+            XCTAssertFalse(sender.enqueue(small, sequence: 9, tier: .lanReference))
             XCTAssertFalse(sender.repair(small, sequence: 1, indices: [0]))
+        }
+    }
+
+    func testBytesAndTimeStillBoundTheQueueBeforeFrameLimit() {
+        for (tier, bytes) in [(StreamQualityTier.lanReference, VideoDatagramCodec.maxFrameBytes),
+                              (.balanced5M, 160_000)] {
+            let sender = PacedUDPVideoSender(codec: codec, queue: queue, onSent: { _ in XCTFail() },
+                                             onFailure: { XCTFail() }) { _, _ in XCTFail() }
+            queue.sync {
+                let frame = Data(repeating: 0, count: bytes)
+                XCTAssertTrue(sender.enqueue(frame, sequence: 1, tier: tier))
+                XCTAssertFalse(sender.enqueue(frame, sequence: 2, tier: tier))
+                sender.stop()
+            }
+        }
+    }
+
+    func testHighSpeedBudgetCoversPayloadAndAuthenticatedDatagramHeaders() throws {
+        let tier = StreamQualityTier.highSpeed12M
+        let size = tier.targetAverageBitrate / 8 / tier.maxFPS
+        let budget = try XCTUnwrap(PacedUDPVideoSender.transferBudget(payloadBytes: size, tier: tier))
+        let chunk = VideoDatagramCodec.fragmentBytes
+        var bytes = 0
+        for offset in stride(from: 0, to: size, by: chunk) {
+            let part = Data(repeating: 1, count: min(chunk, size - offset))
+            let packet = try XCTUnwrap(codec.seal(.fragment(sequence: 1, index: offset / chunk,
+                                                            totalBytes: size, payload: part)))
+            bytes += packet.count + 48
+        }
+        XCTAssertEqual(budget.seconds, Double(bytes) / Double(budget.bytesPerSecond), accuracy: 0.0000001)
+        XCTAssertLessThanOrEqual(bytes * tier.maxFPS, budget.bytesPerSecond)
+        XCTAssertLessThanOrEqual(budget.bytesPerSecond, tier.peakBytesPerSecond)
+    }
+
+    func testNextHeadRepairMayArriveBeforePreviousSendCompletion() {
+        let sent = DispatchSemaphore(value: 0)
+        let small = Data([42])
+        var received: [UInt64] = []
+        let sender = PacedUDPVideoSender(codec: codec, queue: queue, onSent: { _ in sent.signal() },
+                                         onFailure: { XCTFail() }) { [codec] packets, complete in
+            for data in packets {
+                if case let .fragment(number, _, _, _)? = codec.open(data) { received.append(number) }
+                complete(true)
+            }
+        }
+        queue.sync {
+            XCTAssertTrue(sender.repair(small, sequence: 1, indices: [0]))
+            XCTAssertFalse(sender.repair(small, sequence: 1, indices: [0]))
+            XCTAssertTrue(sender.repair(small, sequence: 2, indices: [0]))
+            XCTAssertFalse(sender.repair(small, sequence: 3, indices: [0]))
+            XCTAssertTrue(sender.enqueue(small, sequence: 4, tier: .balanced5M))
+        }
+        XCTAssertEqual(sent.wait(timeout: .now() + 2), .success)
+        queue.sync {
+            sender.stop()
+            XCTAssertEqual(received, [1, 2, 4])
         }
     }
 
@@ -111,24 +167,36 @@ final class PacedUDPVideoSenderTests: XCTestCase {
         let sent = DispatchSemaphore(value: 0)
         var failures = 0
         var delivered: [UInt64] = []
+        let frame = Data(repeating: 7, count: 2_000)
+        var receiver = UDPVideoReassembler()
+        var received: [Data] = []
         let sender = PacedUDPVideoSender(codec: codec, queue: queue, onSent: {
             delivered.append($0)
             sent.signal()
         }, onFailure: {
             failures += 1
-        }) { [queue] packets, complete in
+        }) { [queue, codec] packets, complete in
+            for data in packets {
+                guard let fragment = codec.open(data, from: .agent) else { XCTFail(); continue }
+                switch receiver.receive(fragment, now: ProcessInfo.processInfo.systemUptime) {
+                case .failed: XCTFail("发包回调尚未超时，接收器已放弃")
+                case let .frames(frames): received.append(contentsOf: frames)
+                case .waiting: break
+                }
+            }
             queue.asyncAfter(deadline: .now() + .milliseconds(95)) {
                 for _ in packets { complete(true) }
             }
         }
         queue.sync {
-            XCTAssertTrue(sender.enqueue(Data(repeating: 7, count: 2_000), sequence: 1, tier: .balanced5M))
+            XCTAssertTrue(sender.enqueue(frame, sequence: 1, tier: .balanced5M))
         }
         XCTAssertEqual(sent.wait(timeout: .now() + 2), .success)
         queue.sync {
             sender.stop()
             XCTAssertEqual(failures, 0)
             XCTAssertEqual(delivered, [1])
+            XCTAssertEqual(received, [frame])
         }
     }
 }

@@ -154,10 +154,13 @@ public final class UDPVideoReceiver {
                 deliver(frames)
             } else {
                 earlyBytes += frames.reduce(0) { $0 + $1.count }
-                guard earlyFrames.count + frames.count <= 8,
-                      earlyBytes <= 2 * VideoDatagramCodec.maxFrameBytes else { fallback(); return }
                 earlyFrames.append(contentsOf: frames)
             }
+        }
+        if !active && (earlyFrames.count > UDPVideoLimits.windowFrames
+            || earlyBytes + reassembler.reservedBytes > UDPVideoLimits.windowBytes) {
+            fallback()
+            return
         }
         updateRepairTimer()
     }

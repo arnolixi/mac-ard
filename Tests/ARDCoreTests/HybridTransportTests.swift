@@ -4,13 +4,94 @@ import XCTest
 @testable import ARDCore
 
 final class HybridTransportTests: XCTestCase {
+    func testLargeKeyFrameFollowedByFourInterFramesStaysOnUDP() async throws {
+        let link = VideoLoopback()
+        defer { link.stop() }
+        link.start(dropAcknowledgments: true)
+        try await link.wait("UDP 已准备") { $0.began && $0.publisher.isActive }
+        var packets = [VideoPacket]()
+        for index in 0..<5 {
+            let parameters: [Data] = index == 0 ? link.packet.parameterSets : []
+            let payload = Data(repeating: UInt8(index), count: index == 0 ? 180_000 : 5_000)
+            let packet = VideoPacket(
+                codec: .hevc, isKeyFrame: index == 0, encodedWidth: 3840, encodedHeight: 2056,
+                logicalWidth: 1920, logicalHeight: 1028, timestampUs: UInt64(index * 16_667),
+                parameterSets: parameters, naluData: payload
+            )
+            packets.append(packet)
+        }
+        link.queue.sync {
+            XCTAssertTrue(link.publisher.canAcceptFrameForEncoding)
+            for packet in packets {
+                // 模拟已进编码器的帧集中回调。即使编码前背压刚生效，也必须按顺序发送。
+                XCTAssertTrue(link.publisher.send(packet.serialize(), tier: .highSpeed12M))
+                if packet.isKeyFrame { XCTAssertFalse(link.publisher.canAcceptFrameForEncoding) }
+            }
+            XCTAssertFalse(link.publisher.canAcceptFrameForEncoding)
+        }
+        try await link.wait("发完所有帧后编码前背压解除") {
+            $0.ack == 5 && $0.sawFeedback && $0.publisher.canAcceptFrameForEncoding
+        }
+        link.queue.sync {
+            XCTAssertEqual(link.received, packets)
+            XCTAssertEqual(link.publisher.inFlightFrames, 5)
+            link.acknowledge(through: link.ack)
+            XCTAssertTrue(link.publisher.isActive)
+            XCTAssertFalse(link.publisherFallback || link.receiverFallback)
+        }
+        try await link.wait("累计确认释放所有帧") { $0.publisher.inFlightFrames == 0 }
+    }
+
+    func testEarlyAckDoesNotFreeUnfinishedLocalSend() async throws {
+        let link = VideoLoopback()
+        defer { link.stop() }
+        link.start()
+        try await link.wait("UDP 已准备") { $0.began && $0.publisher.isActive }
+        link.queue.sync {
+            XCTAssertTrue(link.publisher.send(link.packet.serialize(), tier: .lanReference))
+            // 在串行控制队列处理发送完成回调前模拟到达的累计 ACK。
+            link.acknowledge(through: 1)
+            XCTAssertEqual(link.publisher.inFlightFrames, 1)
+        }
+        try await link.wait("已收到视频并释放等待完成的帧") {
+            $0.received.count == 1 && $0.publisher.inFlightFrames == 0
+        }
+        link.queue.sync { XCTAssertFalse(link.publisherFallback || link.receiverFallback) }
+    }
+
+    func testFullWindowMayArriveBeforeTCPBoundary() async throws {
+        let link = VideoLoopback()
+        defer { link.stop() }
+        link.start(holdBoundary: true)
+        try await link.wait("UDP 已准备") { $0.publisher.isActive }
+        let count = StreamQualityTier.lanReference.maxInFlightFramesWatermark
+        for number in 1...count {
+            XCTAssertEqual(link.sendFrame(), number)
+            try await link.wait("UDP 发包队列排空") { $0.sentThroughBeforeBoundary == UInt64(number) }
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        link.queue.sync {
+            XCTAssertTrue(link.received.isEmpty)
+            XCTAssertFalse(link.publisher.canAcceptFrameForEncoding)
+            XCTAssertFalse(link.publisher.send(link.packet.serialize(), tier: .lanReference))
+            XCTAssertTrue(link.publisher.isActive)
+            link.releaseBoundary()
+        }
+        try await link.wait("完整窗口按序确认") { $0.ack == UInt64(count) && $0.publisher.inFlightFrames == 0 }
+        link.queue.sync {
+            XCTAssertEqual(link.received, Array(repeating: link.packet, count: count))
+            XCTAssertTrue(link.publisher.canAcceptFrameForEncoding)
+            XCTAssertFalse(link.publisherFallback || link.receiverFallback)
+        }
+    }
+
     func testEarlyVideoWaitsForTheTCPBoundary() async throws {
         let link = VideoLoopback()
         defer { link.stop() }
         link.start(holdBoundary: true)
         try await link.wait("UDP 已准备") { $0.publisher.isActive }
         XCTAssertEqual(link.sendFrame(), 1)
-        try await link.wait("已发送 UDP 视频") { $0.sentBeforeBoundary }
+        try await link.wait("已发送 UDP 视频") { $0.sentThroughBeforeBoundary == 1 }
         try await Task.sleep(nanoseconds: 40_000_000)
         link.queue.sync {
             XCTAssertTrue(link.received.isEmpty)
@@ -114,7 +195,7 @@ private final class VideoLoopback: @unchecked Sendable {
     private var allowLookup = true
     private var dropAcknowledgments = false
     private var holdBoundary = false
-    private(set) var sentBeforeBoundary = false
+    private(set) var sentThroughBeforeBoundary: UInt64 = 0
     private var heldMessages: [VideoTransportMessage] = []
     private var stopped = false
 
@@ -147,7 +228,7 @@ private final class VideoLoopback: @unchecked Sendable {
             if toReceiver {
                 if self.holdBoundary {
                     self.heldMessages.append(decoded)
-                    if case .sent = decoded { self.sentBeforeBoundary = true }
+                    if case let .sent(_, through, _) = decoded { self.sentThroughBeforeBoundary = through }
                     return
                 }
                 self.receiver.handle(decoded)
@@ -160,6 +241,10 @@ private final class VideoLoopback: @unchecked Sendable {
                 self.publisher.handle(decoded)
             }
         }
+    }
+
+    func acknowledge(through: UInt64) {
+        publisher.handle(.ack(id: id, through: through))
     }
 
     func releaseBoundary() {

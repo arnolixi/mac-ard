@@ -8,6 +8,13 @@ public final class UDPVideoPublisher {
     public var inFlightFrames: Int { outstanding.count }
     public private(set) var inFlightBytes = 0
 
+    /// 在控制队列、编码之前查询。已发完但尚未 ACK 的帧只占用重组窗口，不占用本地发送预算。
+    public var canAcceptFrameForEncoding: Bool {
+        !isActive || (unsent.allowsEncoding
+            && inFlightFrames < UDPVideoLimits.windowFrames - 2
+            && inFlightBytes < UDPVideoLimits.windowBytes - VideoDatagramCodec.maxFrameBytes)
+    }
+
     private struct PendingFrame {
         let sequence: UInt64
         let payload: Data
@@ -28,8 +35,17 @@ public final class UDPVideoPublisher {
     private var stopped = false
     private var lastProbe: UInt64 = 0
     private var sequence: UInt64 = 0
+    private var acknowledged: UInt64 = 0
     private var outstanding: [PendingFrame] = []
     private var ackTimer: DispatchSourceTimer?
+
+    private var unsent: UDPVideoQueueBudget {
+        outstanding.reduce(into: UDPVideoQueueBudget()) { queued, frame in
+            if !frame.sentOnWire {
+                queued.include(bytes: frame.payload.count, seconds: frame.wireSeconds)
+            }
+        }
+    }
 
     public init(id: UUID, codec: VideoDatagramCodec, queue: DispatchQueue,
                 sendControl: @escaping (VideoTransportMessage) -> Void,
@@ -91,12 +107,14 @@ public final class UDPVideoPublisher {
             sender = PacedUDPVideoSender(connection: connection, codec: codec, queue: mediaQueue,
                 onSent: { [weak self] through in
                     self?.queue.async { [weak self] in
-                        guard let self, self.isActive else { return }
-                        for idx in self.outstanding.indices where self.outstanding[idx].sequence <= through {
-                            self.outstanding[idx].sentOnWire = true
+                        guard let self, self.isActive,
+                              let index = self.outstanding.firstIndex(where: { $0.sequence == through }) else { return }
+                        self.outstanding[index].sentOnWire = true
+                        if through > self.acknowledged {
+                            self.sendControl(.sent(id: self.id, through: through, bytes: self.outstanding[index].payload.count))
                         }
-                        guard let frame = self.outstanding.first(where: { $0.sequence == through }) else { return }
-                        self.sendControl(.sent(id: self.id, through: through, bytes: frame.payload.count))
+                        self.retireAcknowledgedFrames()
+                        self.onFeedback()
                     }
                 }, onFailure: { [weak self] in self?.scheduleFallback() })
             isActive = true
@@ -104,17 +122,14 @@ public final class UDPVideoPublisher {
             sendControl(.began(id: id))
 
         case let .ack(id, through) where id == self.id:
-            guard isActive, through <= sequence, let first = outstanding.first, through >= first.sequence else { return }
-            while let frame = outstanding.first, frame.sequence <= through {
-                inFlightBytes -= frame.payload.count
-                outstanding.removeFirst()
-            }
-            scheduleAckTimeout()
+            guard isActive, through <= sequence, through > acknowledged else { return }
+            acknowledged = through
+            retireAcknowledgedFrames()
             onFeedback()
 
         case let .repair(id, number, indices) where id == self.id:
             guard isActive, let mediaQueue, let sender,
-                  (1...32).contains(indices.count), Set(indices).count == indices.count,
+                  (1...UDPVideoLimits.maxRepairFragments).contains(indices.count), Set(indices).count == indices.count,
                   let index = outstanding.firstIndex(where: { $0.sequence == number }),
                   !outstanding[index].repaired else { return }
             let payload = outstanding[index].payload
@@ -132,21 +147,29 @@ public final class UDPVideoPublisher {
         }
     }
 
-    /// 在途量要等对端确认后才释放。在控制队列做 O(1) 准入校验，异步投递给 mediaQueue 避免阻塞键鼠输入。
+    // 回环上 ACK 可能早于最后一批发送回调。两者都收到才释放，防止控制队列高估发包队列余量。
+    private func retireAcknowledgedFrames() {
+        guard let first = outstanding.first, first.sentOnWire, first.sequence <= acknowledged else { return }
+        while let frame = outstanding.first, frame.sentOnWire, frame.sequence <= acknowledged {
+            inFlightBytes -= frame.payload.count
+            outstanding.removeFirst()
+        }
+        scheduleAckTimeout()
+    }
+
+    /// 若返回 false 且仍处于 active，仅本地队列暂满，待此前的 ACK 到齐后从 IDR 续传。
+    /// 单帧本身就超限时，继续排队不能解决问题，才按原协议切回 TCP。
     public func send(_ payload: Data, tier: StreamQualityTier) -> Bool {
         guard isActive, let sender, let mediaQueue else { return false }
-        let unsent = outstanding.filter { !$0.sentOnWire }
-        let unsentBytes = unsent.reduce(0) { $0 + $1.payload.count }
-        let unsentSeconds = unsent.reduce(0.0) { $0 + $1.wireSeconds }
         guard let budget = PacedUDPVideoSender.transferBudget(payloadBytes: payload.count, tier: tier),
-              outstanding.count < 12,
-              inFlightBytes + payload.count <= 3 * VideoDatagramCodec.maxFrameBytes,
-              unsent.count < 4,
-              unsentBytes + payload.count <= VideoDatagramCodec.maxFrameBytes,
-              unsentSeconds + budget.seconds <= budget.maxQueuedSeconds else {
+              budget.seconds <= budget.maxQueuedSeconds else {
             fallback()
             return false
         }
+        guard outstanding.count < UDPVideoLimits.windowFrames,
+              inFlightBytes + payload.count <= UDPVideoLimits.windowBytes,
+              unsent.canAppend(bytes: payload.count, seconds: budget.seconds, limit: budget.maxQueuedSeconds)
+        else { return false }
         sequence += 1
         let number = sequence
         outstanding.append(PendingFrame(
@@ -173,7 +196,11 @@ public final class UDPVideoPublisher {
         if ackTimer == nil {
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.setEventHandler { [weak self] in
-                guard let self, let first = self.outstanding.first, first.deadline <= .now() else { return }
+                guard let self, let first = self.outstanding.first else { return }
+                guard first.deadline <= .now() else {
+                    self.scheduleAckTimeout()
+                    return
+                }
                 self.fallback()
             }
             ackTimer = timer

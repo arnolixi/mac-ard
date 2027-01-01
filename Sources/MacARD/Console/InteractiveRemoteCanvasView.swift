@@ -657,7 +657,8 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
         view.isControlEnabled = isControlEnabled
         view.scalingMode = scalingMode
         view.onInputPacket = { [weak session] pkt in
-            session?.sendInput(pkt)
+            guard let session, !session.waitingForRemoteFrame else { return }
+            session.sendInput(pkt)
         }
         view.onViewportPixelsChanged = { [weak session] pxSize in
             session?.updateRemoteViewportPixels(pxSize)
@@ -681,13 +682,13 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
             // 若缓存已是正式高清关键帧则立即回放实现 0ms 秒开；若无缓存或仍为屏幕墙缩略图则等待升档关键帧并在 500ms 后兜底补求。
             token = session.videoFeed.addListener(
                 replayCachedKeyFrame: true,
-                skipWallPreviewCache: true,
+                skipWallPreviewCache: !session.videoSettings.adaptiveResolution,
                 onSkippedOrMissingCache: { [weak view] in
                     view?.surfaceView.awaitInitialKeyFrame()
                 }
             ) { [weak view, weak self] packet in
-                if packet.looksLikeWallPreview,
-                   (self?.boundSession?.videoSettings.tier.maxLongEdgePixels ?? 2880) > StreamQualityTier.wallPreview.maxLongEdgePixels {
+                // 用户开启窗口自适应后，小窗口的正式流也可能小于 800 像素。
+                if packet.looksLikeWallPreview, self?.boundSession?.videoSettings.adaptiveResolution != true {
                     return
                 }
                 view?.surfaceView.enqueue(packet)

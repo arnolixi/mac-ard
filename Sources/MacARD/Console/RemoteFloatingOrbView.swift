@@ -412,9 +412,9 @@ public struct RemoteFloatingOrbView: View {
 
                 Spacer(minLength: 2)
 
-                menuIconTool(symbol: "arrow.clockwise", help: "刷新远程关键帧") {
-                    session.requestKeyFrame()
-                    flashToast("已刷新")
+                menuIconTool(symbol: "arrow.clockwise", help: "刷新远程画面") {
+                    session.refreshVideoStream()
+                    flashToast("已请求刷新")
                 }
                 menuIconTool(symbol: "lock.fill", help: "远程系统锁屏") {
                     session.sendAdminAction(.lockScreen)
@@ -637,8 +637,9 @@ private struct HUDCompactMetricsLabel: View {
     var body: some View {
         let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
         let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs)ms" : "—"
-        Text(String(format: "%@ · %.2fM · %.0ffps · %@",
-                    transport, liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps, rtt))
+        let metrics = String(format: "%@ · %.2fM · %.0ffps · %@",
+                             transport, liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps, rtt)
+        Text(liveMetrics.videoFormat == nil ? "未收到视频 · \(rtt)" : metrics)
             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
             .foregroundStyle(.white.opacity(0.92))
             .lineLimit(1)
@@ -653,24 +654,23 @@ private struct HUDInlineTelemetryLabel: View {
     var body: some View {
         let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
         let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs)ms" : "—"
-        let res = liveMetrics.videoFormat.map { "\($0.encodedWidth)×\($0.encodedHeight)" } ?? "连接中"
         HStack(spacing: 5) {
-            Text(transport)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundStyle(liveMetrics.videoUsesUDP ? MinimalTheme.onlineGreen : .white.opacity(0.85))
-            if isFullScreen {
-                Text(String(format: "%.2f Mbps · %.0f fps · %@ · %@",
-                            liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps, rtt, res))
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.90))
-                    .lineLimit(1)
+            if let format = liveMetrics.videoFormat {
+                Text(transport)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(liveMetrics.videoUsesUDP ? MinimalTheme.onlineGreen : .white.opacity(0.85))
+                let res = "\(format.encodedWidth)×\(format.encodedHeight)"
+                let metrics = isFullScreen
+                    ? String(format: "%.2f Mbps · %.0f fps · %@ · %@", liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps, rtt, res)
+                    : String(format: "%.1fM · %@", liveMetrics.videoRates.mbps, rtt)
+                Text(metrics)
             } else {
-                Text(String(format: "%.1fM · %@", liveMetrics.videoRates.mbps, rtt))
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.82))
-                    .lineLimit(1)
+                Text("未收到视频 · \(rtt)")
             }
         }
+        .font(.system(size: isFullScreen ? 10.5 : 10, weight: .medium, design: .monospaced))
+        .foregroundStyle(.white.opacity(isFullScreen ? 0.90 : 0.82))
+        .lineLimit(1)
     }
 }
 
@@ -685,16 +685,15 @@ private struct HUDDetailedTelemetryCard: View {
                     Text(session.displayName)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
-                    let transport = liveMetrics.videoUsesUDP ? "UDP 加密直连" : "TCP 可靠通道"
-                    tagBadge(transport, green: liveMetrics.videoUsesUDP)
                     if let fmt = liveMetrics.videoFormat {
-                        let codec = fmt.codec == .hevc
-                            ? (session.videoSettings.tier.usesChroma444 ? "HEVC 4:4:4" : "HEVC")
-                            : "H.264"
-                        tagBadge(codec, green: false)
+                        let transport = liveMetrics.videoUsesUDP ? "UDP 加密直连" : "TCP 可靠通道"
+                        tagBadge(transport, green: liveMetrics.videoUsesUDP)
+                        tagBadge(fmt.codec == .hevc ? "HEVC" : "H.264", green: false)
+                    } else {
+                        tagBadge("未收到视频", green: false)
                     }
                     if session.telemetry?.virtualDisplayActive == true {
-                        tagBadge("虚拟屏 · 物理屏休眠禁控", green: true)
+                        tagBadge("虚拟屏已创建", green: true)
                     }
                 }
 
@@ -712,11 +711,13 @@ private struct HUDDetailedTelemetryCard: View {
             Spacer()
 
             VStack(alignment: .trailing, spacing: 2) {
-                Text(String(format: "%.2f Mbps", liveMetrics.videoRates.mbps))
-                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white)
                 let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs) ms" : "— ms"
-                Text(String(format: "%.0f fps · %@", liveMetrics.videoRates.fps, rtt))
+                if liveMetrics.videoFormat != nil {
+                    Text(String(format: "%.2f Mbps", liveMetrics.videoRates.mbps))
+                        .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                }
+                Text(liveMetrics.videoFormat == nil ? "控制延迟 \(rtt)" : String(format: "%.0f fps · %@", liveMetrics.videoRates.fps, rtt))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.68))
             }

@@ -183,7 +183,7 @@ private struct RemoteDesktopMenuCommands: Commands {
                 }
 
                 Button("刷新远程画面") {
-                    session.requestKeyFrame()
+                    session.refreshVideoStream()
                 }
             } else {
                 Text("请先聚焦已连接的远程桌面窗口")
@@ -197,17 +197,19 @@ private struct RemoteMenuLiveTelemetrySection: View {
     @ObservedObject var liveMetrics: VideoLiveMetrics
 
     var body: some View {
-        let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
-        let codec = liveMetrics.videoFormat.map { $0.codec == .hevc ? "HEVC" : "H.264" } ?? "等待视频"
         let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs) ms" : "— ms"
         Text("节点: \(session.displayName)")
-        Text(String(format: "传输: %@ · %@ · %.2f Mbps · %.0f fps · %@",
-                    transport, codec, liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps, rtt))
         if let fmt = liveMetrics.videoFormat {
+            let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
+            let codec = fmt.codec == .hevc ? "HEVC" : "H.264"
+            Text(String(format: "传输: %@ · %@ · %.2f Mbps · %.0f fps · %@",
+                        transport, codec, liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps, rtt))
             Text("分辨率: 编码 \(fmt.encodedWidth)×\(fmt.encodedHeight) · 桌面 \(fmt.logicalWidth)×\(fmt.logicalHeight)")
+        } else {
+            Text("未收到视频 · 控制延迟 \(rtt)")
         }
         if session.telemetry?.virtualDisplayActive == true {
-            Text("状态: 虚拟显示屏激活（物理屏休眠禁控中）")
+            Text("远程虚拟显示屏已创建")
         }
     }
 }

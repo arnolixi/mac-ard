@@ -3,26 +3,34 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 /// 采集状态、流切换和静止补帧都由 captureQueue 协调。
 public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public var onVideoPacket: ((VideoPacket) -> Void)?
+    /// 在 captureQueue 汇报启动进度，首个可解码的同步帧或停止采集时清除。
+    public var onStartupStatus: ((VideoStartupStatus?) -> Void)?
     /// 当物理显示器处于关闭/休眠/离线导致无法采集有效画面时触发，以便自动挂载虚拟显示屏接管
     public var onPhysicalDisplayUnavailable: (() -> Void)?
     /// 在编码之前跳过拥塞期间的采样，保留已编码帧的引用关系。
     public var canAcceptFrameForEncoding: (() -> Bool)?
 
     private let captureQueue = DispatchQueue(label: "com.macard.screencapture.sample", qos: .userInteractive)
-    private let encoder = HardwareVideoEncoder()
+    private var encoder: HardwareVideoEncoder?
 
     private var stream: SCStream?
     private var activePlan: CapturePlan?
     private var excludedWindowIDs: Set<CGWindowID> = []
     private var latestRequest = StreamConfigRequest(tier: .idle)
-    private var applyingConfiguration = false
-    private var pendingConfiguration = false
-    private var pendingRestart = false
+    // 每次换流都撤销旧代次，不等待可能挂起的系统调用返回。
+    private var generation: UInt64 = 0
+    private var setupTask: Task<Void, Never>?
+    private var startupTimeout: DispatchWorkItem?
+    private var retryWorkItem: DispatchWorkItem?
+    private static let retryDelays: [TimeInterval] = [0.25, 0.5, 1, 2]
+    private var retries = 0
+    private var encoderFallbackLevel = 0
+    private var firstKeyFrameAt: DispatchTime?
 
     // 静止精修与空帧健康监测状态（仅在 captureQueue 访问）
     private var lastCompletePixelBuffer: CVPixelBuffer?
@@ -31,16 +39,9 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private var deepPolishWorkItem: DispatchWorkItem?
     private var consecutiveBlankFrames: Int = 0
     private var consecutiveMismatchedSizeFrames: Int = 0
-    private var deadDisplayCheckTimer: DispatchSourceTimer?
-    private var receivedAnyValidFrame: Bool = false
-    private var transientConfigureRetryCount: Int = 0
-    private var retryConfigurationWorkItem: DispatchWorkItem?
 
     public override init() {
         super.init()
-        encoder.onEncodedPacket = { [weak self] packet in
-            self?.onVideoPacket?(packet)
-        }
     }
 
     public func requestKeyFrame() {
@@ -50,7 +51,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     }
 
     private func refreshKeyFrame() {
-        guard stream != nil else { return }
+        guard stream != nil, let encoder, firstKeyFrameAt != nil else { return }
         encoder.requestKeyFrame()
         // 静止时 ScreenCaptureKit 不一定有新帧。复用当前缓冲按档位码率生成 IDR，再由后续精修帧渐进锐化。
         if let buf = lastCompletePixelBuffer {
@@ -66,7 +67,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         captureQueue.async { [weak self] in
             guard let self, self.excludedWindowIDs != windowIDs else { return }
             self.excludedWindowIDs = windowIDs
-            if self.latestRequest.tier != .idle {
+            if self.stream != nil {
                 self.enqueueConfiguration(self.latestRequest, restart: true)
             }
         }
@@ -82,203 +83,279 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         }
     }
 
-    // 只允许一个异步切换在执行。等待期间新到的配置合并到最后一次，避免旧预览后完成覆盖远控。
     private func enqueueConfiguration(_ request: StreamConfigRequest, restart: Bool) {
+        let previous = latestRequest
         latestRequest = request
-        pendingConfiguration = true
-        pendingRestart = pendingRestart || restart
-        applyPendingConfiguration()
-    }
+        // forceKeyFrame 只是刷新请求。重复订阅不打断正在进行的启动，也不重置重试预算。
+        if !restart, previous.tier == request.tier, previous.displayID == request.displayID,
+           previous.viewportPixelWidth == request.viewportPixelWidth,
+           previous.viewportPixelHeight == request.viewportPixelHeight,
+           previous.preferHEVC == request.preferHEVC {
+            if request.forceKeyFrame { refreshKeyFrame() }
+            return
+        }
 
-    private func applyPendingConfiguration() {
-        guard !applyingConfiguration, pendingConfiguration else { return }
-        let request = latestRequest
-        let restart = pendingRestart
-        let excludedIDs = excludedWindowIDs
-        pendingConfiguration = false
-        pendingRestart = false
-        applyingConfiguration = true
-        Task {
-            await performConfiguration(request, restart: restart, excludedIDs: excludedIDs)
-            captureQueue.async {
-                self.applyingConfiguration = false
-                self.applyPendingConfiguration()
+        retries = 0
+        encoderFallbackLevel = 0
+        if !restart, firstKeyFrameAt != nil, previous.displayID == request.displayID,
+           request.tier != .idle, let old = activePlan, let encoder,
+           let mode = CGDisplayCopyDisplayMode(old.displayID) {
+            let plan = CapturePlan(
+                request: request, displayID: old.displayID,
+                logicalWidth: mode.width, logicalHeight: mode.height,
+                sourcePixelWidth: max(mode.width, mode.pixelWidth),
+                sourcePixelHeight: max(mode.height, mode.pixelHeight)
+            )
+            if plan.canReuseCapture(from: old), plan.preferHEVC == old.preferHEVC {
+                activePlan = plan
+                encoder.configure(plan)
+                refreshKeyFrame()
+                return
             }
         }
+
+        detachStream()
+        guard request.tier != .idle else {
+            onStartupStatus?(nil)
+            return
+        }
+        beginAttempt()
     }
 
-    private func detachStream() -> SCStream? {
+    private func detachStream() {
+        generation &+= 1
+        setupTask?.cancel()
+        setupTask = nil
+        startupTimeout?.cancel()
+        startupTimeout = nil
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
         let oldStream = stream
         stream = nil
         activePlan = nil
-        retryConfigurationWorkItem?.cancel()
-        retryConfigurationWorkItem = nil
         polishWorkItem?.cancel()
         polishWorkItem = nil
         deepPolishWorkItem?.cancel()
         deepPolishWorkItem = nil
-        deadDisplayCheckTimer?.cancel()
-        deadDisplayCheckTimer = nil
         lastCompletePixelBuffer = nil
         lastCompletePTS = .zero
         consecutiveBlankFrames = 0
         consecutiveMismatchedSizeFrames = 0
-        receivedAnyValidFrame = false
-        encoder.stop()
-        return oldStream
-    }
-
-    private func stopDetachedStreamNonBlocking(_ oldStream: SCStream?) {
-        guard let oldStream else { return }
-        Task.detached(priority: .utility) {
-            try? await oldStream.stopCapture()
+        firstKeyFrameAt = nil
+        encoder?.stop()
+        encoder = nil
+        if let oldStream {
+            Task.detached(priority: .utility) { try? await oldStream.stopCapture() }
         }
     }
 
-    private func performConfiguration(_ request: StreamConfigRequest, restart: Bool,
-                                      excludedIDs: Set<CGWindowID>) async {
-        guard request.tier != .idle, CGPreflightScreenCaptureAccess() else {
-            let old = captureQueue.sync {
-                transientConfigureRetryCount = 0
-                return detachStream()
+    private func waitForStartup(_ progress: String, timeout: String,
+                                encoding: Bool = false, physicalUnavailable: Bool = false) {
+        startupTimeout?.cancel()
+        onStartupStatus?(VideoStartupStatus(progress))
+        let token = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == token, self.firstKeyFrameAt == nil else { return }
+            self.recover(timeout, encoding: encoding, physicalUnavailable: physicalUnavailable)
+        }
+        startupTimeout = work
+        captureQueue.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    private func recover(_ reason: String, encoding: Bool = false, physicalUnavailable: Bool = false) {
+        // 一开流就停止、尺寸不对或一直空白，都计入同一个预算。稳定工作后再发生的中断另计。
+        if let firstKeyFrameAt, DispatchTime.now() >= firstKeyFrameAt + 10 { retries = 0 }
+        detachStream()
+        guard latestRequest.tier != .idle else { return }
+        if physicalUnavailable { onPhysicalDisplayUnavailable?() }
+        guard retries < Self.retryDelays.count else {
+            onStartupStatus?(VideoStartupStatus(reason + "，请刷新视频", failed: true))
+            return
+        }
+        let delay = Self.retryDelays[retries]
+        retries += 1
+        if encoding { encoderFallbackLevel += 1 }
+        onStartupStatus?(VideoStartupStatus("\(reason)，正在重试（\(retries)/\(Self.retryDelays.count)）"))
+        let token = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.retryWorkItem = nil
+            self.beginAttempt()
+        }
+        retryWorkItem = work
+        captureQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func handleCaptureError(_ error: Error, stage: String, physicalUnavailable: Bool = false) {
+        let nsError = error as NSError
+        // 不把可能携带路径或窗口标题的系统错误描述发给对端。
+        if nsError.domain == SCStreamError.errorDomain,
+           let code = SCStreamError.Code(rawValue: nsError.code),
+           code == .userStopped || code == .userDeclined || code == .missingEntitlements {
+            detachStream()
+            let reason = code == .userStopped ? "远端已停止共享屏幕" : "远端系统拒绝屏幕采集"
+            onStartupStatus?(VideoStartupStatus("\(reason)（\(nsError.code)）", failed: true))
+            return
+        }
+        recover("\(stage)（\(nsError.code)）", physicalUnavailable: physicalUnavailable)
+    }
+
+    private func beginAttempt() {
+        guard CGPreflightScreenCaptureAccess() else {
+            onStartupStatus?(VideoStartupStatus("远端未授予屏幕录制权限", failed: true))
+            return
+        }
+        let token = generation
+        waitForStartup("正在获取远端显示器列表", timeout: "获取远端显示器列表超时")
+        setupTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                self?.captureQueue.async { [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.setupTask = nil
+                    self.prepareStream(content)
+                }
+            } catch {
+                self?.captureQueue.async { [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.handleCaptureError(error, stage: "无法获取远端显示器列表")
+                }
             }
-            stopDetachedStreamNonBlocking(old)
+        }
+    }
+
+    private func prepareStream(_ content: SCShareableContent) {
+        let request = latestRequest
+        let virtualID = VirtualDisplayAndPowerManager.shared.virtualDisplayID
+        let targetDisplay: SCDisplay
+        // 独占模式必须等待指定虚拟屏。切屏期间不改抓列表中的其他物理屏。
+        if let id = virtualID ?? request.displayID {
+            guard let target = content.displays.first(where: { $0.displayID == id }) else {
+                recover(virtualID == nil ? "远端所选显示器尚未就绪" : "远端虚拟屏尚未就绪")
+                return
+            }
+            targetDisplay = target
+        } else if let main = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first {
+            targetDisplay = main
+        } else {
+            recover("远端没有可采集的显示器", physicalUnavailable: true)
+            return
+        }
+        let id = targetDisplay.displayID
+        if virtualID == nil && CGDisplayIsAsleep(id) != 0 {
+            recover("远端物理屏已休眠", physicalUnavailable: true)
             return
         }
 
+        let mode = CGDisplayCopyDisplayMode(id)
+        let logicalW = mode?.width ?? targetDisplay.width
+        let logicalH = mode?.height ?? targetDisplay.height
+        let plan = CapturePlan(
+            request: request, displayID: id, logicalWidth: logicalW, logicalHeight: logicalH,
+            sourcePixelWidth: max(logicalW, mode?.pixelWidth ?? logicalW),
+            sourcePixelHeight: max(logicalH, mode?.pixelHeight ?? logicalH)
+        )
+        let filter = SCContentFilter(display: targetDisplay, excludingWindows: content.windows.filter {
+            excludedWindowIDs.contains($0.windowID)
+        })
+        let config = SCStreamConfiguration()
+        config.width = plan.width
+        config.height = plan.height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(plan.tier.maxFPS))
+        // 在采集本身失败后，改由 VideoToolbox 做色彩转换，避免反复要求系统按同一组合缩放并输出 NV12。
+        let alternateCapture = retries > 0 && encoderFallbackLevel == 0
+        config.pixelFormat = plan.tier.usesChroma444 || alternateCapture ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        config.colorSpaceName = CGColorSpace.sRGB
+        if plan.tier != .wallPreview && !alternateCapture { config.captureResolution = .best }
+        config.showsCursor = false
+        config.queueDepth = 3
+        config.capturesAudio = false
+
+        let newStream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            let activeVirtualID = VirtualDisplayAndPowerManager.shared.virtualDisplayID
-
-            // 多物理屏刚离线隐藏切换至独占虚拟屏的过渡期内，若 replayd 尚未刷出虚拟屏 ID：
-            // 必须立即先解绑并异步停掉旧物理屏上的 800×450 预览流，确保后续重试不被旧 stream 阻断，也绝不泄漏模糊预览帧！
-            if let vID = activeVirtualID, (request.displayID == nil || request.displayID == vID),
-               !content.displays.contains(where: { $0.displayID == vID }) {
-                let stale = captureQueue.sync {
-                    activePlan?.displayID != vID ? detachStream() : nil
-                }
-                stopDetachedStreamNonBlocking(stale)
-                scheduleTransientConfigurationRetryIfNeeded(expectedDisplayID: vID)
-                return
-            }
-
-            guard !content.displays.isEmpty else {
-                let stale = captureQueue.sync { detachStream() }
-                stopDetachedStreamNonBlocking(stale)
-                if let vID = activeVirtualID {
-                    scheduleTransientConfigurationRetryIfNeeded(expectedDisplayID: vID)
-                } else {
-                    onPhysicalDisplayUnavailable?()
-                }
-                return
-            }
-
-            let targetDisplay: SCDisplay
-            if let vID = activeVirtualID,
-               request.displayID == nil,
-               let vMatched = content.displays.first(where: { $0.displayID == vID }) {
-                targetDisplay = vMatched
-            } else if let targetID = request.displayID,
-                      let matched = content.displays.first(where: { $0.displayID == targetID }) {
-                targetDisplay = matched
-            } else if let main = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) {
-                targetDisplay = main
-            } else {
-                targetDisplay = content.displays[0]
-            }
-
-            // 检查选中的物理屏是否正处于休眠关闭态
-            if targetDisplay.displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID,
-               CGDisplayIsAsleep(targetDisplay.displayID) != 0 {
-                onPhysicalDisplayUnavailable?()
-                return
-            }
-
-            let cgMode = CGDisplayCopyDisplayMode(targetDisplay.displayID)
-            let logicalW = cgMode?.width ?? targetDisplay.width
-            let logicalH = cgMode?.height ?? targetDisplay.height
-            let sourcePixelW = max(logicalW, cgMode?.pixelWidth ?? logicalW)
-            let sourcePixelH = max(logicalH, cgMode?.pixelHeight ?? logicalH)
-
-            let plan = CapturePlan(
-                request: request, displayID: targetDisplay.displayID,
-                logicalWidth: logicalW, logicalHeight: logicalH,
-                sourcePixelWidth: sourcePixelW, sourcePixelHeight: sourcePixelH
-            )
-
-            let reused = captureQueue.sync {
-                guard !restart, stream != nil, receivedAnyValidFrame,
-                      let old = activePlan, plan.canReuseCapture(from: old) else { return false }
-                activePlan = plan
-                encoder.configure(plan)
-                if request.forceKeyFrame || plan != old { refreshKeyFrame() }
-                return true
-            }
-            if reused { return }
-
-            // 非阻塞后台停旧流：当旧流绑定的物理屏刚被离线卸载时，await old.stopCapture() 可能在 replayd 中挂起数秒，绝不能阻塞新虚拟屏开流！
-            let old = captureQueue.sync { detachStream() }
-            stopDetachedStreamNonBlocking(old)
-            guard !captureQueue.sync(execute: { pendingConfiguration }) else { return }
-
-            let filter = SCContentFilter(display: targetDisplay, excludingWindows: content.windows.filter {
-                excludedIDs.contains($0.windowID)
-            })
-            let config = SCStreamConfiguration()
-            config.width = plan.width
-            config.height = plan.height
-            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(plan.tier.maxFPS))
-            config.pixelFormat = plan.tier.usesChroma444 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            config.colorSpaceName = CGColorSpace.sRGB
-            if plan.tier != .wallPreview {
-                config.captureResolution = .best
-            }
-            // 不将远程光标编码进视频流：控制端直接使用本机 0ms 硬件光标，彻底消除「双鼠标拖影」与高延迟视觉感，同时避免移动鼠标触发静态桌面重编码
-            config.showsCursor = false
-            // 静止补帧会保留最近一帧，为采集和异步编码各留一个缓冲。
-            config.queueDepth = 3
-            config.capturesAudio = false
-
-            let newStream = SCStream(filter: filter, configuration: config, delegate: self)
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-            // startCapture 返回前就可能收到唯一的一帧静止桌面。
-            captureQueue.sync {
-                stream = newStream
-                activePlan = plan
-                encoder.configure(plan)
-            }
-            try await newStream.startCapture()
-            captureQueue.sync {
-                transientConfigureRetryCount = 0
-            }
-            scheduleInitialStaticFrameFallback(for: newStream, filter: filter, configuration: config, plan: plan)
-            scheduleDeadPhysicalDisplayWatchdog(for: newStream, displayID: plan.displayID)
         } catch {
-            let old = captureQueue.sync { detachStream() }
-            stopDetachedStreamNonBlocking(old)
-            if !captureQueue.sync(execute: { pendingConfiguration }) {
-                if let vID = VirtualDisplayAndPowerManager.shared.virtualDisplayID {
-                    scheduleTransientConfigurationRetryIfNeeded(expectedDisplayID: vID)
-                } else {
-                    onPhysicalDisplayUnavailable?()
+            handleCaptureError(error, stage: "远端无法注册屏幕采集输出")
+            return
+        }
+
+        // startCapture 返回前可能已经收到唯一的静止帧，先注册身份与编码回调。
+        let token = generation
+        stream = newStream
+        activePlan = plan
+        let newEncoder = HardwareVideoEncoder()
+        encoder = newEncoder
+        newEncoder.onEncodedPacket = { [weak self] packet in
+            self?.captureQueue.async { [weak self] in
+                guard let self, self.generation == token else { return }
+                self.handleEncodedPacket(packet)
+            }
+        }
+        newEncoder.onConfigurationFailure = { [weak self] in
+            self?.captureQueue.async { [weak self] in
+                guard let self, self.generation == token else { return }
+                self.recover("远端无法创建视频编码器", encoding: true)
+            }
+        }
+        newEncoder.configure(plan, fallbackLevel: encoderFallbackLevel)
+        waitForStartup("正在启动远端屏幕采集", timeout: "启动远端屏幕采集超时")
+        setupTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            do {
+                try await newStream.startCapture()
+            } catch {
+                self?.captureQueue.async { [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.handleCaptureError(error, stage: "远端屏幕采集启动失败")
                 }
+                return
+            }
+            self?.captureQueue.async { [weak self] in
+                guard let self, self.generation == token else {
+                    Task.detached(priority: .utility) { try? await newStream.stopCapture() }
+                    return
+                }
+                self.setupTask = nil
+                guard self.lastCompletePixelBuffer == nil else { return }
+                self.waitForStartup("等待远端采集首帧", timeout: "远端未采集到画面",
+                                    physicalUnavailable: virtualID == nil)
+                self.scheduleInitialStaticFrameFallback(for: newStream, filter: filter, configuration: config, plan: plan)
             }
         }
     }
 
-    private func scheduleTransientConfigurationRetryIfNeeded(expectedDisplayID: UInt32?) {
-        captureQueue.async { [weak self] in
-            guard let self, self.latestRequest.tier != .idle, self.transientConfigureRetryCount < 25 else { return }
-            self.transientConfigureRetryCount += 1
-            self.retryConfigurationWorkItem?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.latestRequest.tier != .idle else { return }
-                let alreadyOnExpected = (self.stream != nil) && (expectedDisplayID == nil || self.activePlan?.displayID == expectedDisplayID)
-                guard !alreadyOnExpected else { return }
-                self.enqueueConfiguration(self.latestRequest, restart: true)
+    private func handleEncodedPacket(_ packet: VideoPacket) {
+        if packet.isKeyFrame {
+            guard packet.hasKeyFrameData else {
+                recover("远端关键帧缺少视频数据或解码参数", encoding: true)
+                return
             }
-            self.retryConfigurationWorkItem = work
-            self.captureQueue.asyncAfter(deadline: .now() + 0.20, execute: work)
+            if firstKeyFrameAt == nil {
+                firstKeyFrameAt = .now()
+                startupTimeout?.cancel()
+                startupTimeout = nil
+                onStartupStatus?(nil)
+            }
+        }
+        guard firstKeyFrameAt != nil else { return }
+        onVideoPacket?(packet)
+    }
+
+    private func acceptPixelBuffer(_ buffer: CVPixelBuffer, pts: CMTime) {
+        let isFirst = lastCompletePixelBuffer == nil
+        if isFirst {
+            waitForStartup("正在编码远端首帧", timeout: "远端已采集画面，但未生成视频关键帧", encoding: true)
+        }
+        consecutiveMismatchedSizeFrames = 0
+        consecutiveBlankFrames = 0
+        lastCompletePixelBuffer = buffer
+        lastCompletePTS = pts.isNumeric && pts > .zero ? pts : CMClockGetTime(CMClockGetHostTimeClock())
+        if isFirst || canAcceptFrameForEncoding?() != false {
+            encoder?.encode(pixelBuffer: buffer, presentationTime: lastCompletePTS)
+        }
+        if activePlan?.tier != .wallPreview {
+            scheduleStillFramePolishPass()
         }
     }
 
@@ -297,12 +374,9 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
 
         if status == .blank || status == .suspended {
             consecutiveBlankFrames += 1
-            // 连续收到空白/挂起帧说明远程物理显示器已关闭电源或睡眠，立即触发虚拟显示屏接管
             if consecutiveBlankFrames == 8 {
-                let dispID = plan.displayID
-                if dispID != VirtualDisplayAndPowerManager.shared.virtualDisplayID {
-                    onPhysicalDisplayUnavailable?()
-                }
+                let physical = plan.displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID
+                recover("远端屏幕采集持续空白或挂起", physicalUnavailable: physical)
             }
             return
         }
@@ -314,53 +388,38 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         if CVPixelBufferGetWidth(pixelBuffer) != plan.width || CVPixelBufferGetHeight(pixelBuffer) != plan.height {
             consecutiveMismatchedSizeFrames += 1
             if consecutiveMismatchedSizeFrames >= 3 {
-                consecutiveMismatchedSizeFrames = 0
-                enqueueConfiguration(latestRequest, restart: true)
+                recover("远端采集画面与请求尺寸不一致")
             }
             return
         }
 
-        consecutiveMismatchedSizeFrames = 0
-        receivedAnyValidFrame = true
-        consecutiveBlankFrames = 0
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        lastCompletePixelBuffer = pixelBuffer
-        lastCompletePTS = pts
-
-        if canAcceptFrameForEncoding?() != false {
-            encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts)
-        }
-        if plan.tier != .wallPreview {
-            scheduleStillFramePolishPass()
-        }
+        acceptPixelBuffer(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         captureQueue.async { [weak self] in
             guard let self, self.stream === stream, let plan = self.activePlan else { return }
-            _ = self.detachStream()
-            if plan.displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID {
-                self.onPhysicalDisplayUnavailable?()
-            }
+            let asleep = plan.displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID
+                && CGDisplayIsAsleep(plan.displayID) != 0
+            self.handleCaptureError(error, stage: "远端屏幕采集中断", physicalUnavailable: asleep)
         }
     }
 
-    // MARK: - Initial Static-Frame Guarantee, Still-Frame Polish & Dead Display Watchdog
+    // MARK: - Initial Static Frame and Still-Frame Polish
 
-    /// 当远程虚拟显示屏或桌面 100% 静止（且 showsCursor = false）时，事件驱动的 SCStream 可能因无像素变化而不主动吐出第 0 帧。
-    /// 若开流 120ms 后仍未收到首帧，立即通过 SCScreenshotManager 主动抓取一张完整静态帧送入硬编与渐进锐化，确保首帧秒出。
+    /// 静止桌面没有采集回调时，沿用当前流的窗口过滤器补抓一帧，超时仍由采集队列处理。
     private func scheduleInitialStaticFrameFallback(
         for watchedStream: SCStream,
         filter: SCContentFilter,
         configuration: SCStreamConfiguration,
         plan: CapturePlan
     ) {
-        Task.detached(priority: .userInitiated) { [weak self, weak watchedStream] in
+        setupTask = Task.detached(priority: .userInitiated) { [weak self, weak watchedStream] in
             for delayNs: UInt64 in [120_000_000, 280_000_000] {
                 try? await Task.sleep(nanoseconds: delayNs)
-                guard let self, let watchedStream else { return }
-                let stillWaiting = self.captureQueue.sync {
-                    self.stream === watchedStream && !self.receivedAnyValidFrame && self.activePlan == plan
+                guard !Task.isCancelled, let queue = self?.captureQueue, let watchedStream else { return }
+                let stillWaiting = queue.sync {
+                    self?.stream === watchedStream && self?.lastCompletePixelBuffer == nil && self?.activePlan == plan
                 }
                 guard stillWaiting else { return }
 
@@ -371,9 +430,9 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                     continue
                 }
 
-                let delivered = self.captureQueue.sync { () -> Bool in
-                    guard self.stream === watchedStream,
-                          !self.receivedAnyValidFrame,
+                let delivered = queue.sync { () -> Bool in
+                    guard let self, self.stream === watchedStream,
+                          self.lastCompletePixelBuffer == nil,
                           let currentPlan = self.activePlan,
                           currentPlan == plan,
                           CMSampleBufferIsValid(sampleBuffer),
@@ -382,19 +441,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                           CVPixelBufferGetHeight(pixelBuffer) == currentPlan.height else {
                         return false
                     }
-                    let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                    let pts = (rawPTS.isNumeric && rawPTS.seconds > 0)
-                        ? rawPTS
-                        : CMClockGetTime(CMClockGetHostTimeClock())
-                    self.receivedAnyValidFrame = true
-                    self.consecutiveBlankFrames = 0
-                    self.consecutiveMismatchedSizeFrames = 0
-                    self.lastCompletePixelBuffer = pixelBuffer
-                    self.lastCompletePTS = pts
-                    self.encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts)
-                    if currentPlan.tier != .wallPreview {
-                        self.scheduleStillFramePolishPass()
-                    }
+                    self.acceptPixelBuffer(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
                     return true
                 }
                 if delivered {
@@ -419,7 +466,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             }
             let pts1 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 1, timescale: 120))
             self.lastCompletePTS = pts1
-            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1, maxQP: qps.stage1)
+            self.encoder?.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1, maxQP: qps.stage1)
         }
         polishWorkItem = stage1
         captureQueue.asyncAfter(deadline: .now() + 0.14, execute: stage1)
@@ -431,31 +478,9 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             }
             let pts2 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 2, timescale: 120))
             self.lastCompletePTS = pts2
-            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2, maxQP: qps.stage2)
+            self.encoder?.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2, maxQP: qps.stage2)
         }
         deepPolishWorkItem = stage2
         captureQueue.asyncAfter(deadline: .now() + 0.42, execute: stage2)
-    }
-
-    private func scheduleDeadPhysicalDisplayWatchdog(for watchedStream: SCStream, displayID: UInt32) {
-        captureQueue.async { [weak self, weak watchedStream] in
-            guard let self, let watchedStream, self.stream === watchedStream else { return }
-            self.deadDisplayCheckTimer?.cancel()
-
-            guard displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID else { return }
-
-            let timer = DispatchSource.makeTimerSource(queue: self.captureQueue)
-            timer.schedule(deadline: .now() + 1.4)
-            timer.setEventHandler { [weak self, weak watchedStream] in
-                guard let self, let watchedStream, self.stream === watchedStream else { return }
-                self.deadDisplayCheckTimer?.cancel()
-                self.deadDisplayCheckTimer = nil
-                if !self.receivedAnyValidFrame || CGDisplayIsAsleep(displayID) != 0 {
-                    self.onPhysicalDisplayUnavailable?()
-                }
-            }
-            timer.resume()
-            self.deadDisplayCheckTimer = timer
-        }
     }
 }

@@ -367,6 +367,17 @@ public struct RemoteDisplayDescriptor: Codable, Hashable, Identifiable, Sendable
     }
 }
 
+/// 仅在等待首个可解码关键帧或启动失败时汇报，旧端可忽略整个字段。
+public struct VideoStartupStatus: Codable, Equatable, Sendable {
+    public let message: String
+    public let failed: Bool
+
+    public init(_ message: String, failed: Bool = false) {
+        self.message = message
+        self.failed = failed
+    }
+}
+
 /// 被控端实时系统遥测（低频轻量推送）
 public struct SystemTelemetry: Codable, Equatable, Sendable {
     public let deviceId: String
@@ -384,6 +395,7 @@ public struct SystemTelemetry: Codable, Equatable, Sendable {
     public let virtualDisplayID: UInt32?
     public let activeControllerCount: Int
     public let displays: [RemoteDisplayDescriptor]
+    public let videoStartupStatus: VideoStartupStatus?
 
     public init(
         deviceId: String,
@@ -400,7 +412,8 @@ public struct SystemTelemetry: Codable, Equatable, Sendable {
         virtualDisplayActive: Bool = false,
         virtualDisplayID: UInt32? = nil,
         activeControllerCount: Int,
-        displays: [RemoteDisplayDescriptor]
+        displays: [RemoteDisplayDescriptor],
+        videoStartupStatus: VideoStartupStatus? = nil
     ) {
         self.deviceId = deviceId
         self.hostName = hostName
@@ -417,6 +430,7 @@ public struct SystemTelemetry: Codable, Equatable, Sendable {
         self.virtualDisplayID = virtualDisplayID
         self.activeControllerCount = activeControllerCount
         self.displays = displays
+        self.videoStartupStatus = videoStartupStatus
     }
 }
 
@@ -429,6 +443,8 @@ public struct StreamConfigRequest: Codable, Equatable, Sendable {
     public let viewportPixelHeight: Int
     public let preferHEVC: Bool
     public let forceKeyFrame: Bool
+    /// 一次性手动恢复指令。普通订阅、切换档位、自动补发均不设置。
+    public let restartVideo: Bool?
 
     public init(
         tier: StreamQualityTier,
@@ -436,7 +452,8 @@ public struct StreamConfigRequest: Codable, Equatable, Sendable {
         viewportPixelWidth: Int = 0,
         viewportPixelHeight: Int = 0,
         preferHEVC: Bool = true,
-        forceKeyFrame: Bool = false
+        forceKeyFrame: Bool = false,
+        restartVideo: Bool? = nil
     ) {
         self.tier = tier
         self.displayID = displayID
@@ -444,6 +461,7 @@ public struct StreamConfigRequest: Codable, Equatable, Sendable {
         self.viewportPixelHeight = viewportPixelHeight
         self.preferHEVC = preferHEVC
         self.forceKeyFrame = forceKeyFrame
+        self.restartVideo = restartVideo
     }
 }
 

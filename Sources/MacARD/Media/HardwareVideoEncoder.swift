@@ -7,6 +7,7 @@ import VideoToolbox
 /// 实时桌面编码。优先尝试请求的 HEVC 配置，不支持时回退到 Main 或 H.264。
 public final class HardwareVideoEncoder {
     public var onEncodedPacket: ((VideoPacket) -> Void)?
+    var onConfigurationFailure: (() -> Void)?
 
     private let queue = DispatchQueue(label: "com.macard.video.encoder", qos: .userInteractive)
     private var session: VTCompressionSession?
@@ -31,12 +32,17 @@ public final class HardwareVideoEncoder {
     }
 
     public func stop() {
-        queue.async { [weak self] in
-            self?.invalidateSessionSync()
+        // 保持编码器存活到队列清理完毕，避免在采集队列析构时同步等待 VideoToolbox。
+        queue.async {
+            self.invalidateSessionSync()
         }
     }
 
     public func configure(_ plan: CapturePlan) {
+        configure(plan, fallbackLevel: 0)
+    }
+
+    func configure(_ plan: CapturePlan, fallbackLevel: Int) {
         queue.async { [weak self] in
             guard let self else { return }
             if let old = self.configuredPlan, self.session != nil,
@@ -47,7 +53,7 @@ public final class HardwareVideoEncoder {
                 }
                 return
             }
-            self.rebuildSession(plan)
+            self.rebuildSession(plan, fallbackLevel: fallbackLevel)
         }
     }
 
@@ -137,12 +143,13 @@ public final class HardwareVideoEncoder {
         if status != noErr || infoFlags.contains(.frameDropped) { forceNextKeyFrame = true }
     }
 
-    private func rebuildSession(_ plan: CapturePlan) {
+    private func rebuildSession(_ plan: CapturePlan, fallbackLevel: Int) {
         invalidateSessionSync()
         let spec = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true] as CFDictionary
         var candidates: [(VideoCodecKind, CFString)] = []
-        if plan.preferHEVC {
-            if plan.tier.usesChroma444 {
+        // 仅在有像素但无有效关键帧的重试中跳过已尝试的配置，保留原尺寸与码率。
+        if plan.preferHEVC && fallbackLevel < (plan.tier.usesChroma444 ? 2 : 1) {
+            if plan.tier.usesChroma444 && fallbackLevel == 0 {
                 candidates.append((.hevc, "HEVC_Main444_AutoLevel" as CFString))
             }
             candidates.append((.hevc, kVTProfileLevel_HEVC_Main_AutoLevel))
@@ -174,6 +181,7 @@ public final class HardwareVideoEncoder {
             forceNextKeyFrame = true
             return
         }
+        onConfigurationFailure?()
     }
 
     private func setSessionProperties(_ session: VTCompressionSession, plan: CapturePlan) {

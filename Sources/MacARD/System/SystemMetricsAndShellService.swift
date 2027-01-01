@@ -35,7 +35,8 @@ public final class SystemMetricsAndShellService {
     /// 采集完整遥测快照（耗时 < 1ms，零外部子进程开销）
     public func collectTelemetry(
         curtainActive: Bool,
-        activeControllers: Int
+        activeControllers: Int,
+        videoStartupStatus: VideoStartupStatus? = nil
     ) -> SystemTelemetry {
         let (usedGB, totalGB) = sampleMemoryGB()
         let cpu = sampleCPUUsagePercent()
@@ -56,7 +57,8 @@ public final class SystemMetricsAndShellService {
             virtualDisplayActive: VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive,
             virtualDisplayID: VirtualDisplayAndPowerManager.shared.virtualDisplayID,
             activeControllerCount: activeControllers,
-            displays: DisplayHiDPIManager.shared.listDisplays()
+            displays: DisplayHiDPIManager.shared.listDisplays(),
+            videoStartupStatus: videoStartupStatus
         )
     }
 
@@ -201,9 +203,10 @@ public final class SystemMetricsAndShellService {
         case .sleepDisplay, .enableVirtualDisplayMain, .enableVirtualDisplayExtended:
             // 先挂载独占虚拟主屏并将所有物理屏从系统离线隐藏，再激活外部物理键鼠禁控
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
-            let (ok, _, _) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
+            let (ok, _, message) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
+            guard ok else { return (false, message) }
             curtainHandler(true, nil, true)
-            return (ok, "已启用独占虚拟主屏，其余物理显示器已从系统隐藏并休眠禁控")
+            return (true, message)
 
         case .disableVirtualDisplay:
             VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()

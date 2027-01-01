@@ -35,7 +35,9 @@ public struct RemoteSessionWindowView: View {
             if session.state.isConnected {
                 InteractiveRemoteCanvasRepresentable(
                     session: session,
-                    isControlEnabled: controlModeEnabled && !showingDeviceConfiguration,
+                    isControlEnabled: controlModeEnabled && !showingDeviceConfiguration
+                        && session.telemetry?.screenRecordingGranted != false
+                        && session.telemetry?.videoStartupStatus?.failed != true,
                     scalingMode: scalingMode,
                     onRemoteLogicalSizeChanged: { logicalSize in
                         let aspectChanged = abs(logicalSize.width - remoteLogicalSize.width) > 2
@@ -356,7 +358,15 @@ private struct SessionTelemetryLabelView: View {
             if session.state.isConnected {
                 Text("·")
                     .foregroundStyle(.tertiary)
-                if let format = liveMetrics.videoFormat {
+                if session.telemetry?.screenRecordingGranted == false {
+                    Text("等待远程授予录屏权限")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MinimalTheme.warningAmber)
+                } else if session.telemetry?.videoStartupStatus?.failed == true || liveMetrics.firstFrameTimedOut {
+                    Text(liveMetrics.firstFrameTimedOut ? "等待首帧超时" : "视频启动失败")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MinimalTheme.warningAmber)
+                } else if !session.waitingForRemoteFrame, let format = liveMetrics.videoFormat {
                     let codec = format.codec == .hevc ? "HEVC" : "H.264"
                     let pixels = "\(format.encodedWidth)×\(format.encodedHeight)"
                     let logical = "\(format.logicalWidth)×\(format.logicalHeight)"
@@ -369,12 +379,8 @@ private struct SessionTelemetryLabelView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .help("视频使用 \(transport)，控制指令使用 TCP。\n视频编码 \(pixels) 像素，远程桌面 \(logical) 逻辑点\(hiDPI)\n悬停右侧快捷悬浮球可查看分区详细连接仪表与远程系统快捷键。")
-                } else if session.telemetry?.screenRecordingGranted == false {
-                    Text("等待远程授予录屏权限")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(MinimalTheme.warningAmber)
                 } else {
-                    Text("等待视频…")
+                    Text("等待视频首帧…")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -383,16 +389,15 @@ private struct SessionTelemetryLabelView: View {
     }
 }
 
-/// 远控会话尚未收到首帧视频时的可视化状态与权限诊断卡片：
-/// - 若远程主机缺少「屏幕录制」权限（如首次安装或从旧版 Ad-hoc 升级），明确提示原因并提供一键在远程打开系统设置与授权后刷新按钮
-/// - 若权限正常，展示虚拟屏/编码流初始化进度并在超时后提供一键刷新关键帧入口
+/// 仅展示被控端已报告的状态，旧端未提供启动进度时使用显示器遥测。
 private struct WaitingForVideoDiagnosticOverlay: View {
     @ObservedObject var session: RemotePeerSession
     @ObservedObject var liveMetrics: VideoLiveMetrics
     @State private var showManualRefreshButton = false
 
     var body: some View {
-        if liveMetrics.videoFormat == nil {
+        if session.waitingForRemoteFrame || session.telemetry?.screenRecordingGranted == false
+            || session.telemetry?.videoStartupStatus?.failed == true {
             ZStack {
                 if session.telemetry?.screenRecordingGranted == false {
                     permissionRequiredCard
@@ -401,6 +406,7 @@ private struct WaitingForVideoDiagnosticOverlay: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(MinimalTheme.canvasDark)
             .task {
                 showManualRefreshButton = false
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -421,19 +427,19 @@ private struct WaitingForVideoDiagnosticOverlay: View {
                     .background(MinimalTheme.warningAmber.opacity(0.16), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("远程主机未开启「屏幕录制」权限")
+                    Text("远程主机缺少「屏幕录制」权限")
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text("\(session.displayName) 当前无法采集桌面画面（物理屏幕已保持点亮且未锁定）")
+                    Text("\(session.displayName) 暂时无法采集桌面画面，已暂停自动重试。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.white.opacity(0.68))
                 }
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                Text("1. 若远程系统设置中开关看似「已开启」却仍停留在此界面，说明残留了旧版本签名指纹缓存（普通开关不会覆盖旧指纹）。")
-                Text("2. 点击下方「重置远程旧缓存并重授权」，将自动清理远程失效缓存并弹出全新授权窗口，在远程勾选开启即可。")
-                Text("3. 本版本已统一固定发行证书签名，完成本次授权后，后续所有自更新均持久保留权限。")
+                Text("1. 在远程 Mac 的系统设置中允许 MacARD 录制屏幕。")
+                Text("2. 授权后点击「已授权，刷新」。如果系统提示重新打开应用，请在远程 Mac 上完成。")
+                Text("3. 仍未生效时可重置授权。此操作会重启远程 MacARD 并中断连接，需要在远程 Mac 上重新授权。")
             }
             .font(.system(size: 12))
             .foregroundStyle(.white.opacity(0.84))
@@ -491,18 +497,42 @@ private struct WaitingForVideoDiagnosticOverlay: View {
         .padding(24)
     }
 
+    private var startupMessage: String {
+        guard let info = session.telemetry else { return "尚未收到远程显示器信息" }
+        if let status = info.videoStartupStatus { return status.message }
+        if liveMetrics.videoFormat?.looksLikeWallPreview == true { return "仅收到屏幕墙预览，正在等待远控关键帧" }
+        if info.virtualDisplayActive { return "远程主机已报告虚拟显示屏" }
+        if info.displays.isEmpty { return "远程主机暂未报告可用显示器" }
+        return "远程主机已报告可用显示器"
+    }
+
     private var initializingStreamCard: some View {
-        VStack(spacing: 12) {
-            ProgressView()
-                .controlSize(.regular)
-            Text("正在初始化远程虚拟显示屏与高清视频流…")
+        let failed = session.telemetry?.videoStartupStatus?.failed == true
+        let needsAttention = failed || liveMetrics.firstFrameTimedOut
+        return VStack(spacing: 12) {
+            if needsAttention {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundStyle(MinimalTheme.warningAmber)
+                Text(failed ? "视频启动失败" : "等待首帧超时，已重发视频请求")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+            } else {
+                ProgressView()
+                    .controlSize(.regular)
+                Text("控制通道已连接，正在等待视频首帧")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
+            }
+            Text(startupMessage)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.82))
-            if showManualRefreshButton {
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            if needsAttention || showManualRefreshButton {
                 Button {
                     session.refreshVideoStream()
                 } label: {
-                    Label("立即刷新画面", systemImage: "arrow.clockwise")
+                    Label("重新启动视频", systemImage: "arrow.clockwise")
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.bordered)

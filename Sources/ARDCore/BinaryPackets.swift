@@ -29,6 +29,13 @@ public struct VideoPacket: Sendable, Equatable {
     public let parameterSets: [Data]
     public let naluData: Data
 
+    /// 仅验证启动解码的必要数据。P 帧和缺少参数集的关键帧都不能结束首帧等待。
+    public var hasKeyFrameData: Bool {
+        isKeyFrame && !naluData.isEmpty && encodedWidth > 0 && encodedHeight > 0
+            && parameterSets.count >= (codec == .hevc ? 3 : 2)
+            && parameterSets.allSatisfy { !$0.isEmpty }
+    }
+
     public init(
         codec: VideoCodecKind,
         isKeyFrame: Bool,

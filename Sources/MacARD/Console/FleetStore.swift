@@ -3,11 +3,18 @@ import Combine
 import Foundation
 import Network
 
+private extension SystemTelemetry {
+    var blocksVideoRecovery: Bool {
+        !screenRecordingGranted || videoStartupStatus?.failed == true
+    }
+}
+
 /// 高频实时视频流指标（1Hz 刷新）：独立于 RemotePeerSession 订阅，避免每秒触发远控窗口 Toolbar 与弹出菜单重建关闭
 public final class VideoLiveMetrics: ObservableObject, @unchecked Sendable {
     @Published public fileprivate(set) var videoRates: VideoReceptionStats.Rates = .zero
     @Published public fileprivate(set) var videoUsesUDP: Bool = false
     @Published public fileprivate(set) var videoFormat: VideoReceptionStats.Format?
+    @Published public fileprivate(set) var firstFrameTimedOut = false
     @Published public fileprivate(set) var pingRTTMs: Int = 0
 
     public init() {}
@@ -40,6 +47,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     public var videoRates: VideoReceptionStats.Rates { liveMetrics.videoRates }
     public var videoUsesUDP: Bool { liveMetrics.videoUsesUDP }
     public var videoFormat: VideoReceptionStats.Format? { liveMetrics.videoFormat }
+    var waitingForRemoteFrame: Bool {
+        videoFormat == nil || (remoteWindowSubscribed && !usesAdaptiveViewport && videoFormat?.looksLikeWallPreview == true)
+    }
     public var pingRTTMs: Int { liveMetrics.pingRTTMs }
     @Published public private(set) var statusBannerMessage: String?
     @Published public private(set) var fileTransferProgress: Double?
@@ -93,12 +103,18 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var udpReceiver: UDPVideoReceiver?
     private var videoChallenge: String?
     private var authenticated = false
+    private var videoSubscriptionOnQueue: UInt64?
+    private var requiresRemoteFrameOnQueue = false
+    private var recordingDeniedOnQueue = false
+    private var receivedVideoOnQueue = false
+    private var videoRecoveryBlockedOnQueue = false
     private var receivingUDP = false
     private var clipboardSubId: UUID?
 
     // 订阅状态合并：屏幕墙预览 vs 独立高清远控窗
     private var wallPreviewSubscribed = false
     private var remoteWindowSubscribed = false
+    private var videoSubscription: UInt64 = 0
     private var hasAppliedPreferredResolution = false
     private var userInitiatedDisconnect = false
     private var hasAuthenticatedOnce = false
@@ -106,6 +122,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var autoReconnectWorkItem: DispatchWorkItem?
     private var remoteWindowViewportPixels: CGSize = .zero
     private var viewportDebounceWorkItem: DispatchWorkItem?
+    private var firstFrameRecoveryTask: Task<Void, Never>?
     private var previewRecoveryWorkItem: DispatchWorkItem?
     private var previewUpgradeRetries = 0
 
@@ -199,6 +216,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     public func disconnect() {
         userInitiatedDisconnect = true
+        cancelFirstFrameRecovery()
         autoReconnectWorkItem?.cancel()
         autoReconnectWorkItem = nil
         ioQueue.async { [weak self] in
@@ -212,18 +230,59 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         guard subscribed != wallPreviewSubscribed else { return }
         wallPreviewSubscribed = subscribed
         if !remoteWindowSubscribed {
+            resetVideoSubscription()
             syncStreamConfig()
         }
     }
 
     public func setRemoteWindowActive(_ active: Bool) {
-        if active && !remoteWindowSubscribed { hasAppliedPreferredResolution = false }
-        remoteWindowSubscribed = active
+        if active != remoteWindowSubscribed {
+            remoteWindowSubscribed = active
+            resetVideoSubscription()
+            if active { hasAppliedPreferredResolution = false }
+        }
         viewportDebounceWorkItem?.cancel()
         updateClipboardBinding(remoteWindowActive: active)
         syncStreamConfig(forceKeyFrame: active)
+        monitorFirstFrame()
         monitorPreviewUpgrade(reset: true)
         if active { applyPreferredResolutionIfNeeded() }
+    }
+
+    /// 同一条 TCP 连接可以多次从待机或屏幕墙切入远控。首帧与缓存属于当前订阅。
+    private func resetVideoSubscription() {
+        videoSubscription &+= 1
+        let subscription = remoteWindowSubscribed || wallPreviewSubscribed ? videoSubscription : nil
+        let requiresRemote = remoteWindowSubscribed && !usesAdaptiveViewport
+        clearVideoMetrics()
+        // 在新订阅发包前重置接收门控和格式去重，确保同尺寸的新 IDR 也会发布。
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.videoSubscriptionOnQueue = subscription
+            self.requiresRemoteFrameOnQueue = requiresRemote
+            self.resetVideoReceptionOnQueue()
+        }
+    }
+
+    private func clearVideoMetrics() {
+        cancelFirstFrameRecovery()
+        liveMetrics.videoFormat = nil
+        liveMetrics.videoRates = .zero
+        liveMetrics.videoUsesUDP = false
+    }
+
+    private func resetVideoReceptionOnQueue() {
+        receivedVideoOnQueue = false
+        receivingUDP = false
+        videoStats = VideoReceptionStats()
+        videoFeed.clearCache()
+    }
+
+    private func updateRecoveryOnQueue(_ info: SystemTelemetry?) {
+        videoRecoveryBlockedOnQueue = info?.blocksVideoRecovery == true
+        let denied = info?.screenRecordingGranted == false
+        if denied && !recordingDeniedOnQueue { resetVideoReceptionOnQueue() }
+        recordingDeniedOnQueue = denied
     }
 
     public func selectDisplay(_ displayID: UInt32?) {
@@ -236,7 +295,12 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     private func updateDisplays(_ info: SystemTelemetry) {
         let prevVirtualID = telemetry?.virtualDisplayID
+        if !info.screenRecordingGranted && telemetry?.screenRecordingGranted != false {
+            clearVideoMetrics()
+        }
         telemetry = info
+        monitorFirstFrame()
+        monitorPreviewUpgrade()
         // 当远程主机刚挂载出新的虚拟显示屏时，重置默认分辨率应用标记以便按需应用在虚拟屏上
         if info.virtualDisplayID != nil && info.virtualDisplayID != prevVirtualID {
             hasAppliedPreferredResolution = false
@@ -257,9 +321,14 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         }
         guard newVideo != videoSettings else { return }
         let codecChanged = newVideo.preferHEVC != videoSettings.preferHEVC
+        let viewportModeChanged = newVideo.adaptiveResolution != videoSettings.adaptiveResolution
         videoSettings = newVideo
         guard remoteWindowSubscribed || (wallPreviewSubscribed && codecChanged) else { return }
         viewportDebounceWorkItem?.cancel()
+        if remoteWindowSubscribed && viewportModeChanged {
+            resetVideoSubscription()
+            monitorFirstFrame()
+        }
         syncStreamConfig(forceKeyFrame: true)
         monitorPreviewUpgrade(reset: true)
     }
@@ -313,11 +382,16 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         sendControl(.requestKeyFrame)
     }
 
-    /// 立即重同步视频流配置并请求全量 IDR 关键帧（用于被控端刚授权录屏后或等待视频兜底手动刷新）
+    /// 已出流时只补关键帧。无首帧时由用户明确请求重启，旧版仍可按原档位重新订阅。
     public func refreshVideoStream() {
-        guard state.isConnected else { return }
-        syncStreamConfig(forceKeyFrame: true)
-        requestKeyFrame()
+        guard state.isConnected, remoteWindowSubscribed else { return }
+        if waitingForRemoteFrame || telemetry?.blocksVideoRecovery == true {
+            cancelFirstFrameRecovery()
+            syncStreamConfig(forceKeyFrame: true, restartVideo: true)
+            monitorFirstFrame()
+        } else {
+            requestKeyFrame()
+        }
     }
 
     /// 通过已鉴权的控制通道唤醒远程物理屏并直接在远程主机打开对应的「隐私与安全性」授权面板
@@ -614,8 +688,41 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     // MARK: - Private Networking
 
+    private var canRecoverVideo: Bool {
+        state.isConnected && remoteWindowSubscribed && !userInitiatedDisconnect
+            && telemetry?.blocksVideoRecovery != true
+    }
+
+    private func cancelFirstFrameRecovery() {
+        firstFrameRecoveryTask?.cancel()
+        firstFrameRecoveryTask = nil
+        if liveMetrics.firstFrameTimedOut { liveMetrics.firstFrameTimedOut = false }
+    }
+
+    /// 订阅和鉴权可能以任意顺序发生。主线程只启动一个等待任务，周期遥测不会重置重试次数。
+    private func monitorFirstFrame() {
+        guard canRecoverVideo, videoFormat == nil else {
+            cancelFirstFrameRecovery()
+            return
+        }
+        guard firstFrameRecoveryTask == nil else { return }
+        firstFrameRecoveryTask = Task { @MainActor [weak self] in
+            // 第 2、5 秒以当前设置补发订阅。第 10 秒提示超时，保留任务标记至状态改变。
+            do {
+                for delay in [2, 3] {
+                    try await Task.sleep(for: .seconds(delay))
+                    guard let self, !Task.isCancelled, self.canRecoverVideo, self.videoFormat == nil else { return }
+                    self.syncStreamConfig(forceKeyFrame: true, firstFrameOnly: true)
+                }
+                try await Task.sleep(for: .seconds(5))
+            } catch { return }
+            guard let self, !Task.isCancelled, self.canRecoverVideo, self.videoFormat == nil else { return }
+            self.liveMetrics.firstFrameTimedOut = true
+        }
+    }
+
     private var needsPreviewUpgrade: Bool {
-        state.isConnected && remoteWindowSubscribed && !usesAdaptiveViewport
+        canRecoverVideo && !usesAdaptiveViewport
             && videoSettings.tier.maxLongEdgePixels > StreamQualityTier.wallPreview.maxLongEdgePixels
             && videoFormat?.looksLikeWallPreview == true
     }
@@ -644,7 +751,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
     }
 
-    private func syncStreamConfig(forceKeyFrame: Bool = false) {
+    private func syncStreamConfig(forceKeyFrame: Bool = false, restartVideo: Bool? = nil, firstFrameOnly: Bool = false) {
         guard state.isConnected else { return }
 
         let req: StreamConfigRequest
@@ -657,7 +764,8 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                 viewportPixelWidth: vpW,
                 viewportPixelHeight: vpH,
                 preferHEVC: videoSettings.preferHEVC,
-                forceKeyFrame: forceKeyFrame
+                forceKeyFrame: forceKeyFrame,
+                restartVideo: restartVideo
             )
         } else if wallPreviewSubscribed {
             req = StreamConfigRequest(
@@ -672,7 +780,17 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             req = StreamConfigRequest(tier: .idle)
         }
 
-        sendControl(.streamConfig(req))
+        if firstFrameOnly {
+            // 首帧或启动失败消息可能已到达接收队列，但主线程还没更新。已取消的旧任务也不能跨连接发包。
+            let task = firstFrameRecoveryTask
+            ioQueue.async { [weak self] in
+                guard let self, self.authenticated, !self.receivedVideoOnQueue,
+                      !self.videoRecoveryBlockedOnQueue, task?.isCancelled == false else { return }
+                self.sendControlOnQueue(.streamConfig(req))
+            }
+        } else {
+            sendControl(.streamConfig(req))
+        }
     }
 
     public func pushClipboardNow() {
@@ -786,20 +904,29 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     // 两条媒体路径共用原有解码、统计和预览升档逻辑。只在收到完整视频时标记 UDP。
     private func receiveVideo(_ packet: VideoPacket, bytes: Int, viaUDP: Bool) {
+        guard let subscription = videoSubscriptionOnQueue, !recordingDeniedOnQueue,
+              receivedVideoOnQueue || packet.hasKeyFrameData else { return }
+        // 屏幕墙仍可收到缩略图，正式远控帧必须重新从完整 IDR 开始。
+        receivedVideoOnQueue = !requiresRemoteFrameOnQueue || !packet.looksLikeWallPreview
         setVideoPath(udp: viaUDP)
         videoFeed.broadcast(packet)
         if let format = videoStats.record(packet, payloadBytes: bytes) {
             DispatchQueue.main.async {
+                guard self.videoSubscription == subscription else { return }
                 self.liveMetrics.videoFormat = format
+                self.cancelFirstFrameRecovery()
                 self.monitorPreviewUpgrade()
             }
         }
     }
 
     private func setVideoPath(udp: Bool) {
-        guard receivingUDP != udp else { return }
+        guard receivingUDP != udp, let subscription = videoSubscriptionOnQueue else { return }
         receivingUDP = udp
-        DispatchQueue.main.async { [weak self] in self?.liveMetrics.videoUsesUDP = udp }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.videoSubscription == subscription else { return }
+            self.liveMetrics.videoUsesUDP = udp
+        }
     }
 
     private func handleVideoTransport(_ message: VideoTransportMessage, passcode: String) {
@@ -868,6 +995,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             guard !authenticated else { return }
             if accepted {
                 authenticated = true
+                updateRecoveryOnQueue(initialTelemetry)
                 startBandwidthAndPingTimerOnQueue()
                 sendControlOnQueue(.videoTransport(.request(version: VideoTransportMessage.version)))
                 DispatchQueue.main.async {
@@ -881,6 +1009,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                         self.selectedDisplayID = nil
                     }
                     self.syncStreamConfig(forceKeyFrame: true)
+                    self.monitorFirstFrame()
                     self.applyPreferredResolutionIfNeeded()
                 }
             } else {
@@ -904,12 +1033,14 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             }
 
         case let .telemetryUpdate(t):
+            updateRecoveryOnQueue(t)
             DispatchQueue.main.async {
                 self.updateDisplays(t)
                 self.applyPreferredResolutionIfNeeded()
             }
 
         case let .displayModeResult(_, message, updatedTelemetry):
+            if let updatedTelemetry { updateRecoveryOnQueue(updatedTelemetry) }
             DispatchQueue.main.async {
                 if let updatedTelemetry {
                     self.updateDisplays(updatedTelemetry)
@@ -956,8 +1087,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             self.sendControlOnQueue(.ping(timestampMs: nowMs))
 
-            if let rates {
+            if let rates, let subscription = self.videoSubscriptionOnQueue {
                 DispatchQueue.main.async {
+                    guard self.videoSubscription == subscription else { return }
                     if self.liveMetrics.videoRates != rates { self.liveMetrics.videoRates = rates }
                 }
             }
@@ -982,10 +1114,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         videoChallenge = nil
         udpReceiver?.stop()
         udpReceiver = nil
-        setVideoPath(udp: false)
         pingTimer?.cancel()
         pingTimer = nil
-        videoStats = VideoReceptionStats()
+        resetVideoReceptionOnQueue()
 
         let pendingShells = pendingShellCallbacks
         pendingShellCallbacks.removeAll()
@@ -1001,13 +1132,11 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
         connection?.cancel()
         connection = nil
-        videoFeed.clearCache()
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.updateClipboardBinding(remoteWindowActive: false)
-            self.liveMetrics.videoRates = .zero
-            self.liveMetrics.videoFormat = nil
+            self.clearVideoMetrics()
             self.liveMetrics.pingRTTMs = 0
             self.viewportDebounceWorkItem?.cancel()
             self.monitorPreviewUpgrade(reset: true)

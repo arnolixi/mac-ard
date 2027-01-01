@@ -33,7 +33,10 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private let capturer = AdaptiveScreenCapturer()
     private let inputInjector = InputInjector()
     private var activeCaptureDisplayID: UInt32?
-    private var isAutoSwitchingVirtualDisplay = false
+    private var displayTransitionID: UUID?
+    private var isSwitchingDisplay: Bool { displayTransitionID != nil }
+    private var videoStartupStatus: VideoStartupStatus?
+    private var restoringDisplays = false
     private var privacyShieldVirtualActive = false
     private var manualPhysicalDisplayOverride = false
     private var activeVideoTier: StreamQualityTier = .idle
@@ -43,6 +46,17 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private var canEncodeVideoFrame = false
 
     private init() {
+        capturer.onStartupStatus = { [weak self] status in
+            self?.serverQueue.async { [weak self] in
+                guard let self, self.activeVideoTier != .idle, !self.isSwitchingDisplay else { return }
+                if let status, status.failed {
+                    self.failVideoStartup(status)
+                } else {
+                    // 进度由周期遥测带回，避免为每个快速阶段重新枚举显示模式。
+                    self.videoStartupStatus = status
+                }
+            }
+        }
         capturer.onVideoPacket = { [weak self] packet in
             self?.broadcastVideoPacket(packet)
         }
@@ -64,30 +78,66 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 被控机主人在物理键盘按下 ⌃⌥⌘U 紧急解锁时，切换回物理显示器并释放虚拟屏
+    private func pauseVideoOnQueue() {
+        activeVideoTier = .idle
+        activeCaptureDisplayID = nil
+        for client in clients.values {
+            client.needsKeyFrame = true
+            client.hasSentKeyFrame = false
+            client.deferredKeyFrame = false
+        }
+        refreshGlobalBackpressureOnQueue()
+        capturer.stopCapture()
+        inputInjector.resetAllInputState()
+    }
+
+    /// 挂载和卸载在同一拓扑队列执行。即使尚未发布虚拟屏 ID，退订也必须排队恢复。
+    private func restoreLocalDisplaysOnQueue() {
+        guard !restoringDisplays else { return }
+        let transition = UUID()
+        displayTransitionID = transition
+        restoringDisplays = true
+        privacyShieldVirtualActive = false
+        VirtualDisplayAndPowerManager.shared.preventDisplayIdleSleep(false)
+        VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync { [weak self] in
+            CurtainOverlayController.shared.setActive(false)
+            self?.serverQueue.async { [weak self] in
+                guard let self, self.displayTransitionID == transition else { return }
+                self.displayTransitionID = nil
+                self.restoringDisplays = false
+                guard self.clients.values.contains(where: { $0.isAuthenticated && $0.streamRequest.tier != .idle }) else { return }
+                if self.manualPhysicalDisplayOverride && self.videoStartupStatus?.failed != true {
+                    VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
+                }
+                self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                self.reconcileCaptureStreamOnQueue(forceKeyFrame: true)
+            }
+        }
+    }
+
+    /// 恢复被控机本地操作，但不自动改抓物理桌面。
+    private func failVideoStartup(_ status: VideoStartupStatus) {
+        videoStartupStatus = status
+        pauseVideoOnQueue()
+        broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
+        if privacyShieldVirtualActive || VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
+            restoreLocalDisplaysOnQueue()
+        }
+    }
+
     private func handleLocalEmergencyPhysicalUnlock() {
         serverQueue.async { [weak self] in
             guard let self else { return }
             self.manualPhysicalDisplayOverride = true
-            self.privacyShieldVirtualActive = false
-            let hasActiveViewers = self.clients.values.contains(where: { $0.isAuthenticated && $0.streamRequest.tier != .idle })
-            VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync { [weak self] in
-                self?.serverQueue.async {
-                    guard let self else { return }
-                    if hasActiveViewers {
-                        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
-                    }
-                    self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
-                    self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
-                }
-            }
+            self.pauseVideoOnQueue()
+            self.restoreLocalDisplaysOnQueue()
         }
     }
 
     /// 当检测到远程物理屏幕关闭电源、合盖或休眠无帧时，不主动点亮物理屏幕，异步挂载原生 2K HiDPI 虚拟显示屏接管主桌面
     private func handlePhysicalDisplayUnavailable() {
         serverQueue.async { [weak self] in
-            guard let self, !self.isAutoSwitchingVirtualDisplay else { return }
+            guard let self, !self.isSwitchingDisplay, self.activeVideoTier != .idle else { return }
             guard CGPreflightScreenCaptureAccess() else { return }
             guard !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive else { return }
             let hasInteractiveViewers = self.clients.values.contains {
@@ -107,44 +157,38 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     /// 在专用虚拟屏队列异步挂载独占 2K HiDPI 虚拟主屏并离线所有物理显示器，随后激活外部物理键鼠禁控，0ms 阻塞 serverQueue
     private func activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: Bool, resetClientDisplaySelection: Bool) {
         guard CGPreflightScreenCaptureAccess() else { return }
-        guard !isAutoSwitchingVirtualDisplay, !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive else { return }
-        isAutoSwitchingVirtualDisplay = true
-        if applyPrivacyShield {
-            privacyShieldVirtualActive = true
-        }
-        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
-        // 在卸载物理屏之前先立即停止旧的物理屏（如 800×450 屏幕墙预览）采集流，杜绝泄漏模糊预览帧及 replayd 停流超时
-        capturer.stopCapture()
+        guard !isSwitchingDisplay, !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive else { return }
+        let activationID = UUID()
+        displayTransitionID = activationID
+        videoStartupStatus = VideoStartupStatus("正在等待远端虚拟屏上线")
+        pauseVideoOnQueue()
+        privacyShieldVirtualActive = applyPrivacyShield
+        VirtualDisplayAndPowerManager.shared.preventDisplayIdleSleep(false)
 
-        VirtualDisplayAndPowerManager.shared.enableVirtualDisplayAsync(role: .primaryTakeover) { [weak self] ok, vID, _ in
+        VirtualDisplayAndPowerManager.shared.enableVirtualDisplayAsync(role: .primaryTakeover) { [weak self] ok, vID, message in
             self?.serverQueue.async {
-                guard let self else { return }
-                self.isAutoSwitchingVirtualDisplay = false
+                guard let self, self.displayTransitionID == activationID else { return }
+                self.displayTransitionID = nil
                 let stillHasViewers = self.clients.values.contains { $0.isAuthenticated && $0.streamRequest.tier != .idle }
-                guard stillHasViewers else {
-                    VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync {
-                        CurtainOverlayController.shared.setActive(false)
-                    }
+                guard stillHasViewers, CGPreflightScreenCaptureAccess() else {
+                    self.reconcileCaptureStreamOnQueue(forceKeyFrame: false)
                     return
                 }
-                if ok && vID != 0 {
-                    self.activeCaptureDisplayID = vID
-                    if applyPrivacyShield {
-                        // 物理屏已离线隐藏，立即挂载外部物理键鼠禁控（若有未能离线化的兜底物理屏则同步熄灭其背光）
-                        CurtainOverlayController.shared.setActive(true, stealthPureBlack: true)
-                    }
-                    // 物理屏离线后系统仅剩唯一的虚拟显示器，清理所有客户端旧的物理屏 displayID 绑定
-                    for client in self.clients.values where client.isAuthenticated {
-                        if resetClientDisplaySelection || (client.streamRequest.displayID != nil && client.streamRequest.displayID != vID) {
-                            client.streamRequest = StreamConfigRequest(
-                                tier: client.streamRequest.tier,
-                                displayID: nil,
-                                viewportPixelWidth: client.streamRequest.viewportPixelWidth,
-                                viewportPixelHeight: client.streamRequest.viewportPixelHeight,
-                                preferHEVC: client.streamRequest.preferHEVC,
-                                forceKeyFrame: true
-                            )
-                        }
+                // 拓扑队列已限时等待 WindowServer。失败后不能立即再次进入自动挂载。
+                guard ok, vID != 0 else {
+                    self.failVideoStartup(VideoStartupStatus(message, failed: true))
+                    return
+                }
+                self.videoStartupStatus = VideoStartupStatus("远端虚拟屏已上线，正在启动采集")
+                for client in self.clients.values where client.isAuthenticated {
+                    let request = client.streamRequest
+                    if resetClientDisplaySelection || (request.displayID != nil && request.displayID != vID) {
+                        client.streamRequest = StreamConfigRequest(
+                            tier: request.tier, displayID: nil,
+                            viewportPixelWidth: request.viewportPixelWidth,
+                            viewportPixelHeight: request.viewportPixelHeight,
+                            preferHEVC: request.preferHEVC, forceKeyFrame: true
+                        )
                     }
                 }
                 self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
@@ -296,6 +340,9 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
         clients.removeAll()
         activeCaptureDisplayID = nil
+        displayTransitionID = nil
+        restoringDisplays = false
+        videoStartupStatus = nil
         privacyShieldVirtualActive = false
         manualPhysicalDisplayOverride = false
         didPromptScreenCaptureThisSession = false
@@ -355,7 +402,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             handleControlEnvelopeOnQueue(client: client, envelope: envelope)
 
         case .input:
-            guard client.isAuthenticated else { return }
+            guard client.isAuthenticated, client.streamRequest.tier != .idle, client.streamRequest.tier != .wallPreview,
+                  activeVideoTier != .idle, client.hasSentKeyFrame else { return }
             // 本机回环连接如果客户端明确发送了输入，也正常响应（防死锁开关在控制端 UI 层默认保护）
             guard let packet = InputPacket.deserialize(frame.payload) else { return }
             inputInjector.inject(packet, targetDisplayID: client.streamRequest.displayID ?? activeCaptureDisplayID)
@@ -418,20 +466,33 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         case let .streamConfig(req):
             guard client.isAuthenticated else { return }
+            let previous = client.streamRequest
             client.streamRequest = req
             if req.tier == .idle {
+                client.hasSentKeyFrame = false
+                client.deferredKeyFrame = false
                 client.udp?.fallback()
             } else {
                 offerUDPIfNeeded(to: client)
             }
             client.needsKeyFrame = true
-            reconcileCaptureStreamOnQueue(forceKeyFrame: req.forceKeyFrame || req.tier != .idle)
+            let restart = req.restartVideo == true && req.tier != .idle
+            if restart || previous.tier != req.tier || previous.displayID != req.displayID {
+                client.hasSentKeyFrame = false
+            }
+            // 周期补发、退订、过时的模式回调都不能撤销明确的终态。
+            let newViewer = previous.tier == .idle || previous.tier == .wallPreview
+            if videoStartupStatus?.failed == true, req.tier != .idle, req.tier != .wallPreview,
+               restart || newViewer || previous.tier != req.tier || previous.preferHEVC != req.preferHEVC {
+                videoStartupStatus = nil
+            }
+            reconcileCaptureStreamOnQueue(forceKeyFrame: req.forceKeyFrame || req.tier != .idle,
+                                          forceRestart: restart)
 
         case .requestKeyFrame:
             guard client.isAuthenticated else { return }
             if !CGPreflightScreenCaptureAccess() {
-                lastObservedScreenRecordingGranted = false
-                client.sendControl(.telemetryUpdate(currentTelemetrySnapshotOnQueue()))
+                reconcileCaptureStreamOnQueue(forceKeyFrame: false)
                 return
             }
             if !lastObservedScreenRecordingGranted {
@@ -440,18 +501,16 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                 reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
                 return
             }
-            let alreadyStreamingKeyFrame = client.inFlightVideoFrames > 0 || (client.udp?.inFlightFrames ?? 0) > 0
+            guard client.streamRequest.tier != .idle, activeVideoTier != .idle else { return }
             client.needsKeyFrame = true
-            // 若当前已有视频帧正在向该客户端传输中，不再重复塞入全量关键帧，杜绝窄带/跨网下 500ms 关键帧雪崩积压
-            guard !alreadyStreamingKeyFrame, !isAutoSwitchingVirtualDisplay else { return }
-            capturer.requestKeyFrame()
+            // 在途帧可能全是 P 帧。合并刷新请求，等最后一个 TCP 发送或 UDP ACK 后补一次。
+            client.deferredKeyFrame = true
+            refreshGlobalBackpressureOnQueue()
 
         case let .setDisplayMode(req):
             guard client.isAuthenticated else { return }
             // 正在切换至独占虚拟屏或已离线隐藏物理屏期间，忽略针对已离线旧物理屏 ID 的过时分辨率指令
-            if isAutoSwitchingVirtualDisplay {
-                return
-            }
+            guard !isSwitchingDisplay, videoStartupStatus?.failed != true else { return }
             if let vID = VirtualDisplayAndPowerManager.shared.virtualDisplayID, req.displayID != vID {
                 return
             }
@@ -459,9 +518,11 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             let telemetry = currentTelemetrySnapshotOnQueue()
             client.sendControl(.displayModeResult(success: ok, message: msg, telemetry: telemetry))
             broadcastTelemetryOnQueue(telemetry)
-            // 显示器切换 HiDPI 分辨率后自动刷新抓屏尺寸
-            serverQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+            guard ok else { return }
+            serverQueue.asyncAfter(deadline: .now() + 0.25) { [weak self, weak client] in
+                guard let self, let client, self.clients[client.id] === client, self.activeVideoTier != .idle,
+                      self.activeCaptureDisplayID == nil || self.activeCaptureDisplayID == req.displayID else { return }
+                self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
             }
 
         case let .clipboardSync(clipMsg):
@@ -515,15 +576,21 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             }
 
             let previousVirtualID = VirtualDisplayAndPowerManager.shared.virtualDisplayID
-            if req.action == .disableVirtualDisplay || req.action == .wakeDisplay {
-                manualPhysicalDisplayOverride = true
-                privacyShieldVirtualActive = false
-            } else if req.action == .sleepDisplay || req.action == .enableVirtualDisplayMain || req.action == .enableVirtualDisplayExtended {
-                manualPhysicalDisplayOverride = false
-                privacyShieldVirtualActive = true
+            let switchToPhysical = req.action == .disableVirtualDisplay || req.action == .wakeDisplay
+            let switchToVirtual = req.action == .sleepDisplay || req.action == .enableVirtualDisplayMain || req.action == .enableVirtualDisplayExtended
+            let transition = (switchToVirtual || switchToPhysical) ? UUID() : nil
+            if let transition {
+                guard !isSwitchingDisplay else {
+                    client.sendControl(.adminActionResult(success: false, message: "正在切换远程显示器，请稍后重试"))
+                    return
+                }
+                displayTransitionID = transition
+                manualPhysicalDisplayOverride = switchToPhysical
+                privacyShieldVirtualActive = switchToVirtual
+                videoStartupStatus = VideoStartupStatus("正在切换远端显示器")
+                pauseVideoOnQueue()
             }
-            // 在后台线程执行可能涉及虚拟显示器注册等待的管控指令，避免阻塞 serverQueue
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let perform: @Sendable () -> Void = { [weak self] in
                 let (ok, msg) = SystemMetricsAndShellService.shared.performAdminAction(req) { [weak self] enabled, text, stealthBlack in
                     CurtainOverlayController.shared.setActive(enabled, message: text, stealthPureBlack: stealthBlack)
                     self?.serverQueue.asyncAfter(deadline: .now() + 0.12) {
@@ -533,43 +600,34 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                 }
                 self?.serverQueue.async { [weak self] in
                     guard let self else { return }
-                    self.clients[clientId]?.sendControl(.adminActionResult(success: ok, message: msg))
-                    switch req.action {
-                    case .enableVirtualDisplayMain, .enableVirtualDisplayExtended, .disableVirtualDisplay, .wakeDisplay, .sleepDisplay:
-                        if req.action == .enableVirtualDisplayMain || req.action == .enableVirtualDisplayExtended || req.action == .sleepDisplay {
-                            for session in self.clients.values where session.isAuthenticated {
-                                session.streamRequest = StreamConfigRequest(
-                                    tier: session.streamRequest.tier,
-                                    displayID: nil,
-                                    viewportPixelWidth: session.streamRequest.viewportPixelWidth,
-                                    viewportPixelHeight: session.streamRequest.viewportPixelHeight,
-                                    preferHEVC: session.streamRequest.preferHEVC,
-                                    forceKeyFrame: true
-                                )
-                            }
-                        } else if req.action == .disableVirtualDisplay || req.action == .wakeDisplay {
-                            for session in self.clients.values where session.isAuthenticated {
-                                if session.id == clientId || (previousVirtualID != nil && session.streamRequest.displayID == previousVirtualID) {
-                                    session.streamRequest = StreamConfigRequest(
-                                        tier: session.streamRequest.tier,
-                                        displayID: nil,
-                                        viewportPixelWidth: session.streamRequest.viewportPixelWidth,
-                                        viewportPixelHeight: session.streamRequest.viewportPixelHeight,
-                                        preferHEVC: session.streamRequest.preferHEVC,
-                                        forceKeyFrame: true
-                                    )
-                                }
-                            }
-                        }
-                        self.serverQueue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                            guard let self else { return }
-                            self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
-                            self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
-                        }
-                    default:
-                        break
+                    if let transition {
+                        guard self.displayTransitionID == transition else { return }
+                        self.displayTransitionID = nil
                     }
+                    self.clients[clientId]?.sendControl(.adminActionResult(success: ok, message: msg))
+                    guard transition != nil else { return }
+                    guard ok else {
+                        self.failVideoStartup(VideoStartupStatus(msg, failed: true))
+                        return
+                    }
+                    for session in self.clients.values where session.isAuthenticated {
+                        let request = session.streamRequest
+                        if switchToVirtual || session.id == clientId || (previousVirtualID != nil && request.displayID == previousVirtualID) {
+                            session.streamRequest = StreamConfigRequest(
+                                tier: request.tier, displayID: nil,
+                                viewportPixelWidth: request.viewportPixelWidth, viewportPixelHeight: request.viewportPixelHeight,
+                                preferHEVC: request.preferHEVC, forceKeyFrame: true
+                            )
+                        }
+                    }
+                    self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                    self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
                 }
+            }
+            if transition != nil {
+                VirtualDisplayAndPowerManager.shared.enqueueDisplayAction(perform)
+            } else {
+                DispatchQueue.global(qos: .userInitiated).async(execute: perform)
             }
 
         case let .fileOffer(offer):
@@ -650,12 +708,6 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                 ClipboardSyncEngine.shared.unsubscribe(token)
                 clipboardToken = nil
             }
-            VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync {
-                if CurtainOverlayController.shared.isActive {
-                    CurtainOverlayController.shared.setActive(false)
-                }
-            }
-            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
         } else {
             ensureTelemetryTimerOnQueue()
             ensureClipboardSubscriptionOnQueue()
@@ -672,27 +724,17 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         let permissionChanged = (hasScreenRecording != lastObservedScreenRecordingGranted)
         lastObservedScreenRecordingGranted = hasScreenRecording
 
-        // 安全防锁死保护：未授予屏幕录制权限时，绝不挂载虚拟屏、绝不离线物理显示器或开启黑屏键鼠禁控，
-        // 保持被控机物理屏幕可见以便弹框授权，并立即通过遥测通知控制端展示诊断引导。
-        if !hasScreenRecording {
-            privacyShieldVirtualActive = false
-            activeCaptureDisplayID = nil
-            activeVideoTier = .idle
-            refreshGlobalBackpressureOnQueue()
-            inputInjector.resetAllInputState()
-            capturer.stopCapture()
-
-            if VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
-                VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync {
-                    if CurtainOverlayController.shared.isActive {
-                        CurtainOverlayController.shared.setActive(false)
-                    }
-                }
-            } else if CurtainOverlayController.shared.isActive {
+        if !hasAnyViewers || !hasScreenRecording {
+            videoStartupStatus = nil
+            if !hasAnyViewers { manualPhysicalDisplayOverride = false }
+            pauseVideoOnQueue()
+            VirtualDisplayAndPowerManager.shared.preventDisplayIdleSleep(false)
+            if isSwitchingDisplay || VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive || privacyShieldVirtualActive {
+                restoreLocalDisplaysOnQueue()
+            } else {
                 CurtainOverlayController.shared.setActive(false)
             }
-            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
-
+            guard !hasScreenRecording else { return }
             if hasInteractiveRemoteViewers && !didPromptScreenCaptureThisSession {
                 didPromptScreenCaptureThisSession = true
                 PermissionsManager.shared.requestScreenCaptureAccessOncePerProcess()
@@ -703,6 +745,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             return
         }
 
+        guard !isSwitchingDisplay, videoStartupStatus?.failed != true else { return }
         if permissionChanged {
             didPromptScreenCaptureThisSession = false
             broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
@@ -714,11 +757,11 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             if usePrivacyVirtual {
                 // 使用虚拟显示器期间：物理显示器全程保持硬件黑屏休眠并锁定外部物理键鼠操作
                 privacyShieldVirtualActive = true
-                VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
                 if !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
                     activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: true, resetClientDisplaySelection: false)
                     return
                 }
+                VirtualDisplayAndPowerManager.shared.preventDisplayIdleSleep(true)
                 // 虚拟屏已就绪后再确保物理屏背光归零与外部输入锁定生效
                 CurtainOverlayController.shared.setActive(true, stealthPureBlack: true)
             } else {
@@ -728,20 +771,13 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                     return
                 }
             }
-        } else if hasAnyViewers {
+        } else {
             // 仅有主控台「屏幕墙」低帧率被动预览：异步恢复已离线隐藏的物理屏并解除外部键鼠禁控，仅在无头/合盖时保留虚拟屏兜底
             manualPhysicalDisplayOverride = false
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
             if privacyShieldVirtualActive {
-                privacyShieldVirtualActive = false
-                VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync { [weak self] in
-                    CurtainOverlayController.shared.setActive(false)
-                    self?.serverQueue.async {
-                        guard let self else { return }
-                        self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
-                        self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
-                    }
-                }
+                pauseVideoOnQueue()
+                restoreLocalDisplaysOnQueue()
                 return
             }
             if CurtainOverlayController.shared.isActive {
@@ -751,23 +787,6 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                 activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: false, resetClientDisplaySelection: true)
                 return
             }
-        } else {
-            privacyShieldVirtualActive = false
-            manualPhysicalDisplayOverride = false
-            if VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
-                VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync {
-                    if CurtainOverlayController.shared.isActive {
-                        CurtainOverlayController.shared.setActive(false)
-                    }
-                }
-            } else if CurtainOverlayController.shared.isActive {
-                CurtainOverlayController.shared.setActive(false)
-            }
-            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
-        }
-
-        if isAutoSwitchingVirtualDisplay && hasAnyViewers {
-            return
         }
 
         let merged = StreamConfigRequest.merged(
@@ -791,7 +810,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         // 零冗余一步直封为 WireFrame，省去 2 次整帧大内存分配与拷贝
         let frameData = packet.encodeDirectlyAsWireFrame()
         serverQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.activeVideoTier != .idle else { return }
             var someoneNeedsInitialKeyFrame = false
             for client in self.clients.values where client.isAuthenticated && client.streamRequest.tier != .idle {
                 let sent = client.sendVideoRawFrame(frameData, isKeyFrame: packet.isKeyFrame, tier: self.activeVideoTier) { [weak self] in
@@ -811,6 +830,16 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private func refreshGlobalBackpressureOnQueue() {
         let byteLimit = activeVideoTier.maxInFlightBytesWatermark
         let frameLimit = activeVideoTier.maxInFlightFramesWatermark
+        if activeVideoTier != .idle {
+            var requestIDR = false
+            for client in clients.values where client.deferredKeyFrame && client.isAuthenticated
+                && client.streamRequest.tier != .idle && client.inFlightVideoFrames == 0
+                && (client.udp?.inFlightFrames ?? 0) == 0 {
+                client.deferredKeyFrame = false
+                requestIDR = true
+            }
+            if requestIDR { capturer.requestKeyFrame() }
+        }
         let canEncode = activeVideoTier != .idle && clients.values.allSatisfy { client in
             guard client.isAuthenticated, client.streamRequest.tier != .idle else { return true }
             let frames = client.inFlightVideoFrames + (client.udp?.inFlightFrames ?? 0)
@@ -860,7 +889,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         let authedCount = clients.values.filter(\.isAuthenticated).count
         return SystemMetricsAndShellService.shared.collectTelemetry(
             curtainActive: CurtainOverlayController.shared.isActive,
-            activeControllers: authedCount
+            activeControllers: authedCount,
+            videoStartupStatus: videoStartupStatus
         )
     }
 
@@ -884,6 +914,8 @@ private final class ClientSession {
     var clientName: String = "未知控制端"
     var streamRequest = StreamConfigRequest(tier: .idle)
     var needsKeyFrame = true
+    var deferredKeyFrame = false
+    var hasSentKeyFrame = false
     var supportsUDP = false
     var udp: UDPVideoPublisher?
     var retryUDPAfter = DispatchTime.now()
@@ -954,6 +986,8 @@ private final class ClientSession {
         }
         if isKeyFrame {
             needsKeyFrame = false
+            deferredKeyFrame = false
+            hasSentKeyFrame = true
         }
 
         if let udp, udp.isActive {

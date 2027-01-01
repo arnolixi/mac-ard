@@ -23,7 +23,10 @@ public extension StreamConfigRequest {
             viewportPixelHeight: unconstrained ? 0 : (viewers.map(\.viewportPixelHeight).max() ?? 0),
             // 高色度交互流按前台主控的解码偏好协商。被动预览不能把 5K 会话改为 H.264。
             preferHEVC: (best.tier.usesChroma444 ? viewers : active).allSatisfy(\.preferHEVC),
-            forceKeyFrame: forceKeyFrame
+            forceKeyFrame: forceKeyFrame,
+            // 单路编码只能采用一种光标策略。屏幕墙不参与交互端能力协商。
+            wantsEmbeddedCursor: best.tier != .wallPreview && viewers.allSatisfy { $0.wantsEmbeddedCursor == true }
+                ? true : nil
         )
     }
 }

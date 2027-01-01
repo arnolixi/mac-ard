@@ -43,6 +43,16 @@ public final class VirtualDisplayAndPowerManager {
     private let cgCallbackQueue = DispatchQueue(label: "com.macard.virtualdisplay.cgcallback")
 
     private let lock = NSLock()
+    private let isolationLock = NSLock()
+    private var isolation = DisplayIsolationCheck()
+    private var privacyObserver: (() -> Void)?
+    private var observingDisplays = false
+
+    var privacyIsolation: DisplayIsolationState { isolationLock.withLock { isolation.state } }
+    var onPrivacyIsolationChanged: (() -> Void)? {
+        get { isolationLock.withLock { privacyObserver } }
+        set { isolationLock.withLock { privacyObserver = newValue } }
+    }
 
     // CoreGraphics CGVirtualDisplay 实例强引用
     private var virtualDisplayObject: AnyObject?
@@ -81,6 +91,125 @@ public final class VirtualDisplayAndPowerManager {
 
     public var currentRole: VirtualDisplayRole {
         lock.withLock { activeRole }
+    }
+
+    // MARK: - Privacy isolation
+
+    // CoreGraphics 可在提交事务的线程内回调。这里只关闭远程访问门控，绝不在回调里读/写显示配置。
+    private static let displayChanged: CGDisplayReconfigurationCallBack = { _, flags, _ in
+        VirtualDisplayAndPowerManager.shared.displayConfigurationChanged(configurationBegan: flags.contains(.beginConfigurationFlag))
+    }
+
+    func observeDisplayChanges() {
+        guard !observingDisplays else { return }
+        observingDisplays = CGDisplayRegisterReconfigurationCallback(Self.displayChanged, nil) == .success
+    }
+
+    func stopObservingDisplayChanges() {
+        interruptPrivacyIsolation()
+        guard observingDisplays else { return }
+        CGDisplayRemoveReconfigurationCallback(Self.displayChanged, nil)
+        observingDisplays = false
+    }
+
+    /// 仅由交互式隐私会话调用。屏幕墙独自使用无头虚拟屏时不主动断开新接入的显示器。
+    func beginPrivacyIsolation() {
+        guard let id = virtualDisplayID,
+              let ticket = isolationLock.withLock({ isolation.begin(id) }) else { return }
+        publishIsolationChange(ticket)
+        scheduleIsolationCheck(ticket)
+    }
+
+    func displayConfigurationChanged(configurationBegan: Bool? = nil, audit: DisplayIsolationCheck.Ticket? = nil) {
+        guard let ticket = isolationLock.withLock({ () -> DisplayIsolationCheck.Ticket? in
+            if let audit, isolation.ticket != audit || isolation.state != .isolated { return nil }
+            return isolation.changed(configurationBegan: configurationBegan)
+        }) else { return }
+        publishIsolationChange(ticket)
+        scheduleIsolationCheck(ticket)
+    }
+
+    func interruptPrivacyIsolation() {
+        isolationLock.withLock { isolation.interrupt() }
+    }
+
+    private func endPrivacyIsolation() {
+        isolationLock.withLock { isolation.end() }
+    }
+
+    private func publishIsolationChange(_ ticket: DisplayIsolationCheck.Ticket) {
+        let state = privacyIsolation
+        if state.blocksRemoteAccess { onPrivacyIsolationChanged?() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isolationLock.withLock({ self.isolation.ticket == ticket && self.isolation.state == state }) else { return }
+            CurtainOverlayController.shared.refreshPrivacyProtection()
+            if state == .isolated { self.onPrivacyIsolationChanged?() }
+        }
+    }
+
+    private func scheduleIsolationCheck(_ ticket: DisplayIsolationCheck.Ticket) {
+        topologyQueue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
+            guard let self, let revision = self.isolationLock.withLock({
+                self.isolation.state == .checking && self.isolation.ticket == ticket ? self.isolation.revision : nil
+            }) else { return }
+            let reading = self.isolationReading(ticket.displayID)
+            let action = self.isolationLock.withLock {
+                self.isolation.observe(reading, for: ticket, revision: revision)
+            }
+            switch action {
+            case .ignored:
+                return
+            case .checkAgain:
+                self.scheduleIsolationCheck(ticket)
+            case .detach(let ids):
+                // 只对稳定出现的非镜像扩展屏尝试一次，保留原虚拟屏 ID、分辨率和恢复记录。
+                guard self.isChecking(ticket) else { return }
+                let ok = self.virtualDisplayID == ticket.displayID &&
+                    self.detachPhysicalDisplays(keepingVirtualID: ticket.displayID,
+                        originalLayout: ids.map(self.snapshotDisplay), verification: (ticket, ids, revision))
+                if ok {
+                    self.scheduleIsolationCheck(ticket)
+                } else if self.isolationLock.withLock({ self.isolation.fail(ticket) }) == .completed {
+                    self.publishIsolationChange(ticket)
+                }
+            case .completed:
+                self.publishIsolationChange(ticket)
+                if self.privacyIsolation == .isolated { self.scheduleIsolationAudit(ticket) }
+            }
+        }
+    }
+
+    private func isChecking(_ ticket: DisplayIsolationCheck.Ticket) -> Bool {
+        isolationLock.withLock { isolation.ticket == ticket && isolation.state == .checking }
+    }
+
+    /// 弥补通知遗漏。稳定期间只读拓扑，不切换显示模式、不重建画面。
+    private func scheduleIsolationAudit(_ ticket: DisplayIsolationCheck.Ticket) {
+        topologyQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.isolationLock.withLock({
+                self.isolation.ticket == ticket && self.isolation.state == .isolated
+            }) else { return }
+            if self.isolationReading(ticket.displayID) == .exclusive {
+                self.scheduleIsolationAudit(ticket)
+            } else {
+                self.displayConfigurationChanged(audit: ticket)
+            }
+        }
+    }
+
+    private func isolationReading(_ id: UInt32) -> DisplayIsolationReading {
+        // 必须检查 online 列表。镜像从屏可能不会出现在 NSScreen.screens 或 active 列表里。
+        var ids = [CGDirectDisplayID](repeating: 0, count: 64)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success,
+              count > 0, count < ids.count else { return .unknown }
+        let online = Set(ids.prefix(Int(count)))
+        guard online.count == count,
+              !online.contains(where: { $0 != id && CGDisplayVendorNumber($0) == Self.virtualVendorID }) else { return .unknown }
+        let mirrored = online.contains {
+            CGDisplayIsInMirrorSet($0) != 0 || CGDisplayMirrorsDisplay($0) != kCGNullDirectDisplay
+        }
+        return DisplayIsolationReading(virtualID: id, online: online, drawable: isDrawable(id), mirrored: mirrored)
     }
 
     /// 启动时重试恢复上次异常退出或未能重新上线的物理屏。
@@ -193,6 +322,7 @@ public final class VirtualDisplayAndPowerManager {
 
     /// 手动切屏也与自动挂载、断线恢复按提交顺序执行。
     func enqueueDisplayAction(_ action: @escaping @Sendable () -> Void) {
+        interruptPrivacyIsolation()
         topologyQueue.async(execute: action)
     }
 
@@ -203,6 +333,7 @@ public final class VirtualDisplayAndPowerManager {
         preferredLogicalHeight: Int = 1440,
         completion: @escaping (Bool, CGDirectDisplayID, String) -> Void
     ) {
+        endPrivacyIsolation()
         topologyQueue.async {
             let result = self.enableVirtualDisplayOnTopologyQueue(
                 role: role,
@@ -219,6 +350,7 @@ public final class VirtualDisplayAndPowerManager {
     }
 
     public func disableVirtualDisplayAsync(reporting completion: @escaping (Bool) -> Void) {
+        endPrivacyIsolation()
         topologyQueue.async {
             completion(self.disableVirtualDisplayOnTopologyQueue())
         }
@@ -231,7 +363,8 @@ public final class VirtualDisplayAndPowerManager {
         preferredLogicalWidth: Int = 2560,
         preferredLogicalHeight: Int = 1440
     ) -> (Bool, CGDirectDisplayID, String) {
-        runOnTopologyQueueSync {
+        endPrivacyIsolation()
+        return runOnTopologyQueueSync {
             enableVirtualDisplayOnTopologyQueue(
                 role: role,
                 preferredLogicalWidth: preferredLogicalWidth,
@@ -243,7 +376,8 @@ public final class VirtualDisplayAndPowerManager {
     /// 同步恢复所有被离线隐藏的物理显示器并卸载虚拟屏（用于应用退出或后台管控动作）
     @discardableResult
     public func disableVirtualDisplay(requirePhysicalDisplay: Bool = false) -> Bool {
-        runOnTopologyQueueSync {
+        endPrivacyIsolation()
+        return runOnTopologyQueueSync {
             disableVirtualDisplayOnTopologyQueue(requirePhysicalDisplay: requirePhysicalDisplay)
         }
     }
@@ -411,7 +545,7 @@ public final class VirtualDisplayAndPowerManager {
             return (false, 0, "物理显示器无法安全离线，已取消独占虚拟屏切换")
         }
         selectBestHiDPIMode(on: id, targetWidth: width, targetHeight: height)
-        guard waitForDrawableDisplay(id), currentOnlinePhysicalDisplayIDs(excludingVirtualID: id)?.isEmpty == true else {
+        guard waitForDrawableDisplay(id), isolationReading(id) == .exclusive else {
             return (false, 0, "切换后虚拟显示屏不可用，已取消独占模式")
         }
 
@@ -596,9 +730,20 @@ public final class VirtualDisplayAndPowerManager {
     }
 
     private func detachPhysicalDisplays(keepingVirtualID virtualID: CGDirectDisplayID,
-                                        originalLayout: [DisplayRecoveryJournal.Layout]) -> Bool {
+                                        originalLayout: [DisplayRecoveryJournal.Layout],
+                                        verification: (ticket: DisplayIsolationCheck.Ticket, ids: Set<UInt32>, revision: UInt64)? = nil) -> Bool {
         guard let onlinePhysical = currentOnlinePhysicalDisplayIDs(excludingVirtualID: virtualID) else { return false }
         guard !onlinePhysical.isEmpty else { return true }
+        func stillAuthorized() -> Bool {
+            guard let verification else { return true }
+            guard Set(onlinePhysical) == verification.ids,
+                  isolationReading(virtualID) == .additional(verification.ids) else { return false }
+            return isolationLock.withLock {
+                isolation.state == .checking && isolation.ticket == verification.ticket &&
+                    isolation.revision == verification.revision
+            }
+        }
+        guard stillAuthorized() else { return false }
         // 不把虚拟桌面镜像给物理屏，无法完成独占切换时由调用方回滚。
         guard let setEnabled = Self.cgsConfigureDisplayEnabled else { return false }
 
@@ -626,7 +771,7 @@ public final class VirtualDisplayAndPowerManager {
             return false
         }
         // 先保存快照，再提交事务，确保提交后异常退出时仍可恢复。
-        guard journal.rememberLayout(snapshot) else {
+        guard journal.rememberLayout(snapshot), stillAuthorized() else {
             CGCancelDisplayConfiguration(cfg)
             return false
         }
@@ -634,6 +779,7 @@ public final class VirtualDisplayAndPowerManager {
         guard CGCompleteDisplayConfiguration(cfg, .forSession) == .success else { return false }
         let deadline = DispatchTime.now() + .seconds(1)
         repeat {
+            if let verification, !isChecking(verification.ticket) { return false }
             if currentOnlinePhysicalDisplayIDs(excludingVirtualID: virtualID)?.isEmpty == true,
                CGDisplayIsActive(virtualID) != 0 {
                 return true

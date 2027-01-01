@@ -126,6 +126,13 @@ private struct NetworkDiagnosticsView: View {
                 pair("编码尺寸", "\(encoded) px", "本机显示", dimensions(snapshot?.viewportPixels))
                 let mode = source.surface.map { $0.scalingMode == .fillScreen ? "铺满" : "等比适应" } ?? "—"
                 pair("显示模式", mode, "像素缩放", scale(format))
+                if let snapshot {
+                    if snapshot.localCursorFallback {
+                        note("远端光标反馈延迟，暂时显示本机指针。")
+                    } else {
+                        note(snapshot.includesCursor ? "光标来源 · 远端系统，随视频显示" : "光标来源 · 本机，当前视频未包含远端光标")
+                    }
+                }
                 pair("送显耗时", ms(rates?.submissionMs), "上屏延迟", ms(rates?.delayMs))
                 if let pixels = snapshot?.viewportPixels,
                    pixels.width > CGFloat(format.encodedWidth) * 1.05 || pixels.height > CGFloat(format.encodedHeight) * 1.05 {
@@ -151,6 +158,12 @@ private struct NetworkDiagnosticsView: View {
     private var networkSection: some View {
         VStack(alignment: .leading, spacing: 7) {
             heading("网络与补片", icon: "network")
+            if let feedback = live.inputFeedback {
+                pair("输入反馈 P50", ms(feedback.medianMs), "P95", ms(feedback.p95Ms))
+                note("近 30 秒内 \(feedback.count) 次抽样，从发送输入到提交远端注入后采集的首个新画面。包含网络和编码，未计物理屏刷新。")
+            } else {
+                note(session.supportsExtendedInput ? "输入反馈 · 等待输入后产生新画面" : "输入反馈 · 远端版本未提供此指标")
+            }
             pair("控制 RTT", live.pingRTTMs > 0 ? "\(live.pingRTTMs) ms" : "—", "UDP RTT", ms(receiver?.udpRTTMs))
             pair("发包排队", ms(sender?.queueMs), "入队到确认", ms(sender?.ackMs))
             pair("排队帧数", count(sender?.queuedFrames), "在途数据", size(sender?.inFlightBytes))

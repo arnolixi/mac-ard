@@ -14,6 +14,7 @@ private extension SystemTelemetry {
 public final class VideoLiveMetrics: ObservableObject, @unchecked Sendable {
     @Published public fileprivate(set) var videoRates: VideoReceptionStats.Rates = .zero
     @Published public fileprivate(set) var videoUsesUDP: Bool = false
+    @Published public fileprivate(set) var inputFeedback: InputFeedbackTracker.Summary?
     @Published public fileprivate(set) var videoReceiverDiagnostics: VideoReceiverDiagnostics?
     @Published public fileprivate(set) var videoFormat: VideoReceptionStats.Format?
     @Published public fileprivate(set) var firstFrameTimedOut = false
@@ -82,6 +83,24 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     @Published public private(set) var selectedDisplayID: UInt32?
     @Published public private(set) var isClipboardSyncEnabled = false
     @Published public private(set) var inputTargetReady = true
+    @Published public private(set) var presentationReady = false
+    @Published public private(set) var inputBusy = false
+    public var supportsExtendedInput: Bool { telemetry?.supportsExtendedInput == true }
+
+    /// 只接受主画布的渲染状态，网络收到关键帧本身不能作为可以点击的依据。
+    func setPresentationReady(_ ready: Bool) {
+        let next = ready && state.isConnected && remoteWindowSubscribed
+        guard presentationReady != next else { return }
+        presentationReady = next
+        if !next { cancelPendingPaste() }
+    }
+
+    func noteFrameSubmitted(timestampUs: UInt64, at instant: DispatchTime) {
+        ioQueue.async { [weak self] in
+            guard let self, self.authenticated, self.extendedInputAvailable, self.videoSubscriptionOnQueue != nil else { return }
+            self.feedback.submitted(timestampUs: timestampUs, at: instant)
+        }
+    }
     private var globalSettingsObserver: AnyCancellable?
 
     public var automaticDisplay: RemoteDisplayDescriptor? {
@@ -106,6 +125,8 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var udpReceiver: UDPVideoReceiver?
     private var previousDiagnostics: VideoReceiverDiagnostics?
     private var shellCancellationAvailable = false
+    private var extendedInputAvailable = false
+    private var feedback = InputFeedbackTracker()
     private var videoChallenge: String?
     private var authenticated = false
     private var videoSubscriptionOnQueue: UInt64?
@@ -282,6 +303,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func clearVideoMetrics() {
+        presentationReady = false
+        inputBusy = false
+        liveMetrics.inputFeedback = nil
         cancelFirstFrameRecovery()
         liveMetrics.videoFormat = nil
         liveMetrics.videoRates = .zero
@@ -290,6 +314,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func resetVideoReceptionOnQueue() {
+        feedback.reset()
         receivedVideoOnQueue = false
         receivingUDP = false
         videoStats = VideoReceptionStats()
@@ -450,6 +475,14 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     public func sendInput(_ packet: InputPacket) {
         guard state.isConnected else { return }
+        if !presentationReady || inputBusy || !inputTargetReady || waitingForRemoteFrame {
+            // 允许已发出的事件配对释放，其余输入在恢复前不排队、不延后重放。
+            switch packet.kind {
+            case .keyUp, .leftMouseUp, .rightMouseUp, .otherMouseUp: break
+            case .flagsChanged where packet.modifiers == 0: break
+            default: return
+            }
+        }
         let command = packet.kind == .keyDown && CGEventFlags(rawValue: packet.modifiers).contains(.maskCommand)
         var snapshot: ClipboardSyncMessage?
         if command && remoteWindowSubscribed && clipboardAvailable {
@@ -509,7 +542,19 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func sendInputOnQueue(_ packet: InputPacket) {
-        let frame = WireFrame(channel: .input, payload: packet.serialize()).encode()
+        var outgoing = packet
+        if extendedInputAvailable {
+            switch packet.kind {
+            case .mouseMove, .leftMouseDrag, .rightMouseDrag, .otherMouseDrag,
+                 .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown:
+                outgoing.feedbackID = feedback.begin(at: .now())
+            default: break
+            }
+        } else if packet.kind == .otherMouseDrag || packet.buttonNumber > 2 {
+            // 旧版将任意 otherMouseDown 解释成中键，不可把侧键当中键发送。
+            return
+        }
+        let frame = WireFrame(channel: .input, payload: outgoing.serialize()).encode()
         connection?.send(content: frame, completion: .contentProcessed { _ in })
     }
 
@@ -788,7 +833,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                 viewportPixelHeight: vpH,
                 preferHEVC: videoSettings.preferHEVC,
                 forceKeyFrame: forceKeyFrame,
-                restartVideo: restartVideo
+                restartVideo: restartVideo,
+                wantsEmbeddedCursor: true,
+                extendedInput: supportsExtendedInput ? true : nil
             )
         } else if wallPreviewSubscribed {
             config = StreamConfigRequest(
@@ -1053,6 +1100,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             if accepted {
                 authenticated = true
                 shellCancellationAvailable = initialTelemetry?.supportsShellCancellation == true
+                extendedInputAvailable = initialTelemetry?.supportsExtendedInput == true
                 usesTransferProtocol = (initialTelemetry?.transferVersion ?? 0) >= 1
                 updateRecoveryOnQueue(initialTelemetry)
                 startBandwidthAndPingTimerOnQueue()
@@ -1108,6 +1156,17 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                 }
                 self.showBanner(message)
             }
+
+        case let .inputBusy(busy):
+            guard extendedInputAvailable else { return }
+            if busy { discardPendingPaste() }
+            DispatchQueue.main.async {
+                self.inputBusy = busy && self.remoteWindowSubscribed
+            }
+
+        case let .inputFeedback(id, timestampUs):
+            guard extendedInputAvailable else { return }
+            feedback.acknowledge(id: id, timestampUs: timestampUs, at: .now())
 
         case let .inputTarget(ready, message):
             guard usesTransferProtocol else { return }
@@ -1169,8 +1228,10 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
             if let rates, let subscription = self.videoSubscriptionOnQueue {
                 let diagnostics = self.udpReceiver?.diagnostics ?? self.previousDiagnostics
+                let feedback = self.feedback.summary(at: .now())
                 DispatchQueue.main.async {
                     guard self.videoSubscription == subscription else { return }
+                    if self.liveMetrics.inputFeedback != feedback { self.liveMetrics.inputFeedback = feedback }
                     if self.liveMetrics.videoReceiverDiagnostics != diagnostics {
                         self.liveMetrics.videoReceiverDiagnostics = diagnostics
                     }
@@ -1197,6 +1258,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         authenticated = false
         previousDiagnostics = nil
         shellCancellationAvailable = false
+        extendedInputAvailable = false
         videoChallenge = nil
         udpReceiver?.stop()
         udpReceiver = nil

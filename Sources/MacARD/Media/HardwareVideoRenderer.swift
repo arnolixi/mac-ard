@@ -14,6 +14,30 @@ public final class HardwareVideoSurfaceView: NSView {
     /// 当发生解码缺关键帧时请求上游补发 IDR
     public var onNeedsKeyFrame: (() -> Void)?
 
+    /// 提交成功、参考链失效和渲染器状态变化时在主线程更新输入门控。
+    var onStreamStateChanged: ((_ valid: Bool, _ includesCursor: Bool) -> Void)?
+    var localCursorFallback = false
+    private var hasValidStream = false
+    private var cursorInStream = false
+    private let progressLock = NSLock()
+    private var latestFrameArrival = 0.0
+    var lastSubmittedArrival: Double { progressLock.withLock { latestFrameArrival } }
+
+    private func publishStreamStateOnQueue(valid: Bool, includesCursor included: Bool, force: Bool = false) {
+        guard force || hasValidStream != valid || cursorInStream != included else { return }
+        hasValidStream = valid
+        cursorInStream = included
+        DispatchQueue.main.async { [weak self] in self?.onStreamStateChanged?(valid, included) }
+    }
+
+    /// 影像在检查与执行之间若已有进展，不得使新参考链失效。
+    func recoverIfStalled(at lastArrival: Double) {
+        decodeQueue.async { [weak self] in
+            guard let self, self.lastSubmittedArrival <= lastArrival else { return }
+            self.requestKeyFrameOnQueue()
+        }
+    }
+
     private var rendererStatusObserver: NSKeyValueObservation?
     // 解码状态只在 decodeQueue 上读写。没有格式描述时，丢弃依赖旧参考帧的 P 帧。
     private let decodeQueue = DispatchQueue(label: "com.macard.video.decoder", qos: .userInteractive)
@@ -66,11 +90,14 @@ public final class HardwareVideoSurfaceView: NSView {
         syncRetinaBackingScale()
 
         // 解码失败可能发生在最后一帧入队之后，静止桌面未必再有下一帧。
-        rendererStatusObserver = videoLayer.sampleBufferRenderer.observe(\.status, options: .new) { [weak self] _, change in
-            guard change.newValue == .failed else { return }
+        rendererStatusObserver = videoLayer.sampleBufferRenderer.observe(\.status, options: .new) { [weak self] _, _ in
             self?.decodeQueue.async { [weak self] in
-                guard let self, self.videoLayer.sampleBufferRenderer.status == .failed else { return }
-                self.requestKeyFrameOnQueue()
+                guard let self else { return }
+                if self.videoLayer.sampleBufferRenderer.status == .failed {
+                    self.requestKeyFrameOnQueue()
+                } else if self.hasValidStream {
+                    self.publishStreamStateOnQueue(valid: true, includesCursor: self.cursorInStream, force: true)
+                }
             }
         }
     }
@@ -163,6 +190,8 @@ public final class HardwareVideoSurfaceView: NSView {
             self.pendingKeyFrameRequest = nil
             self.formatDescription = nil
             self.activeCodec = nil
+            self.publishStreamStateOnQueue(valid: false, includesCursor: false)
+            self.progressLock.withLock { self.latestFrameArrival = 0 }
             self.resetDiagnosticsOnQueue()
             self.videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
@@ -178,6 +207,7 @@ public final class HardwareVideoSurfaceView: NSView {
     }
 
     private func requestKeyFrameOnQueue() {
+        publishStreamStateOnQueue(valid: false, includesCursor: false)
         formatDescription = nil
         guard pendingKeyFrameRequest == nil else { return }
         let request = DispatchWorkItem { [weak self] in
@@ -191,14 +221,16 @@ public final class HardwareVideoSurfaceView: NSView {
     }
 
     /// 送入网络收到的二进制 HEVC/H.264 视频帧，由 GPU 直接零拷贝硬解上屏
-    public func enqueue(_ packet: VideoPacket, measureSubmission: Bool = false) {
+    public func enqueue(_ packet: VideoPacket, measureSubmission: Bool = false,
+                        onSubmitted: ((UInt64, DispatchTime) -> Void)? = nil) {
         let start = measureSubmission ? DispatchTime.now().uptimeNanoseconds : nil
         decodeQueue.async { [weak self] in
-            self?.decodePacketOnQueue(packet, start: start)
+            self?.decodePacketOnQueue(packet, start: start, onSubmitted: onSubmitted)
         }
     }
 
-    private func decodePacketOnQueue(_ packet: VideoPacket, start: UInt64?) {
+    private func decodePacketOnQueue(_ packet: VideoPacket, start: UInt64?,
+                                     onSubmitted: ((UInt64, DispatchTime) -> Void)?) {
         let resolutionChanged = (packet.encodedWidth != activeEncodedWidth)
             || (packet.encodedHeight != activeEncodedHeight)
             || (packet.codec != activeCodec)
@@ -250,9 +282,14 @@ public final class HardwareVideoSurfaceView: NSView {
             activeEncodedHeight = packet.encodedHeight
         }
         renderer.enqueue(sampleBuffer)
+        let submittedAt = DispatchTime.now()
+        guard renderer.status != .failed else { requestKeyFrameOnQueue(); return }
         if let start {
-            submissionNs &+= DispatchTime.now().uptimeNanoseconds - start
+            submissionNs &+= submittedAt.uptimeNanoseconds - start
             submittedFrames += 1
+            // 用进入解码队列的时间判断进度，积压的旧帧不算鼠标移动后的新响应。
+            progressLock.withLock { latestFrameArrival = Double(start) / 1e9 }
+            onSubmitted?(packet.timestampUs, submittedAt)
         }
 
         let logical = CGSize(width: CGFloat(packet.logicalWidth), height: CGFloat(packet.logicalHeight))
@@ -266,6 +303,9 @@ public final class HardwareVideoSurfaceView: NSView {
                 self.remoteLogicalSize = logical
                 self.onRemoteDimensionsChanged?(logical)
             }
+        }
+        if packet.isKeyFrame && start != nil {
+            publishStreamStateOnQueue(valid: true, includesCursor: packet.includesCursor, force: true)
         }
     }
 
@@ -287,11 +327,13 @@ public final class HardwareVideoSurfaceView: NSView {
             metrics = nil
         }
         let pixels = convertToBacking(activeVideoContentRect()).size
+        let fallback = localCursorFallback
         return await withCheckedContinuation { continuation in
             decodeQueue.async {
                 continuation.resume(returning: .init(timestamp: .now(), generation: self.diagnosticsGeneration,
                     submitted: self.submittedFrames, submissionNs: self.submissionNs, chroma: self.chroma,
-                    viewportPixels: pixels, renderer: metrics))
+                    viewportPixels: pixels, renderer: metrics, includesCursor: self.cursorInStream,
+                    localCursorFallback: fallback))
             }
         }
     }

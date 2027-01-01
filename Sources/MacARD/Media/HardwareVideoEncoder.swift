@@ -7,6 +7,8 @@ import VideoToolbox
 /// 实时桌面编码。优先尝试请求的 HEVC 配置，不支持时回退到 Main 或 H.264。
 public final class HardwareVideoEncoder {
     public var onEncodedPacket: ((VideoPacket) -> Void)?
+    /// 原始显示时刻随样本传递，不能使用精修帧调整过的 PTS 推算输入反馈。
+    var onTimedPacket: ((VideoPacket, DispatchTime?) -> Void)?
     var onConfigurationFailure: (() -> Void)?
     var onEncodingFailure: (() -> Void)?
 
@@ -27,10 +29,12 @@ public final class HardwareVideoEncoder {
         let polishMaxQP: Int?
         let sampledAt: DispatchTime?
         let shouldEncode: @Sendable () -> Bool
+        let displayTime: DispatchTime?
+        let claimPolish: (@Sendable () -> Bool)?
 
         var retry: Self {
             Self(buffer: buffer, pts: pts, queuedAt: queuedAt, polishMaxQP: nil,
-                 sampledAt: nil, shouldEncode: { true })
+                 sampledAt: nil, shouldEncode: { true }, displayTime: displayTime, claimPolish: nil)
         }
     }
     private let latest = LatestVideoSample<Sample>()
@@ -86,20 +90,24 @@ public final class HardwareVideoEncoder {
         }
     }
 
-    public func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
+    public func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, displayTime: DispatchTime? = nil,
+                       polishMaxQP: Int? = nil, sampledAt: DispatchTime? = nil,
+                       claimPolish: (@Sendable () -> Bool)? = nil) {
         enqueue(Sample(buffer: pixelBuffer, pts: presentationTime, queuedAt: .now(),
-                       polishMaxQP: nil, sampledAt: nil, shouldEncode: { true }))
+                       polishMaxQP: polishMaxQP, sampledAt: sampledAt, shouldEncode: { true },
+                       displayTime: displayTime, claimPolish: claimPolish))
     }
 
     public func encodeStillPolishFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, maxQP: Int,
-                                       sampledAt: DispatchTime? = nil,
+                                       sampledAt: DispatchTime? = nil, displayTime: DispatchTime? = nil,
                                        shouldEncode: @escaping @Sendable () -> Bool = { true }) {
         enqueue(Sample(buffer: pixelBuffer, pts: presentationTime, queuedAt: .now(),
-                       polishMaxQP: maxQP, sampledAt: sampledAt, shouldEncode: shouldEncode))
+                       polishMaxQP: maxQP, sampledAt: sampledAt, shouldEncode: shouldEncode,
+                       displayTime: displayTime, claimPolish: nil))
     }
 
     private func enqueue(_ sample: Sample) {
-        let decision = latest.offer(sample, polish: sample.polishMaxQP != nil)
+        let decision = latest.offer(sample, polish: sample.polishMaxQP != nil && sample.claimPolish == nil)
         if decision.coalesced {
             metricsLock.withLock {
                 measurements.coalescedSamples = (measurements.coalescedSamples ?? 0) + 1
@@ -139,7 +147,7 @@ public final class HardwareVideoEncoder {
         }
         let pixelBuffer = sample.buffer
         let presentationTime = sample.pts
-        let polishMaxQP = forceNextKeyFrame ? nil : sample.polishMaxQP
+        let polishMaxQP = forceNextKeyFrame || sample.claimPolish?() == false ? nil : sample.polishMaxQP
         let generation = sessionGeneration
         // 手动刷新复用静止帧时，其合成时间有可能超过下一次采集的时间。
         var pts = presentationTime
@@ -432,6 +440,7 @@ public final class HardwareVideoEncoder {
         let packet = VideoPacket(
             codec: activeCodec,
             isKeyFrame: isKeyFrame,
+            includesCursor: plan.includesCursor,
             encodedWidth: UInt16(clamping: plan.width),
             encodedHeight: UInt16(clamping: plan.height),
             logicalWidth: UInt16(clamping: plan.logicalWidth),
@@ -467,7 +476,8 @@ public final class HardwareVideoEncoder {
                                     polishStage: polishStage, sampledAt: sample.sampledAt, queuedAt: sample.queuedAt)
             }
         }
-        onEncodedPacket?(packet)
+        if let onTimedPacket { onTimedPacket(packet, sample.displayTime) }
+        else { onEncodedPacket?(packet) }
     }
 
     private static func isSyncSample(_ sampleBuffer: CMSampleBuffer) -> Bool {

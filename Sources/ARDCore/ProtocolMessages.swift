@@ -402,6 +402,7 @@ public struct SystemTelemetry: Codable, Equatable, Sendable {
     public var videoSenderDiagnostics: VideoSenderDiagnostics?
     public var supportsOrderlyRestart: Bool?
     public var supportsShellCancellation: Bool?
+    public var supportsExtendedInput: Bool?
     public var clipboardSyncEnabled: Bool?
 
     public init(
@@ -452,6 +453,9 @@ public struct StreamConfigRequest: Codable, Equatable, Sendable {
     public let forceKeyFrame: Bool
     /// 一次性手动恢复指令。普通订阅、切换档位、自动补发均不设置。
     public let restartVideo: Bool?
+    /// 主控能根据视频帧标记隐藏本地指针。旧主控不发送此字段。
+    public let wantsEmbeddedCursor: Bool?
+    public let extendedInput: Bool?
     public var clipboardSyncEnabled: Bool?
 
     public init(
@@ -461,7 +465,9 @@ public struct StreamConfigRequest: Codable, Equatable, Sendable {
         viewportPixelHeight: Int = 0,
         preferHEVC: Bool = true,
         forceKeyFrame: Bool = false,
-        restartVideo: Bool? = nil
+        restartVideo: Bool? = nil,
+        wantsEmbeddedCursor: Bool? = nil,
+        extendedInput: Bool? = nil
     ) {
         self.tier = tier
         self.displayID = displayID
@@ -470,6 +476,8 @@ public struct StreamConfigRequest: Codable, Equatable, Sendable {
         self.preferHEVC = preferHEVC
         self.forceKeyFrame = forceKeyFrame
         self.restartVideo = restartVideo
+        self.wantsEmbeddedCursor = wantsEmbeddedCursor
+        self.extendedInput = extendedInput
     }
 }
 
@@ -606,6 +614,8 @@ public enum ControlEnvelope: Codable, Equatable, Sendable {
     case receivedKeyFrame(timestampUs: UInt64)
     case inputTarget(ready: Bool, message: String?)
     case releaseInput
+    case inputBusy(Bool)
+    case inputFeedback(id: UInt64, timestampUs: UInt64)
     case setDisplayMode(SetDisplayModeRequest)
     case displayModeResult(success: Bool, message: String, telemetry: SystemTelemetry?)
 

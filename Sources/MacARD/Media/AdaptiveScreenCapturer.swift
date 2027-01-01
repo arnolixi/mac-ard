@@ -7,8 +7,8 @@ import Foundation
 
 /// 采集状态、流切换和静止补帧都由 captureQueue 协调。
 public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    /// 传回实际采集的屏幕，供发送端将输入与该画面绑定。
-    public var onVideoPacket: ((VideoPacket, UInt32, UInt64) -> Void)?
+    /// 传回实际采集的屏幕和对应的 WindowServer 显示时刻，供发送端将输入与该画面绑定。
+    public var onVideoPacket: ((VideoPacket, UInt32, UInt64, DispatchTime?) -> Void)?
     /// 在 captureQueue 汇报启动进度，首个可解码的同步帧或停止采集时清除。
     public var onStartupStatus: ((VideoStartupStatus?) -> Void)?
     /// 当物理显示器处于关闭/休眠/离线导致无法采集有效画面时触发，以便自动挂载虚拟显示屏接管
@@ -51,6 +51,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private var hasCapturedPixel = false
     private var lastCompletePixelBuffer: CVPixelBuffer?
     private var lastCompletePTS: CMTime = .zero
+    private var lastDisplayTime: DispatchTime?
     private var delivery = CaptureDeliverySchedule()
     private var deliveryTimer: DispatchSourceTimer?
     private var polishTicket: CapturePolishTicket?
@@ -151,7 +152,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         if !restart, previous.tier == request.tier, previous.displayID == request.displayID,
            previous.viewportPixelWidth == request.viewportPixelWidth,
            previous.viewportPixelHeight == request.viewportPixelHeight,
-           previous.preferHEVC == request.preferHEVC {
+           previous.preferHEVC == request.preferHEVC, previous.wantsEmbeddedCursor == request.wantsEmbeddedCursor {
             if request.forceKeyFrame { refreshKeyFrame() }
             return
         }
@@ -338,7 +339,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         config.pixelFormat = plan.tier.usesChroma444 || alternateCapture ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.colorSpaceName = CGColorSpace.sRGB
         if plan.tier != .wallPreview && !alternateCapture { config.captureResolution = .best }
-        config.showsCursor = false
+        // 采集与静止刷新共用此配置，由 WindowServer 合成当前应用真正的光标及热点。
+        config.showsCursor = plan.includesCursor
         config.queueDepth = 3
         config.capturesAudio = false
 
@@ -357,10 +359,10 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         activePlan = plan
         let newEncoder = HardwareVideoEncoder()
         encoder = newEncoder
-        newEncoder.onEncodedPacket = { [weak self] packet in
+        newEncoder.onTimedPacket = { [weak self] packet, displayTime in
             self?.captureQueue.async { [weak self] in
                 guard let self, self.generation == token, self.stoppedTimeout == nil else { return }
-                self.handleEncodedPacket(packet)
+                self.handleEncodedPacket(packet, displayTime: displayTime)
             }
         }
         newEncoder.onConfigurationFailure = { [weak self] in
@@ -403,7 +405,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         }
     }
 
-    private func handleEncodedPacket(_ packet: VideoPacket) {
+    private func handleEncodedPacket(_ packet: VideoPacket, displayTime: DispatchTime?) {
         resetEncodingWatchdog()
         if packet.isKeyFrame {
             guard packet.hasKeyFrameData else {
@@ -419,10 +421,12 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             if !awaitingRefreshPixel { cancelRefresh() }
         }
         guard firstKeyFrameAt != nil, let plan = activePlan else { return }
-        onVideoPacket?(packet, plan.displayID, captureEpoch)
+        onVideoPacket?(packet, plan.displayID, captureEpoch, displayTime)
     }
 
-    private func acceptPixelBuffer(_ buffer: CVPixelBuffer, pts: CMTime) {
+    private func acceptPixelBuffer(_ buffer: CVPixelBuffer, pts: CMTime, displayTime: DispatchTime?,
+                                   minorDamage: Bool = false) {
+        let now = DispatchTime.now()
         let isFirst = !hasCapturedPixel
         if isFirst {
             hasCapturedPixel = true
@@ -430,9 +434,15 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         }
         consecutiveMismatchedSizeFrames = 0
         consecutiveBlankFrames = 0
-        polishTicket?.cancel()
-        polishTicket = nil
+        let preservePolish = minorDamage && !isFirst && !awaitingRefreshPixel
+        if preservePolish {
+            polishTicket = polishTicket?.replacingSample()
+        } else {
+            polishTicket?.cancel()
+            polishTicket = nil
+        }
         lastCompletePixelBuffer = buffer
+        lastDisplayTime = displayTime
         lastCompletePTS = pts.isNumeric && pts > .zero ? pts : CMClockGetTime(CMClockGetHostTimeClock())
         let refreshing = awaitingRefreshPixel
         if refreshing {
@@ -442,12 +452,12 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             encoder?.requestKeyFrame()
         }
         let submit = isFirst || refreshing || canAcceptFrameForEncoding?() != false
-        if delivery.sample(at: .now(), submitted: submit, polish: activePlan?.tier != .wallPreview) {
+        if delivery.sample(at: now, submitted: submit, polish: activePlan?.tier != .wallPreview,
+                           minorDamage: preservePolish) {
             encoder?.recordSkippedSample()
         }
-        if submit {
-            trackSubmittedSample()
-            encoder?.encode(pixelBuffer: buffer, presentationTime: lastCompletePTS)
+        if submit, let encoder, let plan = activePlan {
+            submitMotion(buffer, encoder: encoder, plan: plan, at: now)
         }
         scheduleDelivery()
     }
@@ -504,7 +514,10 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             return
         }
 
-        acceptPixelBuffer(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        let minor = plan.includesCursor && status == .complete
+            && CaptureFrameMetadata.hasMinorDamage(attachments[.dirtyRects], width: plan.width, height: plan.height)
+        acceptPixelBuffer(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                          displayTime: CaptureFrameMetadata.displayTime(attachments[.displayTime]), minorDamage: minor)
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -564,7 +577,10 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                           CVPixelBufferGetHeight(pixelBuffer) == currentPlan.height else {
                         return false
                     }
-                    self.acceptPixelBuffer(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+                    let info = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+                        as? [[SCStreamFrameInfo: Any]]
+                    self.acceptPixelBuffer(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                                           displayTime: CaptureFrameMetadata.displayTime(info?.first?[.displayTime]))
                     return true
                 }
                 if delivered {
@@ -582,6 +598,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         polishTicket = nil
         lastCompletePixelBuffer = nil
         lastCompletePTS = .zero
+        lastDisplayTime = nil
     }
 
     /// 持续运动时只改同一个定时器的截止时间，避免为每个样本排入两项延时任务。
@@ -589,6 +606,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         guard let deadline = delivery.deadline else {
             deliveryTimer?.schedule(deadline: .distantFuture)
             lastCompletePixelBuffer = nil
+            lastDisplayTime = nil
             return
         }
         if deliveryTimer == nil {
@@ -600,30 +618,48 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         deliveryTimer?.schedule(deadline: deadline, leeway: .milliseconds(1))
     }
 
+    /// 有新像素时将已到期的精修并入实时帧，不在交互帧之前插入旧画面。
+    private func submitMotion(_ buffer: CVPixelBuffer, encoder: HardwareVideoEncoder, plan: CapturePlan,
+                              at now: DispatchTime) {
+        trackSubmittedSample()
+        if let step = delivery.take(at: now, canSubmit: true, capacityRestored: false) {
+            polishTicket?.cancel()
+            polishTicket = CapturePolishTicket(step)
+        }
+        if let ticket = polishTicket {
+            let qps = plan.tier.stillPolishQPs
+            encoder.encode(pixelBuffer: buffer, presentationTime: lastCompletePTS, displayTime: lastDisplayTime,
+                           polishMaxQP: ticket.step == .firstPolish ? qps.stage1 : qps.stage2,
+                           sampledAt: delivery.sampledAt, claimPolish: { ticket.claim() })
+        } else {
+            encoder.encode(pixelBuffer: buffer, presentationTime: lastCompletePTS, displayTime: lastDisplayTime)
+        }
+    }
+
     private func deliverPendingSample(capacityRestored: Bool) {
         guard let buffer = lastCompletePixelBuffer, let plan = activePlan, let encoder,
               stoppedTimeout == nil, !awaitingRefreshPixel else { return }
         let available = canAcceptFrameForEncoding?() != false
-        guard let step = delivery.take(at: .now(), canSubmit: available, capacityRestored: capacityRestored) else {
+        let now = DispatchTime.now()
+        guard let step = delivery.take(at: now, canSubmit: available, capacityRestored: capacityRestored) else {
             scheduleDelivery()
             return
         }
 
         switch step {
         case .motion:
-            trackSubmittedSample()
-            encoder.encode(pixelBuffer: buffer, presentationTime: lastCompletePTS)
+            submitMotion(buffer, encoder: encoder, plan: plan, at: now)
         case .firstPolish, .deepPolish:
             polishTicket?.cancel()
-            let ticket = CapturePolishTicket()
+            let ticket = CapturePolishTicket(step)
             polishTicket = ticket
             let first = step == .firstPolish
             let qps = plan.tier.stillPolishQPs
             let pts = CMTimeAdd(lastCompletePTS, CMTime(value: first ? 1 : 3, timescale: 120))
             encoder.encodeStillPolishFrame(pixelBuffer: buffer, presentationTime: pts,
                                           maxQP: first ? qps.stage1 : qps.stage2,
-                                          sampledAt: delivery.sampledAt,
-                                          shouldEncode: { ticket.isCurrent })
+                                          sampledAt: delivery.sampledAt, displayTime: lastDisplayTime,
+                                          shouldEncode: { ticket.claim() })
         }
         scheduleDelivery()
     }

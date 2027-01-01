@@ -14,7 +14,7 @@ final class HybridTransportTests: XCTestCase {
             let parameters: [Data] = index == 0 ? link.packet.parameterSets : []
             let payload = Data(repeating: UInt8(index), count: index == 0 ? 180_000 : 5_000)
             let packet = VideoPacket(
-                codec: .hevc, isKeyFrame: index == 0, encodedWidth: 3840, encodedHeight: 2056,
+                codec: .hevc, isKeyFrame: index == 0, includesCursor: true, encodedWidth: 3840, encodedHeight: 2056,
                 logicalWidth: 1920, logicalHeight: 1028, timestampUs: UInt64(index * 16_667),
                 parameterSets: parameters, naluData: payload
             )

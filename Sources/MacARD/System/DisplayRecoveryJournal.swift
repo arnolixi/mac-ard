@@ -206,11 +206,10 @@ struct DisplayLayoutPlan {
     init?(_ saved: [DisplayRecoveryJournal.Layout], online: [SavedDisplay], allowMissing: Bool = false) {
         let available = saved.filter { $0.display.match(in: online) != nil }
         if !allowMissing && available.count != saved.count { return nil }
-        // 旧主屏拔掉时，将仍在场的原点最近的独立屏平移到 (0, 0)，保留其他屏幕间的相对位置。
-        let anchor = available.count == saved.count ? .zero :
-            available.filter { $0.mirrorSource == nil }.compactMap(\.origin).min {
-                hypot($0.x, $0.y) < hypot($1.x, $1.y)
-            } ?? .zero
+        // 原主屏拔掉，或首次接屏时主屏仍为虚拟屏，均以原点最近的独立屏为主屏。
+        let anchor = available.filter { $0.mirrorSource == nil }.compactMap(\.origin).min {
+            hypot($0.x, $0.y) < hypot($1.x, $1.y)
+        } ?? .zero
         var positions: [Position] = []
         for entry in available {
             guard let id = entry.display.match(in: online),

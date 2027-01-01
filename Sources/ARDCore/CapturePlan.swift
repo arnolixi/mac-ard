@@ -9,6 +9,7 @@ public struct CapturePlan: Equatable, Sendable {
     public let height: Int
     public let tier: StreamQualityTier
     public let preferHEVC: Bool
+    public let includesCursor: Bool
 
     public init(request: StreamConfigRequest, displayID: UInt32, logicalWidth: Int, logicalHeight: Int,
                 sourcePixelWidth: Int, sourcePixelHeight: Int) {
@@ -19,6 +20,7 @@ public struct CapturePlan: Equatable, Sendable {
         self.logicalHeight = logicalHeight
         tier = request.tier
         preferHEVC = request.preferHEVC
+        includesCursor = request.wantsEmbeddedCursor == true && tier != .wallPreview && tier != .idle
 
         let w = Double(max(320, sourcePixelWidth))
         let h = Double(max(240, sourcePixelHeight))
@@ -35,6 +37,7 @@ public struct CapturePlan: Equatable, Sendable {
     public func canReuseCapture(from old: CapturePlan) -> Bool {
         displayID == old.displayID && width == old.width && height == old.height
             && logicalWidth == old.logicalWidth && logicalHeight == old.logicalHeight
+            && includesCursor == old.includesCursor
             && tier.usesChroma444 == old.tier.usesChroma444 && tier.maxFPS == old.tier.maxFPS
     }
 }

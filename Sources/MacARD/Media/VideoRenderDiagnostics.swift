@@ -47,6 +47,8 @@ struct VideoRenderDiagnostics {
         let chroma: String?
         let viewportPixels: CGSize
         let renderer: RendererCounters?
+        var includesCursor = false
+        var localCursorFallback = false
     }
 
     struct Rates {

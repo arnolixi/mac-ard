@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 extension RemotePeerSession {
     var readyForRemoteInput: Bool {
-        state.isConnected && inputTargetReady && !waitingForRemoteFrame
+        state.isConnected && inputTargetReady && presentationReady && !inputBusy && !waitingForRemoteFrame
             && telemetry?.screenRecordingGranted == true
             && telemetry?.accessibilityGranted == true
             && telemetry?.videoStartupStatus?.failed != true
@@ -22,6 +22,7 @@ public struct RemoteSessionWindowView: View {
     @AppStorage("macard.floatingOrb.visibleInWindow") private var showOrbInWindow: Bool = true
     @State private var controlModeEnabled: Bool = true
     @State private var commandHeld = false
+    @State private var pointerOverTools = false
     @State private var renderDiagnostics = RenderDiagnosticsSource()
     @State private var inputFormat: VideoReceptionStats.Format?
     @State private var showingDeviceConfiguration = false
@@ -54,6 +55,7 @@ public struct RemoteSessionWindowView: View {
                     session: session,
                     renderDiagnostics: renderDiagnostics,
                     isControlEnabled: canForwardInput,
+                    pointerOverTools: pointerOverTools,
                     commandHeld: $commandHeld,
                     scalingMode: scalingMode,
                     onRemoteLogicalSizeChanged: { logicalSize in
@@ -87,6 +89,7 @@ public struct RemoteSessionWindowView: View {
                         renderDiagnostics: renderDiagnostics,
                         controlModeEnabled: $controlModeEnabled,
                         isCommandHeld: $commandHeld,
+                        pointerOverTools: $pointerOverTools,
                         canForwardInput: canForwardInput,
                         isFullScreen: isFullScreen,
                         currentScalingMode: scalingMode,
@@ -207,6 +210,17 @@ public struct RemoteSessionWindowView: View {
 
     private var floatingStatusToasts: some View {
         VStack(spacing: 6) {
+            if controlModeEnabled && session.state.isConnected && !session.waitingForRemoteFrame
+                && session.telemetry?.screenRecordingGranted == true
+                && session.telemetry?.accessibilityGranted == true
+                && session.telemetry?.videoStartupStatus?.failed != true
+                && (session.inputBusy || !session.presentationReady) {
+                Text(session.inputBusy ? "其他控制端正在操作，键鼠已暂停" : "正在恢复本机画面，键鼠已暂停")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+            }
             if let progress = session.fileTransferProgress {
                 HStack(spacing: 8) {
                     ProgressView(value: progress)

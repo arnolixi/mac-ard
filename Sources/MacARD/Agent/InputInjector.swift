@@ -12,7 +12,12 @@ public final class InputInjector {
     private var persistentSource = CGEventSource(stateID: .privateState)
     private var leftButtonDown = false
     private var rightButtonDown = false
-    private var middleButtonDown = false
+    private var otherButtons = Set<UInt8>()
+    private var observedPost: DispatchTime?
+    private var trackingPost = false
+    var canInject: () -> Bool = { true }
+    private let generationLock = NSLock()
+    private var generation: UInt64 = 0
     private var lastMousePoint = CGPoint.zero
     private var activeModifierFlags = CGEventFlags()
     private var modifierCodes = RemoteModifierCodes()
@@ -22,10 +27,29 @@ public final class InputInjector {
 
     public init() {}
 
-    public func inject(_ packet: InputPacket, targetDisplayID: UInt32?) {
+    public func inject(_ packet: InputPacket, targetDisplayID: UInt32?,
+                       posted: ((DispatchTime) -> Void)? = nil) {
+        let token = generationLock.withLock { generation }
         queue.async { [weak self] in
-            self?.performInjection(packet, displayID: targetDisplayID)
+            guard let self, self.generationLock.withLock({ self.generation == token }),
+                  self.canInject() else { return }
+            self.observedPost = nil
+            self.trackingPost = posted != nil
+            self.performInjection(packet, displayID: targetDisplayID)
+            self.trackingPost = false
+            if let instant = self.observedPost { posted?(instant) }
         }
+    }
+
+    /// 紧急解锁、隐私重新验证或换屏时，同时撤销尚未执行的输入。
+    func invalidatePendingInput() {
+        generationLock.withLock { generation &+= 1 }
+        resetAllInputState()
+    }
+
+    private func post(_ event: CGEvent) {
+        Self.postTagged(event)
+        if trackingPost { observedPost = .now() }
     }
 
     /// 控制端断开连接或退回待机时调用：释放所有残留按键/修饰键/鼠标状态并重建 CGEventSource
@@ -59,12 +83,13 @@ public final class InputInjector {
             if rightButtonDown {
                 postMouseButton(source: source, type: .rightMouseUp, point: lastMousePoint, button: .right, clickCount: 1, flags: [])
             }
-            if middleButtonDown {
-                postMouseButton(source: source, type: .otherMouseUp, point: lastMousePoint, button: .center, clickCount: 1, flags: [])
+            for number in otherButtons.sorted() {
+                postMouseButton(source: source, type: .otherMouseUp, point: lastMousePoint,
+                                button: .center, clickCount: 1, flags: [], number: number)
             }
         }
 
-        middleButtonDown = false
+        otherButtons.removeAll()
         modifierCodes = RemoteModifierCodes()
         pressedKeys.removeAll()
         activeModifierFlags = []
@@ -100,7 +125,7 @@ public final class InputInjector {
 
         switch packet.kind {
         case .mouseMove:
-            if !leftButtonDown && !rightButtonDown && !middleButtonDown {
+            if !leftButtonDown && !rightButtonDown && otherButtons.isEmpty {
                 reconcileStaleModifiers(source: source, targetMods: packetBaseMods)
             }
             let eventType: CGEventType
@@ -111,7 +136,7 @@ public final class InputInjector {
             } else if rightButtonDown {
                 eventType = .rightMouseDragged
                 button = .right
-            } else if middleButtonDown {
+            } else if otherButtons.contains(2) {
                 eventType = .otherMouseDragged
                 button = .center
             } else {
@@ -121,7 +146,7 @@ public final class InputInjector {
             if let ev = CGEvent(mouseEventSource: source, mouseType: eventType, mouseCursorPosition: point, mouseButton: button) {
                 lastMousePoint = point
                 ev.flags = packetBaseMods
-                Self.postTagged(ev)
+                post(ev)
             }
 
         case .leftMouseDown:
@@ -152,20 +177,28 @@ public final class InputInjector {
             guard rightButtonDown else { return }
             postMouseButton(source: source, type: .rightMouseDragged, point: point, button: .right, clickCount: 1, flags: packetBaseMods)
 
-        case .otherMouseDown:
-            reconcileStaleModifiers(source: source, targetMods: packetBaseMods)
-            middleButtonDown = true
-            postMouseButton(source: source, type: .otherMouseDown, point: point, button: .center, clickCount: packet.clickCount, flags: packetBaseMods)
-
-        case .otherMouseUp:
-            guard middleButtonDown else { return }
-            middleButtonDown = false
-            postMouseButton(source: source, type: .otherMouseUp, point: point, button: .center, clickCount: packet.clickCount, flags: packetBaseMods)
+        case .otherMouseDown, .otherMouseUp, .otherMouseDrag:
+            let number = packet.buttonNumber
+            guard (2...4).contains(number) else { return }
+            let type: CGEventType
+            if packet.kind == .otherMouseDown {
+                guard otherButtons.insert(number).inserted else { return }
+                reconcileStaleModifiers(source: source, targetMods: packetBaseMods)
+                type = .otherMouseDown
+            } else if packet.kind == .otherMouseDrag {
+                guard otherButtons.contains(number) else { return }
+                type = .otherMouseDragged
+            } else {
+                guard otherButtons.remove(number) != nil else { return }
+                type = .otherMouseUp
+            }
+            postMouseButton(source: source, type: type, point: point, button: .center,
+                            clickCount: packet.clickCount, flags: packetBaseMods, number: number)
 
         case .scrollWheel:
             guard let dy = Int32(exactly: packet.deltaY.rounded()),
                   let dx = Int32(exactly: packet.deltaX.rounded()),
-                  dx != 0 || dy != 0 else { return }
+                  dx != 0 || dy != 0 || packet.scrollPhase != 0 || packet.momentumPhase != 0 else { return }
             if let ev = CGEvent(
                 scrollWheelEvent2Source: source,
                 units: .pixel,
@@ -174,9 +207,14 @@ public final class InputInjector {
                 wheel2: dx,
                 wheel3: 0
             ) {
+                if packet.scrollPhase != 0 || packet.momentumPhase != 0 {
+                    ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                    ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: ScrollPhaseMapping.scroll(packet.scrollPhase))
+                    ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: ScrollPhaseMapping.momentum(packet.momentumPhase))
+                }
                 ev.location = point
                 ev.flags = packetBaseMods
-                Self.postTagged(ev)
+                post(ev)
             }
 
         case .keyDown:
@@ -201,7 +239,7 @@ public final class InputInjector {
                 if isAutorepeat {
                     ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
                 }
-                Self.postTagged(ev)
+                post(ev)
             }
 
             if flags.contains(.maskCommand) && (packet.keyCode == 8 || packet.keyCode == 7) {
@@ -220,7 +258,7 @@ public final class InputInjector {
 
             if let ev = CGEvent(keyboardEventSource: source, virtualKey: cgKey, keyDown: false) {
                 ev.flags = flags
-                Self.postTagged(ev)
+                post(ev)
             }
 
             if !synthesizedTemporaryModifiers.isEmpty {
@@ -259,7 +297,7 @@ public final class InputInjector {
         }
         ev.type = .flagsChanged
         ev.flags = flags
-        Self.postTagged(ev)
+        post(ev)
     }
 
     private func postMouseButton(
@@ -268,19 +306,42 @@ public final class InputInjector {
         point: CGPoint,
         button: CGMouseButton,
         clickCount: UInt8,
-        flags: CGEventFlags
+        flags: CGEventFlags,
+        number: UInt8? = nil
     ) {
         guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
             return
         }
+        if let number { ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(number)) }
         lastMousePoint = point
         ev.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
         ev.flags = flags
-        Self.postTagged(ev)
+        post(ev)
     }
 
     static func postTagged(_ event: CGEvent) {
         event.setIntegerValueField(.eventSourceUserData, value: ARDConstants.injectedEventUserData)
         event.post(tap: .cghidEventTap)
+    }
+}
+
+/// NSEvent.Phase 是位掩码，CGEvent 的滚动阶段和惯性阶段分别使用两套不同的值。
+enum ScrollPhaseMapping {
+    static func scroll(_ raw: UInt8) -> Int64 {
+        let phase = NSEvent.Phase(rawValue: UInt(raw))
+        if phase.contains(.cancelled) { return 8 }
+        if phase.contains(.ended) { return 4 }
+        if phase.contains(.began) { return 1 }
+        if phase.contains(.changed) || phase.contains(.stationary) { return 2 }
+        if phase.contains(.mayBegin) { return 128 }
+        return 0
+    }
+
+    static func momentum(_ raw: UInt8) -> Int64 {
+        let phase = NSEvent.Phase(rawValue: UInt(raw))
+        if phase.contains(.ended) || phase.contains(.cancelled) { return 3 }
+        if phase.contains(.began) { return 1 }
+        if phase.contains(.changed) || phase.contains(.stationary) { return 2 }
+        return 0
     }
 }

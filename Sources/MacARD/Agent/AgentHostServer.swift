@@ -37,6 +37,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private let inputInjector = InputInjector()
     private var activeCaptureDisplayID: UInt32?
     private var requestedCaptureDisplayID: UInt32?
+    private var requestedEmbeddedCursor = false
     private var captureEpoch: UInt64 = 0
     private var inputOwner = RemoteInputOwner()
     private var emergencyPause = EmergencyPauseStore.shared.isPaused
@@ -45,6 +46,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private var videoStartupStatus: VideoStartupStatus?
     private var restoringDisplays = false
     private var privacyShieldVirtualActive = false
+    private var isolationPaused = false
     private var manualPhysicalDisplayOverride = false
     private var activeVideoTier: StreamQualityTier = .idle
     private var lastObservedScreenRecordingGranted: Bool = CGPreflightScreenCaptureAccess()
@@ -53,6 +55,11 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private var canEncodeVideoFrame = false
 
     private init() {
+        let manager = VirtualDisplayAndPowerManager.shared
+        manager.onPrivacyIsolationChanged = { [weak self] in
+            self?.serverQueue.async { [weak self] in self?.isolationChangedOnQueue() }
+        }
+        inputInjector.canInject = { !manager.privacyIsolation.blocksRemoteAccess }
         capturer.onStartupStatus = { [weak self] status in
             self?.serverQueue.async { [weak self] in
                 guard let self, self.activeVideoTier != .idle, !self.isSwitchingDisplay else { return }
@@ -64,12 +71,12 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                 }
             }
         }
-        capturer.onVideoPacket = { [weak self] packet, displayID, epoch in
-            self?.broadcastVideoPacket(packet, displayID: displayID, epoch: epoch)
+        capturer.onVideoPacket = { [weak self] packet, displayID, epoch, displayTime in
+            self?.broadcastVideoPacket(packet, displayID: displayID, epoch: epoch, displayTime: displayTime)
         }
         capturer.canAcceptFrameForEncoding = { [weak self] in
             guard let self else { return true }
-            return self.backpressureLock.withLock { self.canEncodeVideoFrame }
+            return !manager.privacyIsolation.blocksRemoteAccess && self.backpressureLock.withLock { self.canEncodeVideoFrame }
         }
         capturer.onPhysicalDisplayUnavailable = { [weak self] in
             self?.handlePhysicalDisplayUnavailable()
@@ -85,8 +92,45 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// 只有暂停前处于独占模式、且用户仍有交互订阅时才恢复。迟到的通知不打开新会话。
+    private func isolationChangedOnQueue() {
+        guard !emergencyPause, !isSwitchingDisplay, privacyShieldVirtualActive,
+              clients.values.contains(where: { $0.isInteractive }) else { return }
+        switch VirtualDisplayAndPowerManager.shared.privacyIsolation {
+        case .checking:
+            guard !isolationPaused else { return }
+            isolationPaused = true
+            videoStartupStatus = VideoStartupStatus("正在检查远端显示器隔离，已暂停画面和输入")
+            pauseVideoOnQueue()
+            broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
+        case .isolated:
+            guard isolationPaused else { return }
+            isolationPaused = false
+            videoStartupStatus = nil
+            reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+            broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
+        case .failed:
+            isolationPaused = false
+            failVideoStartup(VideoStartupStatus("远端有新显示器或镜像，无法确认隐私隔离。已停止远控，请在被控端检查显示器", failed: true))
+        case .inactive:
+            break
+        }
+    }
+
+    private func releaseInput(_ id: UUID) {
+        inputOwner.release(id, reset: inputInjector.resetAllInputState)
+        notifyAvailableControllers()
+    }
+
+    private func notifyAvailableControllers() {
+        guard inputOwner.protectedOwner == nil else { return }
+        for client in clients.values where client.busyNotified { client.setBusy(false) }
+    }
+
     private func invalidateInput(_ client: ClientSession) {
-        inputOwner.release(client.id, reset: inputInjector.resetAllInputState)
+        releaseInput(client.id)
+        client.feedback = InputFeedbackFence()
+        client.setBusy(false)
         client.inputTarget = InputTarget()
         client.udpRetry.resetBoundary()
         if client.usesTransferProtocol {
@@ -96,6 +140,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
     private func invalidateCapture() {
         captureEpoch &+= 1
+        inputInjector.invalidatePendingInput()
         activeCaptureDisplayID = nil
         for client in clients.values {
             invalidateInput(client)
@@ -119,6 +164,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         let transition = UUID()
         displayTransitionID = transition
         restoringDisplays = true
+        isolationPaused = false
         privacyShieldVirtualActive = false
         VirtualDisplayAndPowerManager.shared.preventDisplayIdleSleep(false)
         VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync(reporting: { [weak self] restored in
@@ -156,6 +202,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         serverQueue.async { [weak self] in
             guard let self else { return }
             self.emergencyPause = true
+            self.isolationPaused = false
             DispatchQueue.main.async { self.locallyPaused = true }
             self.manualPhysicalDisplayOverride = true
             self.videoStartupStatus = VideoStartupStatus("被控端已紧急解锁，需在该 Mac 菜单栏允许恢复远程控制", failed: true)
@@ -238,7 +285,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                             tier: request.tier, displayID: nil,
                             viewportPixelWidth: request.viewportPixelWidth,
                             viewportPixelHeight: request.viewportPixelHeight,
-                            preferHEVC: request.preferHEVC, forceKeyFrame: true
+                            preferHEVC: request.preferHEVC, forceKeyFrame: true,
+                            wantsEmbeddedCursor: request.wantsEmbeddedCursor, extendedInput: request.extendedInput
                         )
                     }
                 }
@@ -398,6 +446,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         requestedCaptureDisplayID = nil
         invalidateCapture()
         displayTransitionID = nil
+        isolationPaused = false
         restoringDisplays = false
         videoStartupStatus = nil
         privacyShieldVirtualActive = false
@@ -446,7 +495,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
         session.onDisconnect = { [weak self] id in
             guard let self else { return }
-            self.inputOwner.release(id, reset: self.inputInjector.resetAllInputState)
+            self.releaseInput(id)
             if self.clients.removeValue(forKey: id)?.isAuthenticated == true {
                 self.onClientSetChangedOnQueue()
             }
@@ -479,12 +528,30 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             handleControlEnvelopeOnQueue(client: client, envelope: envelope)
 
         case .input:
-            guard client.isAuthenticated, client.streamRequest.tier != .idle, client.streamRequest.tier != .wallPreview,
-                  !emergencyPause, !isSwitchingDisplay, activeVideoTier != .idle, client.inputTarget.ready,
+            guard client.isInteractive, !emergencyPause, !isSwitchingDisplay, !isolationPaused,
+                  !VirtualDisplayAndPowerManager.shared.privacyIsolation.blocksRemoteAccess,
+                  activeVideoTier != .idle, client.inputTarget.ready,
                   let displayID = activeCaptureDisplayID, client.hasSentKeyFrame,
-                  let packet = InputPacket.deserialize(frame.payload),
-                  inputOwner.accept(packet, from: client.id, reset: inputInjector.resetAllInputState) else { return }
-            inputInjector.inject(packet, targetDisplayID: displayID)
+                  let packet = InputPacket.deserialize(frame.payload) else { return }
+            if inputOwner.isBusy(for: client.id) {
+                client.setBusy(true)
+                return
+            }
+            let previous = inputOwner.protectedOwner
+            guard inputOwner.accept(packet, from: client.id, reset: inputInjector.resetAllInputState) else { return }
+            if previous != nil && inputOwner.protectedOwner == nil { notifyAvailableControllers() }
+            if let id = packet.feedbackID, client.supportsExtendedInput {
+                let epoch = captureEpoch
+                inputInjector.inject(packet, targetDisplayID: displayID) { [weak self, weak client] instant in
+                    self?.serverQueue.async { [weak self, weak client] in
+                        guard let self, let client, self.clients[client.id] === client, self.captureEpoch == epoch,
+                              client.inputTarget.ready else { return }
+                        client.feedback.posted(id, at: instant)
+                    }
+                }
+            } else {
+                inputInjector.inject(packet, targetDisplayID: displayID)
+            }
 
         case .fileChunk:
             guard client.isAuthenticated else { return }
@@ -565,6 +632,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             guard client.isAuthenticated else { return }
             let previous = client.streamRequest
             client.streamRequest = req
+            client.supportsExtendedInput = req.extendedInput == true
             if let enabled = req.clipboardSyncEnabled {
                 client.usesTransferProtocol = true
                 client.clipboardEnabled = enabled
@@ -606,7 +674,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         case .releaseInput:
             guard client.isAuthenticated else { return }
-            inputOwner.release(client.id, reset: inputInjector.resetAllInputState)
+            releaseInput(client.id)
+            client.feedback = InputFeedbackFence()
 
         case .requestKeyFrame:
             guard client.isAuthenticated else { return }
@@ -629,7 +698,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         case let .setDisplayMode(req):
             guard client.isAuthenticated else { return }
             // 正在切换至独占虚拟屏或已离线隐藏物理屏期间，忽略针对已离线旧物理屏 ID 的过时分辨率指令
-            guard !isSwitchingDisplay, videoStartupStatus?.failed != true else { return }
+            guard !isSwitchingDisplay, !isolationPaused, !VirtualDisplayAndPowerManager.shared.privacyIsolation.blocksRemoteAccess, videoStartupStatus?.failed != true else { return }
             if let vID = VirtualDisplayAndPowerManager.shared.virtualDisplayID, req.displayID != vID {
                 return
             }
@@ -695,6 +764,13 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         case let .adminAction(req):
             guard client.isAuthenticated else { return }
+            if req.action != .wakeDisplay && req.action != .disableVirtualDisplay && req.action != .disableCurtain {
+                guard !isolationPaused, !VirtualDisplayAndPowerManager.shared.privacyIsolation.blocksRemoteAccess,
+                      !inputOwner.isBusy(for: client.id) else {
+                    client.sendControl(.adminActionResult(success: false, message: "显示器正在检查或其他主控正在操作，请稍后重试"))
+                    return
+                }
+            }
             let clientId = client.id
 
             // 高频系统桌面导航指令（调度中心 / App / 桌面 / 应用程序窗口）：零延迟直接派发，不弹横幅打扰远控视野
@@ -737,6 +813,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                     return
                 }
                 displayTransitionID = transition
+                isolationPaused = false
                 manualPhysicalDisplayOverride = switchToPhysical
                 privacyShieldVirtualActive = switchToVirtual
                 videoStartupStatus = VideoStartupStatus("正在切换远端显示器")
@@ -768,7 +845,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                             session.streamRequest = StreamConfigRequest(
                                 tier: request.tier, displayID: nil,
                                 viewportPixelWidth: request.viewportPixelWidth, viewportPixelHeight: request.viewportPixelHeight,
-                                preferHEVC: request.preferHEVC, forceKeyFrame: true
+                                preferHEVC: request.preferHEVC, forceKeyFrame: true,
+                                wantsEmbeddedCursor: request.wantsEmbeddedCursor, extendedInput: request.extendedInput
                             )
                         }
                     }
@@ -918,9 +996,17 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                     activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: true, resetClientDisplaySelection: false)
                     return
                 }
-                VirtualDisplayAndPowerManager.shared.preventDisplayIdleSleep(true)
-                // 虚拟屏已就绪后再确保物理屏背光归零与外部输入锁定生效
+                let manager = VirtualDisplayAndPowerManager.shared
+                manager.beginPrivacyIsolation()
+                // 检查期间也遮住可能被镜像的虚拟屏，仍允许本机紧急解锁。
                 CurtainOverlayController.shared.setActive(true, stealthPureBlack: true)
+                if manager.privacyIsolation.blocksRemoteAccess {
+                    isolationChangedOnQueue()
+                    return
+                }
+                guard manager.privacyIsolation == .isolated else { return }
+                isolationPaused = false
+                manager.preventDisplayIdleSleep(true)
             } else {
                 privacyShieldVirtualActive = false
                 if !manualPhysicalDisplayOverride && VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
@@ -951,9 +1037,12 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             fallbackDisplayID: VirtualDisplayAndPowerManager.shared.virtualDisplayID,
             forceKeyFrame: forceKeyFrame
         )
-        if forceRestart || requestedCaptureDisplayID != merged?.displayID || activeVideoTier != merged?.tier {
+        let embedsCursor = merged?.wantsEmbeddedCursor == true
+        if forceRestart || requestedCaptureDisplayID != merged?.displayID || activeVideoTier != merged?.tier
+            || requestedEmbeddedCursor != embedsCursor {
             invalidateCapture()
         }
+        requestedEmbeddedCursor = embedsCursor
         requestedCaptureDisplayID = merged?.displayID
         activeVideoTier = merged?.tier ?? .idle
         // 断开或退订的客户端可能没有后续发送回调，必须立即移除其积压。
@@ -966,12 +1055,14 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func broadcastVideoPacket(_ packet: VideoPacket, displayID: UInt32, epoch: UInt64) {
+    private func broadcastVideoPacket(_ packet: VideoPacket, displayID: UInt32, epoch: UInt64,
+                                      displayTime: DispatchTime?) {
         // 零冗余一步直封为 WireFrame，省去 2 次整帧大内存分配与拷贝
         let frameData = packet.encodeDirectlyAsWireFrame()
         serverQueue.async { [weak self] in
             guard let self, self.activeVideoTier != .idle, self.captureEpoch == epoch,
-                  !self.emergencyPause, !self.isSwitchingDisplay else { return }
+                  !self.emergencyPause, !self.isSwitchingDisplay, !self.isolationPaused,
+                  !VirtualDisplayAndPowerManager.shared.privacyIsolation.blocksRemoteAccess else { return }
             if self.activeCaptureDisplayID != displayID {
                 guard packet.hasKeyFrameData else { self.capturer.requestKeyFrame(); return }
                 for client in self.clients.values where client.inputTarget.ready { self.invalidateInput(client) }
@@ -981,6 +1072,11 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             for client in self.clients.values where client.isAuthenticated && client.streamRequest.tier != .idle {
                 let sent = client.sendVideoRawFrame(frameData, isKeyFrame: packet.isKeyFrame, tier: self.activeVideoTier) { [weak self] in
                     self?.refreshGlobalBackpressureOnQueue()
+                }
+                if sent, !client.needsKeyFrame, client.supportsExtendedInput {
+                    for id in client.feedback.match(displayTime: displayTime, now: .now()) {
+                        client.sendControl(.inputFeedback(id: id, timestampUs: packet.timestampUs))
+                    }
                 }
                 if sent, !client.needsKeyFrame, packet.hasKeyFrameData, client.udp == nil {
                     client.udpRetry.sentTCPSyncFrame(packet.timestampUs)
@@ -1080,6 +1176,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             videoStartupStatus: emergencyPause ? VideoStartupStatus("被控端已紧急解锁，需在该 Mac 菜单栏允许恢复远程控制", failed: true) : videoStartupStatus
         )
         telemetry.transferVersion = 1
+        telemetry.supportsExtendedInput = true
         telemetry.supportsOrderlyRestart = true
         telemetry.supportsShellCancellation = true
         telemetry.clipboardSyncEnabled = AppSettings.shared.agentConfiguration.clipboardSyncEnabled
@@ -1126,6 +1223,21 @@ final class ClientSession: @unchecked Sendable {
     var deferredKeyFrame = false
     var hasSentKeyFrame = false
     var inputTarget = InputTarget()
+    var feedback = InputFeedbackFence()
+    var supportsExtendedInput = false
+    private(set) var busyNotified = false
+    var isInteractive: Bool { isAuthenticated && streamRequest.tier != .idle && streamRequest.tier != .wallPreview }
+
+    func setBusy(_ busy: Bool) {
+        guard busyNotified != busy else { return }
+        busyNotified = busy
+        if supportsExtendedInput {
+            sendControl(.inputBusy(busy))
+        } else if busy {
+            sendControl(.adminActionResult(success: false, message: "其他主控正在操作，请稍后重试"))
+        }
+    }
+
     var usesTransferProtocol = false
     var clipboardEnabled = true
     var canSyncClipboard: Bool {

@@ -109,10 +109,15 @@ final class RemoteInputOwnerTests: XCTestCase {
         XCTAssertEqual(resets, 1)
     }
 
-    func testExplicitHandoffReleasesPreviousKeyboardBeforeDrag() {
+    func testExplicitHandoffWaitsForPreviousKeyboardRelease() {
         XCTAssertTrue(accept(.flagsChanged, a, code: 63, flags: .maskSecondaryFn))
         XCTAssertFalse(accept(.mouseMove, b))
         XCTAssertTrue(accept(.keyDown, a, code: 2, flags: .maskSecondaryFn))
+        XCTAssertFalse(accept(.leftMouseDown, b))
+        XCTAssertFalse(accept(.scrollWheel, b))
+        XCTAssertTrue(accept(.keyUp, a, code: 2))
+        XCTAssertFalse(accept(.leftMouseDown, b))
+        XCTAssertTrue(accept(.flagsChanged, a, code: 63))
         XCTAssertTrue(accept(.leftMouseDown, b))
         XCTAssertEqual(resets, 1)
         XCTAssertFalse(accept(.keyUp, a, code: 2))

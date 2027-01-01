@@ -13,7 +13,7 @@ public final class CurtainOverlayController {
     public static let shared = CurtainOverlayController()
 
     public enum Style: Equatable {
-        /// 虚拟显示屏隐私休眠态：物理屏硬件背光归零 + 隐藏光标 + 锁定外部物理键鼠
+        /// 虚拟显示屏隐私休眠态：物理屏硬件背光归零 + 锁定外部物理键鼠
         case stealthPureBlack
         /// 传统提示窗帘遮罩（同样锁定外部物理键鼠）
         case curtainBanner(String)
@@ -42,10 +42,10 @@ public final class CurtainOverlayController {
     }()
 
     private var windows: [NSWindow] = []
+    private var coveredScreens: [PrivacyCurtainTarget] = []
+    private var displayedStyle: Style?
     private var localKeyMonitor: Any?
     private var globalKeyMonitor: Any?
-    private var screenChangeObserver: NSObjectProtocol?
-    private var screenWakeObserver: NSObjectProtocol?
     private var physicalLockTapPort: CFMachPort?
     private var physicalLockRunLoopSource: CFRunLoopSource?
     private var lastRemoteCursorLocation: CGPoint = NSEvent.mouseLocation
@@ -60,7 +60,6 @@ public final class CurtainOverlayController {
         CurtainOverlayController.setBrightnessFn?(id, value) == 0
     })
     private var retryBrightness: DispatchWorkItem?
-    private var isCursorHiddenByLock = false
 
     // 只在主线程访问。拦住紧急解锁之前已排队、之后才执行的黑屏任务。
     private var localUnlockActive = EmergencyPauseStore.shared.isPaused
@@ -74,6 +73,7 @@ public final class CurtainOverlayController {
 
     func beginShutdown() {
         shuttingDown = true
+        VirtualDisplayAndPowerManager.shared.interruptPrivacyIsolation()
         // 旧的黑屏请求不再生效。先由服务器断开远端，随后在主线程同步撤销幕布和输入拦截。
         retryBrightness?.cancel()
     }
@@ -159,26 +159,39 @@ public final class CurtainOverlayController {
         }
     }
 
+    /// 由显示配置、唤醒及隔离校验结果触发。旧通知不能在紧急解锁或退出之后重挂遮罩。
+    func refreshPrivacyProtection() {
+        guard isActive, !localUnlockActive, !shuttingDown else { return }
+        rebuildWindows(style: activeStyle)
+        if activeStyle == .stealthPureBlack { applyPhysicalDisplayHardwareSleep() }
+    }
+
     private func rebuildWindows(style: Style) {
-        for win in windows {
-            win.orderOut(nil)
-            win.close()
-        }
-        windows.removeAll()
+        let manager = VirtualDisplayAndPowerManager.shared
+        let virtualID = manager.virtualDisplayID
+        let isolation = manager.privacyIsolation
+        let targets = NSScreen.screens.compactMap { screen -> (PrivacyCurtainTarget, NSScreen)? in
+            let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            let target = PrivacyCurtainTarget(id: id, frame: screen.frame)
+            return target.needsCover(virtualID: virtualID, stealth: style == .stealthPureBlack, isolation: isolation)
+                ? (target, screen) : nil
+        }.sorted { ($0.0.id ?? 0) < ($1.0.id ?? 0) }
+        let required = targets.map { $0.0 }
+        guard displayedStyle != style || coveredScreens != required ||
+                !zip(windows, required).allSatisfy({ $0.isVisible && $0.frame == $1.frame }) else { return }
+        // 新遮罩到位后再移除旧遮罩，重复的系统通知不重建窗口，也不触发多余的重新采集。
+        let previous = windows
+        windows = []
+        displayedStyle = style
+        coveredScreens = required
 
         let shieldLevel = NSWindow.Level(rawValue: max(
             NSWindow.Level.screenSaver.rawValue,
             Int(CGShieldingWindowLevel())
         ))
 
-        let activeVirtualID = VirtualDisplayAndPowerManager.shared.virtualDisplayID
         var ids: Set<CGWindowID> = []
-        for screen in NSScreen.screens {
-            let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-            // 已被离线隐藏的物理屏不在 NSScreen.screens 中；对虚拟显示器自身无需叠加纯黑遮罩窗口（仅在仍有在线物理屏时为其加盖防窥层）
-            if style == .stealthPureBlack, let activeVirtualID, screenID == activeVirtualID {
-                continue
-            }
+        for (_, screen) in targets {
             let win = NSWindow(
                 contentRect: screen.frame,
                 styleMask: [.borderless],
@@ -205,6 +218,10 @@ public final class CurtainOverlayController {
             }
         }
 
+        for win in previous {
+            win.orderOut(nil)
+            win.close()
+        }
         if ids != lastReportedWindowIDs {
             lastReportedWindowIDs = ids
             onExcludedWindowsChanged?(ids)
@@ -221,25 +238,12 @@ public final class CurtainOverlayController {
             for id in physicalIDs { brightness.dim(.current(id)) }
         }
 
-        // 只在物理屏在线时隐藏硬件光标。
-        if !physicalIDs.isEmpty {
-            if !isCursorHiddenByLock {
-                if CGDisplayHideCursor(CGMainDisplayID()) == .success {
-                    isCursorHiddenByLock = true
-                }
-            }
-        } else if isCursorHiddenByLock {
-            _ = CGDisplayShowCursor(CGMainDisplayID())
-            isCursorHiddenByLock = false
-        }
+        // CGDisplayHideCursor 会影响整个会话，包括用来采集的虚拟屏。
+        // 物理屏继续使用离线、防窥窗及背光保护，保留系统光标供远程画面合成。
         lastBlackoutReapplyTime = ProcessInfo.processInfo.systemUptime
     }
 
     private func restorePhysicalDisplayHardwareWake() {
-        if isCursorHiddenByLock {
-            _ = CGDisplayShowCursor(CGMainDisplayID())
-            isCursorHiddenByLock = false
-        }
         restoreCrashedBrightnessIfNeeded()
     }
 
@@ -375,37 +379,13 @@ public final class CurtainOverlayController {
 
     private func triggerEmergencyLocalUnlock() {
         localUnlockActive = true
+        VirtualDisplayAndPowerManager.shared.interruptPrivacyIsolation()
         EmergencyPauseStore.shared.pause()
         hideOverlays()
         onLocalEmergencyUnlock?()
     }
 
     private func installMonitorsIfNeeded() {
-        if screenChangeObserver == nil {
-            screenChangeObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didChangeScreenParametersNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self, self.isActive else { return }
-                self.rebuildWindows(style: self.activeStyle)
-                if self.activeStyle == .stealthPureBlack {
-                    self.applyPhysicalDisplayHardwareSleep()
-                }
-            }
-        }
-
-        if screenWakeObserver == nil {
-            screenWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.screensDidWakeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self, self.isActive, self.activeStyle == .stealthPureBlack else { return }
-                self.applyPhysicalDisplayHardwareSleep()
-            }
-        }
-
         // 辅助功能未开启时的兜底本地紧急解锁监听 (Ctrl + Option + Cmd + U)
         if localKeyMonitor == nil {
             localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -442,14 +422,8 @@ public final class CurtainOverlayController {
             NSEvent.removeMonitor(globalKeyMonitor)
             self.globalKeyMonitor = nil
         }
-        if let screenChangeObserver {
-            NotificationCenter.default.removeObserver(screenChangeObserver)
-            self.screenChangeObserver = nil
-        }
-        if let screenWakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(screenWakeObserver)
-            self.screenWakeObserver = nil
-        }
+        coveredScreens.removeAll()
+        displayedStyle = nil
         for win in windows {
             win.orderOut(nil)
             win.close()

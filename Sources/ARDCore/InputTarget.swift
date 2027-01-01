@@ -35,12 +35,19 @@ public struct InputTarget {
     }
 }
 
-/// 被控端只有一个系统输入源。交接只允许由新的明确操作发起，其他窗口的悬停不能打断拖拽。
+/// 拖动、按键或组合键尚未释放时，其他连接不能抢占系统输入源。
 public struct RemoteInputOwner {
     private var id: UUID?
     private var state = ForwardedInputState()
 
     public init() {}
+
+    public var protectedOwner: UUID? { state.hasHeldInput ? id : nil }
+
+    public func isBusy(for client: UUID) -> Bool {
+        if let owner = protectedOwner { return owner != client }
+        return false
+    }
 
     public mutating func release(_ client: UUID? = nil, reset: () -> Void) {
         guard let id, client == nil || client == id else { return }
@@ -51,11 +58,10 @@ public struct RemoteInputOwner {
 
     public mutating func accept(_ packet: InputPacket, from client: UUID, reset: () -> Void) -> Bool {
         if client != id {
+            guard !state.hasHeldInput else { return false }
             switch packet.kind {
-            case .keyUp, .leftMouseUp, .rightMouseUp, .otherMouseUp, .leftMouseDrag, .rightMouseDrag: return false
+            case .keyUp, .leftMouseUp, .rightMouseUp, .otherMouseUp, .leftMouseDrag, .rightMouseDrag, .otherMouseDrag: return false
             case .flagsChanged where packet.modifiers == 0: return false
-            case .mouseMove where id != nil:
-                guard !state.hasHeldInput else { return false }
             default: break
             }
             release(reset: reset)

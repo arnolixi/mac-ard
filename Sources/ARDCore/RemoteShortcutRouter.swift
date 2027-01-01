@@ -96,11 +96,21 @@ public struct RemoteModifierCodes {
 public struct ForwardedInputState {
     private var keys: Set<UInt16> = []
     private var mouseUps: Set<InputEventKind> = []
+    private var otherButtons: Set<UInt8> = []
     private var modifierCodes = RemoteModifierCodes()
     public private(set) var modifiers = CGEventFlags()
     public private(set) var lastPoint: (x: Float, y: Float) = (0, 0)
-    public var middleButtonDown: Bool { mouseUps.contains(.otherMouseUp) }
-    public var hasHeldInput: Bool { !keys.isEmpty || !mouseUps.isEmpty || !modifiers.isEmpty }
+    public var middleButtonDown: Bool { otherButtons.contains(2) }
+    public func isButtonDown(_ button: UInt8) -> Bool {
+        switch button {
+        case 0: return mouseUps.contains(.leftMouseUp)
+        case 1: return mouseUps.contains(.rightMouseUp)
+        default: return otherButtons.contains(button)
+        }
+    }
+    public var hasHeldInput: Bool {
+        !keys.isEmpty || !mouseUps.isEmpty || !otherButtons.isEmpty || !modifiers.isEmpty
+    }
 
     public init() {}
 
@@ -117,8 +127,13 @@ public struct ForwardedInputState {
             return true
         case .leftMouseDown: mouseUps.insert(.leftMouseUp)
         case .rightMouseDown: mouseUps.insert(.rightMouseUp)
-        case .otherMouseDown: mouseUps.insert(.otherMouseUp)
-        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+        case .otherMouseDown:
+            guard (2...4).contains(packet.buttonNumber), otherButtons.insert(packet.buttonNumber).inserted else { return false }
+        case .otherMouseUp:
+            guard otherButtons.remove(packet.buttonNumber) != nil else { return false }
+        case .otherMouseDrag:
+            guard otherButtons.contains(packet.buttonNumber) else { return false }
+        case .leftMouseUp, .rightMouseUp:
             guard mouseUps.remove(packet.kind) != nil else { return false }
         case .leftMouseDrag:
             guard mouseUps.contains(.leftMouseUp) else { return false }
@@ -134,6 +149,10 @@ public struct ForwardedInputState {
     public mutating func releaseAll() -> [InputPacket] {
         var packets = mouseUps.map {
             InputPacket(kind: $0, normX: lastPoint.x, normY: lastPoint.y, modifiers: modifiers.rawValue)
+        }
+        for button in otherButtons.sorted() {
+            packets.append(InputPacket(kind: .otherMouseUp, normX: lastPoint.x, normY: lastPoint.y,
+                                       modifiers: modifiers.rawValue, buttonNumber: button))
         }
         for code in keys {
             packets.append(InputPacket(kind: .keyUp, keyCode: code, modifiers: modifiers.rawValue))

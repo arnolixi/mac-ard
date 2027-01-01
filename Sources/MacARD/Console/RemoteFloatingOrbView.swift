@@ -13,6 +13,7 @@ public struct RemoteFloatingOrbView: View {
 
     @Binding public var controlModeEnabled: Bool
     @Binding var isCommandHeld: Bool
+    @Binding var pointerOverTools: Bool
     let canForwardInput: Bool
     public let isFullScreen: Bool
     public let currentScalingMode: CanvasScalingMode
@@ -26,8 +27,8 @@ public struct RemoteFloatingOrbView: View {
 
     @State private var isMenuOpen: Bool = false
     @State private var isHoveringHUD: Bool = false
-    @State private var isDragging: Bool = false
-    @State private var dragTranslation: CGSize = .zero
+    @GestureState private var dragTranslation: CGSize = .zero
+    private var isDragging: Bool { dragTranslation != .zero }
     @State private var lastTriggeredLabel: String?
 
     private var activeOpacity: Double {
@@ -43,7 +44,7 @@ public struct RemoteFloatingOrbView: View {
             let containerH = max(340, geo.size.height)
             // 全屏时默认避开顶部 0..24pt 系统自动下拉菜单栏触发区，防止与系统菜单栏互相遮挡
             let minTop: CGFloat = isFullScreen ? 30 : 10
-            let maxTop: CGFloat = max(minTop, containerH - (isMenuOpen ? 330 : 54))
+            let maxTop: CGFloat = max(minTop, containerH - (isMenuOpen || isCommandHeld ? 330 : 54))
             let halfSafeWidth: CGFloat = {
                 if isMenuOpen || isCommandHeld { return min(containerW * 0.48, 262) }
                 if isCompactChipMode { return 115 }
@@ -85,7 +86,11 @@ public struct RemoteFloatingOrbView: View {
             .animation(.spring(response: 0.22, dampingFraction: 0.86), value: isMenuOpen)
             .animation(.spring(response: 0.22, dampingFraction: 0.86), value: isCompactChipMode)
         }
+        .onChange(of: isHoveringHUD || isDragging) { _, active in
+            pointerOverTools = active
+        }
         .onDisappear {
+            pointerOverTools = false
             releaseHeldCommandIfNeeded()
         }
     }
@@ -154,8 +159,6 @@ public struct RemoteFloatingOrbView: View {
                     session.triggerSwitchSpace(left: true)
                     flashToast("左桌面")
                 }
-                .disabled(!canForwardInput)
-
                 transparentLayerButton(symbol: "rectangle.3.group", title: "调度中心") {
                     session.triggerMissionControl()
                     flashToast("调度中心")
@@ -181,8 +184,8 @@ public struct RemoteFloatingOrbView: View {
                     session.triggerSwitchSpace(left: false)
                     flashToast("右桌面")
                 }
-                .disabled(!canForwardInput)
             }
+            .disabled(!canForwardInput)
 
             thinVerticalDivider
 
@@ -574,19 +577,16 @@ public struct RemoteFloatingOrbView: View {
 
     private func hudDragGesture(in containerSize: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named("RemoteSessionSpace"))
-            .onChanged { value in
-                isDragging = true
-                dragTranslation = value.translation
+            .updating($dragTranslation) { value, translation, _ in
+                translation = value.translation
             }
             .onEnded { value in
-                isDragging = false
                 let w = max(520, containerSize.width)
                 let h = max(340, containerSize.height)
                 let newX = (CGFloat(horizontalRatio) * w) + value.translation.width
                 let newY = (CGFloat(verticalRatio) * h) + value.translation.height
                 horizontalRatio = Double(min(0.86, max(0.14, newX / w)))
                 verticalRatio = Double(min(0.88, max(0.02, newY / h)))
-                dragTranslation = .zero
             }
     }
 

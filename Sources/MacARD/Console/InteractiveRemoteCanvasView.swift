@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import AVFoundation
 import ARDCore
 import Carbon
 import Foundation
@@ -23,7 +24,11 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         }
     }
     public var scalingMode: CanvasScalingMode = .aspectFit {
-        didSet { surfaceView.scalingMode = scalingMode }
+        didSet {
+            guard oldValue != scalingMode else { return }
+            surfaceView.scalingMode = scalingMode
+            updateCursorRegion()
+        }
     }
 
     public var onInputPacket: ((InputPacket) -> Void)?
@@ -32,6 +37,34 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     public var onEscapeReleaseShortcut: (() -> Void)?
     public var onDroppedFileURLs: (([URL]) -> Void)?
 
+    // 用 AppKit 的视图光标区，避免系统全局 hide/unhide 计数影响其他窗口。
+    private let videoCursor = NSCursor(image: NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+        NSColor.clear.setFill()
+        rect.fill(using: .copy)
+        return true
+    }, hotSpot: .zero)
+    private var cursorInStream = false
+    private var hasValidStream = false
+    private var presentationReady = false
+    private var cursorWatch = RemoteCursorWatch()
+    private var cursorCheck: DispatchWorkItem?
+    private var renderCheck: DispatchWorkItem?
+    private var scroll = RemoteScrollAccumulator()
+    private var lastScrollPoint: (Float, Float)?
+    private var trackingMenu = false
+    fileprivate var reportPresentation: ((Bool) -> Void)?
+    fileprivate var remoteRTT: (() -> Int)?
+    fileprivate var supportsExtendedInput = false
+    private var isTrackingInput = false
+    fileprivate var pointerOverTools = false {
+        didSet {
+            guard pointerOverTools != oldValue else { return }
+            localPointerInteractionChanged()
+        }
+    }
+    private var draggingLocalFiles = false {
+        didSet { if draggingLocalFiles != oldValue { localPointerInteractionChanged() } }
+    }
     private var trackingArea: NSTrackingArea?
     private let minMouseInterval: TimeInterval = 0.006 // ~165Hz 采样上限，兼顾 ProMotion 120Hz 丝滑跟手与带宽控制
     private var lastMoveSentTime: TimeInterval = 0
@@ -64,6 +97,8 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     deinit {
+        renderCheck?.cancel()
+        cursorCheck?.cancel()
         trailingMouseWorkItem?.cancel()
         teardownEventTap()
         releaseSymbolicHotKeyPassthrough()
@@ -76,7 +111,16 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         surfaceView.autoresizingMask = [.width, .height]
         addSubview(surfaceView)
 
+        surfaceView.onStreamStateChanged = { [weak self] valid, included in
+            guard let self else { return }
+            let newlyEmbedded = self.isTrackingInput && !self.cursorInStream && included
+            self.hasValidStream = valid
+            self.cursorInStream = included
+            self.updatePresentation()
+            if newlyEmbedded { self.alignPointerIfNeeded() }
+        }
         surfaceView.onRemoteDimensionsChanged = { [weak self] size in
+            self?.updateCursorRegion()
             self?.onRemoteLogicalSizeChanged?(size)
         }
 
@@ -86,6 +130,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     public override func layout() {
         super.layout()
         surfaceView.frame = bounds
+        updateCursorRegion()
         reportViewportPixelsIfNeeded()
     }
 
@@ -104,6 +149,8 @@ public final class InteractiveRemoteCanvasNSView: NSView {
             win.acceptsMouseMovedEvents = true
             restoreFirstResponderIfNeeded()
             installWindowObservers(for: win)
+            // 图层可能在视图移窗期间已经完成首帧，补查错过的就绪通知。
+            if hasValidStream { updatePresentation() }
         }
         reportViewportPixelsIfNeeded()
         updateSystemShortcutInterception()
@@ -111,6 +158,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
 
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        updateCursorRegion()
         reportViewportPixelsIfNeeded()
     }
 
@@ -129,10 +177,175 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         trackingArea = area
     }
 
+    // 本机显示就绪独立于服务端首帧回执、控制权与观察模式，避免两端互相等待。
+    private var displayReady: Bool {
+        let layer = surfaceView.videoLayer
+        var ready: Bool?
+        if #available(macOS 14.4, *) { ready = layer.isReadyForDisplay }
+        return RemoteCursorRegion.presentationReady(hasReference: hasValidStream,
+            rendering: layer.sampleBufferRenderer.status == .rendering, layerReady: ready)
+    }
+
+    private func updatePresentation() {
+        let ready = displayReady
+        let becameReady = ready && !presentationReady
+        if ready || !hasValidStream {
+            renderCheck?.cancel()
+            renderCheck = nil
+        } else if renderCheck == nil {
+            // 有效 IDR 已入队但图层迟迟未就绪，静止画面也需要重新请求。
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.renderCheck = nil
+                guard self.hasValidStream, !self.displayReady, self.window?.isVisible == true else { return }
+                self.surfaceView.recoverIfStalled(at: self.surfaceView.lastSubmittedArrival)
+            }
+            renderCheck = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+        }
+        if !ready && presentationReady { releaseSystemShortcutInterception() }
+        presentationReady = ready
+        reportPresentation?(ready)
+        // 失效与恢复可能在同一 SwiftUI 刷新周期发生，不能只依靠 isControlEnabled 的 didSet。
+        if becameReady || (!isTrackingInput && shouldInterceptSystemHotKeys) {
+            updateSystemShortcutInterception()
+        }
+        if !ready || !cursorInStream { stopCursorWatch() }
+        updateCursorRegion()
+    }
+
+    private var inputRegion: CGRect? {
+        guard let window else { return nil }
+        return RemoteCursorRegion.rect(
+            includesCursor: true, displayReady: presentationReady,
+            controlling: isTrackingInput && shouldInterceptSystemHotKeys && !isHiddenOrHasHiddenAncestor,
+            localInteraction: pointerOverTools || draggingLocalFiles,
+            video: convert(surfaceView.activeVideoContentRect(), from: surfaceView),
+            visible: visibleRect, content: convert(window.contentLayoutRect, from: nil)
+        )
+    }
+
+    private var remoteCursorRect: CGRect? {
+        guard cursorInStream, !surfaceView.localCursorFallback else { return nil }
+        return inputRegion
+    }
+
+    private func localPointerInteractionChanged() {
+        if pointerOverTools || draggingLocalFiles {
+            cancelPendingHover()
+            cancelScroll()
+            stopCursorWatch()
+        }
+        updateCursorRegion()
+        if !pointerOverTools && !draggingLocalFiles { alignPointerIfNeeded() }
+    }
+
+    /// 新窗口、首次上屏、切回控制和关闭工具浮层都可能发生在鼠标静止时。
+    private func alignPointerIfNeeded() {
+        guard let window, cursorInStream else { return }
+        let location = window.mouseLocationOutsideOfEventStream
+        guard RemoteCursorRegion.canAlign(point: convert(location, from: nil), region: inputRegion,
+                                         heldInput: forwarded.hasHeldInput, buttons: NSEvent.pressedMouseButtons,
+                                         editingText: window.firstResponder is NSTextView),
+              let (x, y) = surfaceView.normalizedRemotePoint(from: surfaceView.convert(location, from: nil)) else { return }
+        cancelPendingHover()
+        // 主动对齐本身不能启动停滞判定；远端光标可能已在该位置。
+        forward(InputPacket(kind: .mouseMove, normX: x, normY: y, modifiers: physicalModifiers.rawValue),
+                monitorMovement: false)
+    }
+
+    private func notePointerMovement() {
+        guard cursorInStream, presentationReady, !pointerOverTools, !draggingLocalFiles else { return }
+        if let delay = cursorWatch.moved(at: Self.now, rttMs: remoteRTT?() ?? 0) {
+            scheduleCursorCheck(after: delay)
+        }
+    }
+
+    private static var now: Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+
+    private func scheduleCursorCheck(after delay: Double) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.cursorCheck = nil
+            guard self.shouldInterceptSystemHotKeys, self.cursorInStream else {
+                self.stopCursorWatch()
+                return
+            }
+            let lastFrame = self.surfaceView.lastSubmittedArrival
+            let action = self.cursorWatch.check(at: Self.now, lastFrame: lastFrame)
+            switch action {
+            case .idle: break
+            case .checkAfter(let delay): self.scheduleCursorCheck(after: delay)
+            case .requestRefresh:
+                self.surfaceView.onNeedsKeyFrame?()
+                self.scheduleCursorCheck(after: 0.10)
+            case .suspendUntilKeyFrame:
+                self.surfaceView.recoverIfStalled(at: lastFrame)
+                // 与恢复请求撞车的新画面无需清空解码器，也须撤销临时本机箭头。
+                self.scheduleCursorCheck(after: 0.10)
+                return
+            }
+            if self.surfaceView.localCursorFallback != self.cursorWatch.usesLocalCursor {
+                self.surfaceView.localCursorFallback = self.cursorWatch.usesLocalCursor
+                self.updateCursorRegion()
+            }
+        }
+        cursorCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func stopCursorWatch() {
+        cursorCheck?.cancel()
+        cursorCheck = nil
+        cursorWatch = RemoteCursorWatch()
+        surfaceView.localCursorFallback = false
+    }
+
+    public override func resetCursorRects() {
+        super.resetCursorRects()
+        if let rect = remoteCursorRect { addCursorRect(rect, cursor: videoCursor) }
+    }
+
+    private func restoreLocalCursorIfNeeded() {
+        if NSCursor.current === videoCursor { NSCursor.arrow.set() }
+    }
+
+    private func updateCursorRegion() {
+        if let window {
+            window.invalidateCursorRects(for: self)
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            if remoteCursorRect?.contains(point) == true { return }
+        }
+        restoreLocalCursorIfNeeded()
+    }
+
+    private func cancelPendingHover() {
+        guard pendingTrailingMousePacket?.kind == .mouseMove, !forwarded.middleButtonDown else { return }
+        trailingMouseWorkItem?.cancel()
+        trailingMouseWorkItem = nil
+        pendingTrailingMousePacket = nil
+    }
+
     // MARK: - System Shortcut Interception (CGEventTap + Carbon SymbolicHotKey)
 
     private func installWindowObservers(for win: NSWindow) {
         let nc = NotificationCenter.default
+        if #available(macOS 14.4, *) {
+            windowObservers.append(nc.addObserver(forName: .AVSampleBufferDisplayLayerReadyForDisplayDidChange,
+                                                  object: surfaceView.videoLayer, queue: .main) { [weak self] _ in
+                self?.updatePresentation()
+            })
+        }
+        windowObservers.append(nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.window?.isKeyWindow == true else { return }
+            self.trackingMenu = true
+            self.releaseSystemShortcutInterception()
+        })
+        windowObservers.append(nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.trackingMenu else { return }
+            self.trackingMenu = false
+            self.updateSystemShortcutInterception()
+        })
         windowObservers.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main) { [weak self] _ in
             self?.restoreFirstResponderIfNeeded()
             self?.updateSystemShortcutInterception()
@@ -162,6 +375,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
             nc.removeObserver(obs)
         }
         windowObservers.removeAll()
+        trackingMenu = false
     }
 
     private func restoreFirstResponderIfNeeded() {
@@ -177,7 +391,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     private var shouldInterceptSystemHotKeys: Bool {
-        isControlEnabled
+        isControlEnabled && presentationReady && displayReady && !trackingMenu
             && sessionReady?() != false
             && (window?.isKeyWindow == true)
             && (window?.attachedSheet == nil)
@@ -190,6 +404,11 @@ public final class InteractiveRemoteCanvasNSView: NSView {
             return
         }
 
+        if !isTrackingInput {
+            isTrackingInput = true
+            updateCursorRegion()
+            alignPointerIfNeeded()
+        }
         restoreFirstResponderIfNeeded()
         let axTrusted = AXIsProcessTrusted()
 
@@ -211,11 +430,16 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     private func releaseSystemShortcutInterception() {
+        let wasTracking = isTrackingInput
+        isTrackingInput = false
+        stopCursorWatch()
+        draggingLocalFiles = false
+        updateCursorRegion()
         if let port = eventTapPort {
             CGEvent.tapEnable(tap: port, enable: false)
         }
         releaseSymbolicHotKeyPassthrough()
-        releaseForwardedInput()
+        if wasTracking || forwarded.hasHeldInput || commandHeld { releaseForwardedInput() }
     }
 
     private func releaseSymbolicHotKeyPassthrough() {
@@ -357,15 +581,26 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         }
     }
 
-    private func forward(_ packet: InputPacket) {
+    private func forward(_ packet: InputPacket, monitorMovement: Bool = true) {
         var outgoing = packet
         if commandHeld {
             outgoing = InputPacket(kind: packet.kind, normX: packet.normX, normY: packet.normY,
                                    deltaX: packet.deltaX, deltaY: packet.deltaY,
                                    keyCode: packet.keyCode, clickCount: packet.clickCount,
-                                   modifiers: packet.modifiers | CGEventFlags.maskCommand.rawValue)
+                                   modifiers: packet.modifiers | CGEventFlags.maskCommand.rawValue,
+                                   buttonNumber: packet.buttonNumber, scrollPhase: packet.scrollPhase,
+                                   momentumPhase: packet.momentumPhase)
+            outgoing.feedbackID = packet.feedbackID
         }
-        if forwarded.accept(outgoing) { onInputPacket?(outgoing) }
+        let moved = outgoing.normX != forwarded.lastPoint.x || outgoing.normY != forwarded.lastPoint.y
+        guard forwarded.accept(outgoing) else { return }
+        onInputPacket?(outgoing)
+        if monitorMovement && moved {
+            switch outgoing.kind {
+            case .mouseMove, .leftMouseDrag, .rightMouseDrag, .otherMouseDrag: notePointerMovement()
+            default: break
+            }
+        }
     }
 
     private func forwardKey(_ kind: InputEventKind, code: UInt16, modifiers: UInt64) {
@@ -387,6 +622,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     fileprivate func releaseForwardedInput() {
+        cancelScroll()
         trailingMouseWorkItem?.cancel()
         trailingMouseWorkItem = nil
         pendingTrailingMousePacket = nil
@@ -419,6 +655,9 @@ public final class InteractiveRemoteCanvasNSView: NSView {
 
     private func dispatchOrCoalesceMousePacket(_ packet: InputPacket, immediate: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
+        if let pending = pendingTrailingMousePacket, pending.kind != packet.kind || pending.buttonNumber != packet.buttonNumber {
+            flushPendingMouseMoveBeforeAction()
+        }
         if immediate {
             trailingMouseWorkItem?.cancel()
             trailingMouseWorkItem = nil
@@ -465,10 +704,29 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         }
     }
 
+    public override func mouseEntered(with event: NSEvent) {
+        // 鼠标刚进入视频就同步热点，不等到下一次点击才移动远程指针。
+        alignPointerIfNeeded()
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        cancelPendingHover()
+        cancelScroll()
+        restoreLocalCursorIfNeeded()
+    }
+
     public override func mouseMoved(with event: NSEvent) {
-        guard shouldInterceptSystemHotKeys else { return }
+        guard inputRegion?.contains(convert(event.locationInWindow, from: nil)) == true else {
+            cancelPendingHover()
+            restoreLocalCursorIfNeeded()
+            return
+        }
         let pt = surfaceView.convert(event.locationInWindow, from: nil)
-        guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: false) else { return }
+        guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: false) else {
+            cancelPendingHover()
+            restoreLocalCursorIfNeeded()
+            return
+        }
         dispatchOrCoalesceMousePacket(InputPacket(
             kind: .mouseMove,
             normX: nx,
@@ -506,45 +764,61 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     public override func otherMouseDown(with event: NSEvent) {
-        guard event.buttonNumber == 2 else { return }
-        sendMouseEvent(event, kind: .otherMouseDown, clamp: false, immediate: true)
+        guard let button = RemoteCursorRegion.button(event.buttonNumber, extended: supportsExtendedInput) else { return }
+        sendMouseEvent(event, kind: .otherMouseDown, clamp: false, immediate: true, button: button)
     }
 
     public override func otherMouseDragged(with event: NSEvent) {
-        // 兼容旧包格式，被控端通过已按下的中键识别此移动为拖拽。
-        guard event.buttonNumber == 2, forwarded.middleButtonDown else { return }
-        sendMouseEvent(event, kind: .mouseMove, clamp: true, immediate: false)
+        guard let button = RemoteCursorRegion.button(event.buttonNumber, extended: supportsExtendedInput),
+              forwarded.isButtonDown(button) else { return }
+        sendMouseEvent(event, kind: supportsExtendedInput ? .otherMouseDrag : .mouseMove,
+                       clamp: true, immediate: false, button: button)
     }
 
     public override func otherMouseUp(with event: NSEvent) {
-        guard event.buttonNumber == 2 else { return }
-        sendMouseEvent(event, kind: .otherMouseUp, clamp: true, immediate: true)
+        guard let button = RemoteCursorRegion.button(event.buttonNumber, extended: supportsExtendedInput) else { return }
+        sendMouseEvent(event, kind: .otherMouseUp, clamp: true, immediate: true, button: button)
     }
 
     public override func scrollWheel(with event: NSEvent) {
-        guard shouldInterceptSystemHotKeys else { return }
+        guard inputRegion?.contains(convert(event.locationInWindow, from: nil)) == true else {
+            cancelScroll()
+            return
+        }
         flushPendingMouseMoveBeforeAction()
         let pt = surfaceView.convert(event.locationInWindow, from: nil)
-        guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: false) else { return }
-
-        let multiplier: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 14.0
-        let dx = Float(event.scrollingDeltaX * multiplier)
-        let dy = Float(event.scrollingDeltaY * multiplier)
-        guard abs(dx) >= 0.5 || abs(dy) >= 0.5 else { return }
-
-        forward(InputPacket(
-            kind: .scrollWheel,
-            normX: nx,
-            normY: ny,
-            deltaX: dx,
-            deltaY: dy,
-            modifiers: cgModifiers(from: event.modifierFlags)
-        ))
+        guard let point = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: false) else { return }
+        lastScrollPoint = point
+        guard let delta = scroll.consume(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
+            precise: event.hasPreciseScrollingDeltas, phase: UInt8(truncatingIfNeeded: event.phase.rawValue),
+            momentum: UInt8(truncatingIfNeeded: event.momentumPhase.rawValue), extended: supportsExtendedInput) else { return }
+        forward(InputPacket(kind: .scrollWheel, normX: point.0, normY: point.1, deltaX: delta.x, deltaY: delta.y,
+                            modifiers: cgModifiers(from: event.modifierFlags),
+                            scrollPhase: delta.phase, momentumPhase: delta.momentum))
     }
 
-    private func sendMouseEvent(_ event: NSEvent, kind: InputEventKind, clamp: Bool, immediate: Bool) {
+    private func cancelScroll() {
+        defer { lastScrollPoint = nil }
+        guard let end = scroll.cancel(), let point = lastScrollPoint else { return }
+        forward(InputPacket(kind: .scrollWheel, normX: point.0, normY: point.1,
+                            modifiers: physicalModifiers.rawValue, scrollPhase: end.phase, momentumPhase: end.momentum))
+    }
+
+    private func sendMouseEvent(_ event: NSEvent, kind: InputEventKind, clamp: Bool, immediate: Bool, button: UInt8 = 2) {
         guard shouldInterceptSystemHotKeys else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        if !clamp && inputRegion?.contains(local) != true { return }
         let pt = surfaceView.convert(event.locationInWindow, from: nil)
+        // 按下时必须位于画面内，已捕获的拖拽和抬起即使出界也须配对发送。
+        if kind == .leftMouseDrag || kind == .rightMouseDrag || kind == .mouseMove || kind == .otherMouseDrag {
+            let number: UInt8 = kind == .leftMouseDrag ? 0 : (kind == .rightMouseDrag ? 1 : button)
+            guard forwarded.isButtonDown(number) else { return }
+            if remoteCursorRect?.contains(local) == true {
+                if NSCursor.current !== videoCursor { videoCursor.set() }
+            } else {
+                restoreLocalCursorIfNeeded()
+            }
+        }
         let isRelease = kind == .leftMouseUp || kind == .rightMouseUp || kind == .otherMouseUp
         guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: clamp)
                 ?? (isRelease ? forwarded.lastPoint : nil) else { return }
@@ -553,7 +827,8 @@ public final class InteractiveRemoteCanvasNSView: NSView {
             normX: nx,
             normY: ny,
             clickCount: UInt8(clamping: max(1, event.clickCount)),
-            modifiers: cgModifiers(from: event.modifierFlags)
+            modifiers: cgModifiers(from: event.modifierFlags),
+            buttonNumber: button
         ), immediate: immediate)
     }
 
@@ -619,10 +894,20 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     // MARK: - Drag & Drop File Upload
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingLocalFiles = true
         return .copy
     }
 
+    public override func draggingExited(_ sender: NSDraggingInfo?) {
+        draggingLocalFiles = false
+    }
+
+    public override func draggingEnded(_ sender: NSDraggingInfo) {
+        draggingLocalFiles = false
+    }
+
     public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer { draggingLocalFiles = false }
         guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [
             .urlReadingFileURLsOnly: true
         ]) as? [URL], !urls.isEmpty else {
@@ -654,6 +939,7 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
     public let session: RemotePeerSession
     let renderDiagnostics: RenderDiagnosticsSource
     public let isControlEnabled: Bool
+    let pointerOverTools: Bool
     @Binding var commandHeld: Bool
     public let scalingMode: CanvasScalingMode
     public let onRemoteLogicalSizeChanged: (CGSize) -> Void
@@ -678,15 +964,23 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
 
     public static func dismantleNSView(_ nsView: InteractiveRemoteCanvasNSView, coordinator: Coordinator) {
         nsView.isControlEnabled = false
+        nsView.reportPresentation = nil
         coordinator.detach()
     }
 
     private func updateCallbacks(_ view: InteractiveRemoteCanvasNSView) {
         renderDiagnostics.surface = view.surfaceView
         view.onInputPacket = { [weak session] pkt in session?.sendInput(pkt) }
+        view.reportPresentation = { [weak session] ready in
+            guard let session, session.presentationReady != ready else { return }
+            session.setPresentationReady(ready)
+        }
+        view.remoteRTT = { [weak session] in session?.pingRTTMs ?? 0 }
+        view.supportsExtendedInput = session.supportsExtendedInput
         view.onCancelPendingPaste = { [weak session] in session?.cancelPendingPaste() }
         view.sessionReady = { [weak session] in session?.readyForRemoteInput == true }
         view.onReleaseCommand = { [binding = $commandHeld] in binding.wrappedValue = false }
+        view.pointerOverTools = pointerOverTools
         view.isControlEnabled = isControlEnabled
         view.setCommandHeld(commandHeld && isControlEnabled)
         view.scalingMode = scalingMode
@@ -705,12 +999,16 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
         func attach(view: InteractiveRemoteCanvasNSView, session: RemotePeerSession) {
             if boundSession === session, token != nil { return }
             view.releaseForwardedInput()
+            if boundSession != nil { view.surfaceView.resetDecoder() }
             detach()
             boundSession = session
             view.surfaceView.onNeedsKeyFrame = { [weak self] in
                 self?.boundSession?.requestKeyFrame()
             }
             // 若缓存已是正式高清关键帧则立即回放实现 0ms 秒开；若无缓存或仍为屏幕墙缩略图则等待升档关键帧并在 500ms 后兜底补求。
+            let submitted: (UInt64, DispatchTime) -> Void = { [weak session] timestamp, time in
+                session?.noteFrameSubmitted(timestampUs: timestamp, at: time)
+            }
             token = session.videoFeed.addListener(
                 replayCachedKeyFrame: true,
                 skipWallPreviewCache: !session.videoSettings.adaptiveResolution,
@@ -722,7 +1020,7 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
                 if packet.looksLikeWallPreview, self?.boundSession?.videoSettings.adaptiveResolution != true {
                     return
                 }
-                view?.surfaceView.enqueue(packet, measureSubmission: true)
+                view?.surfaceView.enqueue(packet, measureSubmission: true, onSubmitted: submitted)
             }
         }
 

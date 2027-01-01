@@ -8,19 +8,28 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
     private var consoleVisible = false
     private var activeRemoteWindowCount = 0
     private var recoveryObserver: NSObjectProtocol?
+    private var wakeObservers: [NSObjectProtocol] = []
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         AppShutdown.shared.installTerminationSignals()
         _ = DisplayHiDPIManager.shared
         VirtualDisplayAndPowerManager.shared.restoreDisconnectedPhysicalDisplaysIfNeeded()
+        VirtualDisplayAndPowerManager.shared.observeDisplayChanges()
         DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
         CurtainOverlayController.shared.restoreCrashedBrightnessIfNeeded()
-        recoveryObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-        ) { _ in
+        let refreshDisplays: @Sendable (Notification) -> Void = { _ in
+            // 热插拔和唤醒时先关远控门，再检查屏幕；原本无头的机器可能完全没有恢复记录。
+            VirtualDisplayAndPowerManager.shared.displayConfigurationChanged()
+            CurtainOverlayController.shared.refreshPrivacyProtection()
             guard !DisplayRecoveryJournal.shared.restored else { return }
             VirtualDisplayAndPowerManager.shared.retryRecoveryAfterDisplayChange()
             CurtainOverlayController.shared.restoreCrashedBrightnessIfNeeded()
+        }
+        recoveryObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main, using: refreshDisplays
+        )
+        wakeObservers = [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification].map { name in
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main, using: refreshDisplays)
         }
         PermissionsManager.shared.migrateStaleTCCIfNeeded()
         PermissionsManager.shared.refresh()
@@ -39,6 +48,8 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         if let recoveryObserver { NotificationCenter.default.removeObserver(recoveryObserver) }
+        for observer in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        VirtualDisplayAndPowerManager.shared.stopObservingDisplayChanges()
         AppShutdown.shared.prepareForExit()
     }
 

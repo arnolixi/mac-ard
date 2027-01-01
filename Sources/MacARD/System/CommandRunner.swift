@@ -121,12 +121,22 @@ enum CommandRunner {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["LANG"] = "en_US.UTF-8"
-        var arguments = ["/bin/zsh", "-c", command].map { strdup($0) } + [nil]
-        var environment = env.map { strdup($0.key + "=" + $0.value) } + [nil]
+        // 在不同版本的 Darwin 模块下都显式分离 Swift 字符串与以 nil 结尾的 C 数组。
+        func vector(_ strings: [String]) -> [UnsafeMutablePointer<CChar>?] {
+            var pointers: [UnsafeMutablePointer<CChar>?] = strings.map { string in
+                string.withCString { pointer in Darwin.strdup(pointer) }
+            }
+            pointers.append(nil)
+            return pointers
+        }
+        var arguments = vector(["/bin/zsh", "-c", command])
+        var environment = vector(env.map { $0.key + "=" + $0.value })
         defer {
             for ptr in arguments { free(ptr) }
             for ptr in environment { free(ptr) }
         }
+        guard !arguments.dropLast().contains(where: { $0 == nil }),
+              !environment.dropLast().contains(where: { $0 == nil }) else { throw POSIXError(.ENOMEM) }
         var pid: pid_t = 0
         try check(posix_spawn(&pid, "/bin/zsh", &actions, &attributes, &arguments, &environment))
         return pid

@@ -3,6 +3,15 @@ import ARDCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension RemotePeerSession {
+    var readyForRemoteInput: Bool {
+        state.isConnected && inputTargetReady && !waitingForRemoteFrame
+            && telemetry?.screenRecordingGranted == true
+            && telemetry?.accessibilityGranted == true
+            && telemetry?.videoStartupStatus?.failed != true
+    }
+}
+
 /// 远程桌面主会话视图：
 /// - 全屏彻底零黑边铺满，废除与 macOS 系统顶栏打架的顶部隐藏条，统一由侧边可拖拽「极简悬浮球 (RemoteFloatingOrbView)」承载实时连接仪表、远程系统快捷键与画质快切
 /// - 窗口模式保留清爽极简顶栏，并支持随时显示/隐藏侧边快捷悬浮球
@@ -12,6 +21,8 @@ public struct RemoteSessionWindowView: View {
 
     @AppStorage("macard.floatingOrb.visibleInWindow") private var showOrbInWindow: Bool = true
     @State private var controlModeEnabled: Bool = true
+    @State private var commandHeld = false
+    @State private var inputFormat: VideoReceptionStats.Format?
     @State private var showingDeviceConfiguration = false
     @State private var remoteLogicalSize: CGSize = .zero
     @State private var isFullScreen: Bool = false
@@ -27,6 +38,11 @@ public struct RemoteSessionWindowView: View {
         session.devicePreferences.scalingMode ?? (isFullScreen ? .fillScreen : .aspectFit)
     }
 
+    private var canForwardInput: Bool {
+        controlModeEnabled && !showingDeviceConfiguration && !showingFileImporter
+            && inputFormat != nil && session.readyForRemoteInput
+    }
+
     public var body: some View {
         ZStack(alignment: .top) {
             MinimalTheme.canvasDark
@@ -35,9 +51,8 @@ public struct RemoteSessionWindowView: View {
             if session.state.isConnected {
                 InteractiveRemoteCanvasRepresentable(
                     session: session,
-                    isControlEnabled: controlModeEnabled && !showingDeviceConfiguration
-                        && session.telemetry?.screenRecordingGranted != false
-                        && session.telemetry?.videoStartupStatus?.failed != true,
+                    isControlEnabled: canForwardInput,
+                    commandHeld: $commandHeld,
                     scalingMode: scalingMode,
                     onRemoteLogicalSizeChanged: { logicalSize in
                         let aspectChanged = abs(logicalSize.width - remoteLogicalSize.width) > 2
@@ -68,6 +83,8 @@ public struct RemoteSessionWindowView: View {
                     RemoteFloatingOrbView(
                         session: session,
                         controlModeEnabled: $controlModeEnabled,
+                        isCommandHeld: $commandHeld,
+                        canForwardInput: canForwardInput,
                         isFullScreen: isFullScreen,
                         currentScalingMode: scalingMode,
                         onToggleFullScreen: {
@@ -140,6 +157,11 @@ public struct RemoteSessionWindowView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
+        }
+        // 只订阅首帧和格式变化，避免随每次速率刷新重建工具栏。
+        .onReceive(session.liveMetrics.$videoFormat.removeDuplicates()) { inputFormat = $0 }
+        .onChange(of: canForwardInput) { _, enabled in
+            if !enabled { commandHeld = false }
         }
         .onDisappear {
             if let win = hostNSWindow {

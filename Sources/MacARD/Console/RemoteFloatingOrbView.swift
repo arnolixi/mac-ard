@@ -11,6 +11,8 @@ public struct RemoteFloatingOrbView: View {
     @ObservedObject private var permissions = PermissionsManager.shared
 
     @Binding public var controlModeEnabled: Bool
+    @Binding var isCommandHeld: Bool
+    let canForwardInput: Bool
     public let isFullScreen: Bool
     public let currentScalingMode: CanvasScalingMode
     public let onToggleFullScreen: () -> Void
@@ -25,7 +27,6 @@ public struct RemoteFloatingOrbView: View {
     @State private var isHoveringHUD: Bool = false
     @State private var isDragging: Bool = false
     @State private var dragTranslation: CGSize = .zero
-    @State private var isCommandHeld: Bool = false
     @State private var lastTriggeredLabel: String?
 
     private var activeOpacity: Double {
@@ -148,9 +149,11 @@ public struct RemoteFloatingOrbView: View {
             // 中部：透明图层核心系统按钮（左桌面 | 调度中心 | App | 桌面 | 应用程序窗口 | 右桌面）
             HStack(spacing: 3) {
                 transparentIconButton(symbol: "chevron.left", help: "向左切换远程桌面 (⌃←)") {
+                    releaseHeldCommandIfNeeded()
                     session.triggerSwitchSpace(left: true)
                     flashToast("左桌面")
                 }
+                .disabled(!canForwardInput)
 
                 transparentLayerButton(symbol: "rectangle.3.group", title: "调度中心") {
                     session.triggerMissionControl()
@@ -173,9 +176,11 @@ public struct RemoteFloatingOrbView: View {
                 }
 
                 transparentIconButton(symbol: "chevron.right", help: "向右切换远程桌面 (⌃→)") {
+                    releaseHeldCommandIfNeeded()
                     session.triggerSwitchSpace(left: false)
                     flashToast("右桌面")
                 }
+                .disabled(!canForwardInput)
             }
 
             thinVerticalDivider
@@ -299,7 +304,7 @@ public struct RemoteFloatingOrbView: View {
                 }
 
                 Button {
-                    toggleHeldCommand()
+                    isCommandHeld.toggle()
                 } label: {
                     Text(isCommandHeld ? "松开 ⌘ 激活" : "按住 ⌘ 选窗")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -327,6 +332,7 @@ public struct RemoteFloatingOrbView: View {
                     .buttonStyle(.plain)
                 }
             }
+            .disabled(!canForwardInput)
 
             Divider().overlay(Color.white.opacity(0.12))
 
@@ -418,7 +424,7 @@ public struct RemoteFloatingOrbView: View {
                 }
                 menuIconTool(symbol: "lock.fill", help: "远程系统锁屏") {
                     session.sendAdminAction(.lockScreen)
-                    flashToast("已锁屏")
+                    flashToast("正在请求锁屏")
                 }
                 menuIconTool(symbol: "arrow.up.doc", help: "发送文件到远程 Downloads") {
                     isMenuOpen = false
@@ -607,24 +613,15 @@ public struct RemoteFloatingOrbView: View {
         }
     }
 
-    private func toggleHeldCommand() {
-        isCommandHeld.toggle()
-        let mods = isCommandHeld ? CGEventFlags.maskCommand.rawValue : 0
-        session.sendInput(InputPacket(kind: .flagsChanged, keyCode: 55, modifiers: mods))
-    }
-
     private func releaseHeldCommandIfNeeded() {
         guard isCommandHeld else { return }
         isCommandHeld = false
-        session.sendInput(InputPacket(kind: .flagsChanged, keyCode: 55, modifiers: 0))
     }
 
     private func tapKeyWhileCommandHeld(keyCode: UInt16, label: String) {
         let mods = CGEventFlags.maskCommand.rawValue
         session.sendInput(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: mods))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-            session.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: mods))
-        }
+        session.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: mods))
         flashToast(label)
     }
 }

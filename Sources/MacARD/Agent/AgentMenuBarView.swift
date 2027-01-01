@@ -40,6 +40,13 @@ public struct AgentMenuBarView: View {
                 }
             ))
 
+            if agentServer.locallyPaused {
+                Text("本机已紧急解锁，远程画面与操作已暂停")
+                Button("允许恢复远程控制") {
+                    agentServer.resumeAfterLocalUnlock()
+                }
+            }
+
             if !agentServer.connectedClientNames.isEmpty {
                 Divider()
                 Text("连接中: \(agentServer.connectedClientNames.joined(separator: ", "))")

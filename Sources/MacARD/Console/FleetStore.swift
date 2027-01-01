@@ -1,5 +1,6 @@
 import ARDCore
 import Combine
+import CoreGraphics
 import Foundation
 import Network
 
@@ -79,6 +80,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     @Published public private(set) var videoSettings: DevicePreferences.VideoSettings
     @Published public private(set) var selectedDisplayID: UInt32?
     @Published public private(set) var isClipboardSyncEnabled = false
+    @Published public private(set) var inputTargetReady = true
     private var globalSettingsObserver: AnyCancellable?
 
     public var automaticDisplay: RemoteDisplayDescriptor? {
@@ -131,7 +133,14 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private var pendingShellCallbacks: [UUID: (ShellCommandResponse) -> Void] = [:]
-    private var pendingFileCallbacks: [UUID: (FileTransferStatus) -> Void] = [:]
+    private var uploads: [UUID: FileUpload] = [:]
+    private var usesTransferProtocol = false
+    private var clipboardEnabledOnQueue = false
+    private lazy var clipboard = ClipboardTransfer(queue: ioQueue) { [weak self] envelope in
+        self?.sendControlOnQueue(envelope)
+    }
+    private var pasteID: UUID?
+    private var heldInput: [(InputPacket, ClipboardSyncMessage?)] = []
 
     public init(
         id: String,
@@ -288,6 +297,8 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     public func selectDisplay(_ displayID: UInt32?) {
         guard selectedDisplayID != displayID else { return }
         selectedDisplayID = displayID
+        resetVideoSubscription()
+        monitorFirstFrame()
         hasAppliedPreferredResolution = false
         syncStreamConfig(forceKeyFrame: true)
         applyPreferredResolutionIfNeeded()
@@ -295,10 +306,12 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     private func updateDisplays(_ info: SystemTelemetry) {
         let prevVirtualID = telemetry?.virtualDisplayID
+        let clipboardChanged = telemetry?.clipboardSyncEnabled != info.clipboardSyncEnabled
         if !info.screenRecordingGranted && telemetry?.screenRecordingGranted != false {
             clearVideoMetrics()
         }
         telemetry = info
+        if clipboardChanged { updateClipboardBinding(remoteWindowActive: remoteWindowSubscribed) }
         monitorFirstFrame()
         monitorPreviewUpgrade()
         // 当远程主机刚挂载出新的虚拟显示屏时，重置默认分辨率应用标记以便按需应用在虚拟屏上
@@ -318,6 +331,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         if isClipboardSyncEnabled != clipboardEnabled {
             isClipboardSyncEnabled = clipboardEnabled
             updateClipboardBinding(remoteWindowActive: remoteWindowSubscribed)
+            if state.isConnected && remoteWindowSubscribed {
+                sendControl(.clipboardPreference(enabled: clipboardEnabled))
+            }
         }
         guard newVideo != videoSettings else { return }
         let codecChanged = newVideo.preferHEVC != videoSettings.preferHEVC
@@ -382,16 +398,12 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         sendControl(.requestKeyFrame)
     }
 
-    /// 已出流时只补关键帧。无首帧时由用户明确请求重启，旧版仍可按原档位重新订阅。
+    /// 手动刷新要求新的采集会话。自动修复参考链仍只请求关键帧。
     public func refreshVideoStream() {
         guard state.isConnected, remoteWindowSubscribed else { return }
-        if waitingForRemoteFrame || telemetry?.blocksVideoRecovery == true {
-            cancelFirstFrameRecovery()
-            syncStreamConfig(forceKeyFrame: true, restartVideo: true)
-            monitorFirstFrame()
-        } else {
-            requestKeyFrame()
-        }
+        resetVideoSubscription()
+        syncStreamConfig(forceKeyFrame: true, restartVideo: true)
+        monitorFirstFrame()
     }
 
     /// 通过已鉴权的控制通道唤醒远程物理屏并直接在远程主机打开对应的「隐私与安全性」授权面板
@@ -454,10 +466,81 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     public func sendInput(_ packet: InputPacket) {
         guard state.isConnected else { return }
-        let frame = WireFrame(channel: .input, payload: packet.serialize()).encode()
-        ioQueue.async { [weak self] in
-            self?.connection?.send(content: frame, completion: .contentProcessed { _ in })
+        let command = packet.kind == .keyDown && CGEventFlags(rawValue: packet.modifiers).contains(.maskCommand)
+        var snapshot: ClipboardSyncMessage?
+        if command && remoteWindowSubscribed && clipboardAvailable {
+            if packet.keyCode == 8 || packet.keyCode == 7 {
+                // 远端刚执行了复制或剪切。回传尚未到达时，不能用本地旧内容覆盖远端。
+                remoteCopyChangeCount = ClipboardSyncEngine.shared.changeCount
+            } else if packet.keyCode == 9 && remoteCopyChangeCount != ClipboardSyncEngine.shared.changeCount {
+                guard let message = ClipboardSyncEngine.shared.currentMessage() else {
+                    showBanner("剪贴板为空、格式不支持或超过 1.5 MB，已取消粘贴")
+                    return
+                }
+                snapshot = message
+            }
         }
+        ioQueue.async { [weak self, snapshot] in self?.enqueueInput(packet, clipboard: snapshot) }
+    }
+
+    private var remoteCopyChangeCount: Int?
+
+    private func enqueueInput(_ packet: InputPacket, clipboard message: ClipboardSyncMessage?) {
+        guard authenticated else { return }
+        if pasteID != nil {
+            if packet.kind == .mouseMove && heldInput.last?.0.kind == .mouseMove { heldInput.removeLast() }
+            guard heldInput.count < 128, message == nil || !heldInput.contains(where: { $0.1 != nil }) else {
+                releaseInputOnQueue()
+                DispatchQueue.main.async { self.showBanner("粘贴等待期间输入过多，已取消待处理操作") }
+                return
+            }
+            heldInput.append((packet, message))
+            return
+        }
+        guard let message else { sendInputOnQueue(packet); return }
+        guard clipboardEnabledOnQueue else { return }
+        guard usesTransferProtocol else {
+            sendControlOnQueue(.clipboardSync(message))
+            DispatchQueue.main.async { self.showBanner("旧版被控端无法确认剪贴板写入，已取消粘贴。请更新被控端") }
+            return
+        }
+        let id = UUID()
+        pasteID = id
+        clipboard.send(message) { [weak self] ok in self?.finishPaste(id, packet: packet, applied: ok) }
+        ioQueue.asyncAfter(deadline: .now() + 12) { [weak self] in
+            self?.finishPaste(id, packet: packet, applied: false)
+        }
+    }
+
+    private func finishPaste(_ id: UUID, packet: InputPacket, applied: Bool) {
+        guard pasteID == id else { return }
+        let queued = heldInput
+        discardPendingPaste()
+        if applied {
+            sendInputOnQueue(packet)
+        } else {
+            DispatchQueue.main.async { self.showBanner("未确认远端剪贴板写入，已取消粘贴") }
+        }
+        for (input, message) in queued { enqueueInput(input, clipboard: message) }
+    }
+
+    private func sendInputOnQueue(_ packet: InputPacket) {
+        let frame = WireFrame(channel: .input, payload: packet.serialize()).encode()
+        connection?.send(content: frame, completion: .contentProcessed { _ in })
+    }
+
+    public func cancelPendingPaste() {
+        ioQueue.async { [weak self] in self?.releaseInputOnQueue() }
+    }
+
+    private func releaseInputOnQueue() {
+        discardPendingPaste()
+        if authenticated && usesTransferProtocol { sendControlOnQueue(.releaseInput) }
+    }
+
+    private func discardPendingPaste() {
+        pasteID = nil
+        heldInput.removeAll()
     }
 
     public func switchDisplayHiDPIMode(displayID: UInt32, modeID: Int32) {
@@ -583,7 +666,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         } catch {
             return .failure(error)
         }
-        defer { try? handle.close() }
+        // FileUpload 的读取队列可能仍在等待磁盘。由最后一个持有者释放 FileHandle，避免取消时并发 close。
 
         let totalBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         let offer = FileTransferOffer(fileName: fileURL.lastPathComponent, totalBytes: totalBytes)
@@ -592,78 +675,30 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             self.fileTransferProgress = 0.01
         }
 
-        let statusTask = Task<FileTransferStatus, Never> { [weak self] in
+        let cancellation = TransferCancellation()
+        let finalStatus: FileTransferStatus = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                guard let self else {
-                    continuation.resume(returning: FileTransferStatus(
-                        transferId: offer.transferId,
-                        finished: true,
-                        savedPath: nil,
-                        errorMessage: "会话已释放"
-                    ))
-                    return
-                }
-                self.ioQueue.async { [weak self] in
-                    self?.pendingFileCallbacks[offer.transferId] = { st in
-                        continuation.resume(returning: st)
-                    }
-                    self?.sendControlOnQueue(.fileOffer(offer))
-                }
-            }
-        }
-
-        let chunkSize = 32 * 1024 // 32 KB 分块
-        var sentBytes: Int64 = 0
-        var abortedMessage: String?
-
-        while !Task.isCancelled {
-            let chunkData = (try? handle.read(upToCount: chunkSize)) ?? Data()
-            if chunkData.isEmpty { break }
-
-            let pkt = FileChunkPacket(transferId: offer.transferId, data: chunkData)
-            let frameData = WireFrame(channel: .fileChunk, payload: pkt.serialize()).encode()
-
-            let sendOK = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-                self.ioQueue.async { [weak self] in
-                    guard let self, self.authenticated, let conn = self.connection else {
-                        cont.resume(returning: false)
+                self.ioQueue.async {
+                    let cancelled = cancellation.isCancelled
+                    guard !cancelled, self.authenticated, let connection = self.connection else {
+                        continuation.resume(returning: FileTransferStatus(transferId: offer.transferId, finished: true,
+                            errorMessage: cancelled ? "文件传输已取消" : "连接已关闭"))
                         return
                     }
-                    conn.send(content: frameData, completion: .contentProcessed { sendErr in
-                        cont.resume(returning: sendErr == nil)
-                    })
+                    let upload = FileUpload(queue: self.ioQueue, connection: connection, offer: offer,
+                                            handle: handle, supportsReady: self.usesTransferProtocol) { progress in
+                        DispatchQueue.main.async { self.fileTransferProgress = progress }
+                    } completion: { status in
+                        self.uploads.removeValue(forKey: offer.transferId)
+                        continuation.resume(returning: status)
+                    }
+                    self.uploads[offer.transferId] = upload
+                    upload.start()
                 }
             }
-            guard sendOK else {
-                abortedMessage = "连接已断开，文件传输中止"
-                break
-            }
-
-            sentBytes += Int64(chunkData.count)
-            let progress = totalBytes > 0 ? min(0.99, Double(sentBytes) / Double(totalBytes)) : 0.5
-            await MainActor.run {
-                self.fileTransferProgress = progress
-            }
-
-            // 限速：每发 32KB 休眠约 130ms -> 约 240 KB/s (~1.9 Mbps)，给视频流留足 3 Mbps 以上带宽
-            try? await Task.sleep(nanoseconds: 130_000_000)
-        }
-
-        if Task.isCancelled && abortedMessage == nil {
-            abortedMessage = "文件传输已取消"
-        }
-
-        let finalStatus: FileTransferStatus
-        if let abortedMessage {
-            self.ioQueue.async { [weak self] in
-                if let cb = self?.pendingFileCallbacks.removeValue(forKey: offer.transferId) {
-                    cb(FileTransferStatus(transferId: offer.transferId, finished: true, savedPath: nil, errorMessage: abortedMessage))
-                }
-            }
-            finalStatus = await statusTask.value
-        } else {
-            sendControl(.fileFinish(transferId: offer.transferId))
-            finalStatus = await statusTask.value
+        } onCancel: {
+            cancellation.cancel()
+            self.ioQueue.async { self.uploads[offer.transferId]?.cancel("文件传输已取消") }
         }
 
         await MainActor.run {
@@ -754,11 +789,11 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private func syncStreamConfig(forceKeyFrame: Bool = false, restartVideo: Bool? = nil, firstFrameOnly: Bool = false) {
         guard state.isConnected else { return }
 
-        let req: StreamConfigRequest
+        var config: StreamConfigRequest
         if remoteWindowSubscribed {
             let vpW = usesAdaptiveViewport ? Int(remoteWindowViewportPixels.width) : 0
             let vpH = usesAdaptiveViewport ? Int(remoteWindowViewportPixels.height) : 0
-            req = StreamConfigRequest(
+            config = StreamConfigRequest(
                 tier: videoSettings.tier,
                 displayID: selectedDisplayID,
                 viewportPixelWidth: vpW,
@@ -768,7 +803,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                 restartVideo: restartVideo
             )
         } else if wallPreviewSubscribed {
-            req = StreamConfigRequest(
+            config = StreamConfigRequest(
                 tier: .wallPreview,
                 displayID: selectedDisplayID,
                 viewportPixelWidth: 800,
@@ -777,9 +812,11 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                 forceKeyFrame: forceKeyFrame
             )
         } else {
-            req = StreamConfigRequest(tier: .idle)
+            config = StreamConfigRequest(tier: .idle)
         }
 
+        config.clipboardSyncEnabled = remoteWindowSubscribed && isClipboardSyncEnabled
+        let req = config
         if firstFrameOnly {
             // 首帧或启动失败消息可能已到达接收队列，但主线程还没更新。已取消的旧任务也不能跨连接发包。
             let task = firstFrameRecoveryTask
@@ -794,20 +831,43 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     public func pushClipboardNow() {
-        guard state.isConnected, remoteWindowSubscribed, isClipboardSyncEnabled else { return }
+        guard state.isConnected, remoteWindowSubscribed, clipboardAvailable else { return }
         guard let message = ClipboardSyncEngine.shared.currentMessage() else {
             showBanner("剪贴板为空或内容不支持同步")
             return
         }
-        sendControl(.clipboardSync(message))
+        sendClipboard(message)
+    }
+
+    private func sendClipboard(_ message: ClipboardSyncMessage) {
+        ioQueue.async {
+            guard self.authenticated, self.clipboardEnabledOnQueue else { return }
+            if self.usesTransferProtocol {
+                self.clipboard.send(message)
+            } else {
+                self.sendControlOnQueue(.clipboardSync(message))
+            }
+        }
+    }
+
+    private var clipboardAvailable: Bool {
+        isClipboardSyncEnabled && telemetry?.clipboardSyncEnabled != false
     }
 
     private func updateClipboardBinding(remoteWindowActive: Bool) {
-        if remoteWindowActive && state.isConnected && isClipboardSyncEnabled {
+        let enabled = remoteWindowActive && state.isConnected && clipboardAvailable
+        ioQueue.async {
+            self.clipboardEnabledOnQueue = enabled
+            if !enabled {
+                if self.pasteID != nil { self.releaseInputOnQueue() }
+                self.clipboard.reset()
+            }
+        }
+        if enabled {
             guard clipboardSubId == nil else { return }
             clipboardSubId = ClipboardSyncEngine.shared.subscribe { [weak self] msg in
                 guard let self, self.isClipboardSyncEnabled, self.remoteWindowSubscribed, self.state.isConnected else { return }
-                self.sendControl(.clipboardSync(msg))
+                self.sendClipboard(msg)
             }
         } else if let sub = clipboardSubId {
             ClipboardSyncEngine.shared.unsubscribe(sub)
@@ -910,6 +970,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         receivedVideoOnQueue = !requiresRemoteFrameOnQueue || !packet.looksLikeWallPreview
         setVideoPath(udp: viaUDP)
         videoFeed.broadcast(packet)
+        if usesTransferProtocol, packet.hasKeyFrameData {
+            sendControlOnQueue(.receivedKeyFrame(timestampUs: packet.timestampUs))
+        }
         if let format = videoStats.record(packet, payloadBytes: bytes) {
             DispatchQueue.main.async {
                 guard self.videoSubscription == subscription else { return }
@@ -995,6 +1058,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             guard !authenticated else { return }
             if accepted {
                 authenticated = true
+                usesTransferProtocol = (initialTelemetry?.transferVersion ?? 0) >= 1
                 updateRecoveryOnQueue(initialTelemetry)
                 startBandwidthAndPingTimerOnQueue()
                 sendControlOnQueue(.videoTransport(.request(version: VideoTransportMessage.version)))
@@ -1002,9 +1066,11 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                     self.hasAuthenticatedOnce = true
                     self.autoReconnectAttempts = 0
                     self.hasAppliedPreferredResolution = false
+                    self.remoteCopyChangeCount = nil
+                    self.inputTargetReady = (initialTelemetry?.transferVersion ?? 0) < 1
                     self.state = .connected
-                    self.updateClipboardBinding(remoteWindowActive: self.remoteWindowSubscribed)
                     self.telemetry = initialTelemetry
+                    self.updateClipboardBinding(remoteWindowActive: self.remoteWindowSubscribed)
                     if let id = self.selectedDisplayID, initialTelemetry?.displays.contains(where: { $0.displayID == id }) != true {
                         self.selectedDisplayID = nil
                     }
@@ -1048,7 +1114,28 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                 self.showBanner(message)
             }
 
+        case let .inputTarget(ready, message):
+            guard usesTransferProtocol else { return }
+            if !ready { discardPendingPaste() }
+            DispatchQueue.main.async {
+                self.inputTargetReady = ready
+                if let message { self.showBanner(message) }
+            }
+
+        case let .clipboardChunk(chunk):
+            guard authenticated, usesTransferProtocol, clipboardEnabledOnQueue else {
+                sendControlOnQueue(.clipboardAck(id: chunk.id, nextOffset: 0, accepted: false))
+                return
+            }
+            clipboard.receive(chunk) { message, lifetime, complete in
+                ClipboardSyncEngine.shared.applyRemoteClipboard(message, lifetime: lifetime, completion: complete)
+            }
+
+        case let .clipboardAck(id, offset, accepted):
+            clipboard.acknowledge(id: id, nextOffset: offset, accepted: accepted)
+
         case let .clipboardSync(clip):
+            guard !usesTransferProtocol, clipboardEnabledOnQueue else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isClipboardSyncEnabled, self.remoteWindowSubscribed,
                       self.state.isConnected else { return }
@@ -1066,9 +1153,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             }
 
         case let .fileStatus(st):
-            if st.finished, let cb = pendingFileCallbacks.removeValue(forKey: st.transferId) {
-                cb(st)
-            }
+            uploads[st.transferId]?.receive(st)
 
         default:
             break
@@ -1124,11 +1209,13 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             cb(ShellCommandResponse(requestId: reqId, exitCode: -1, stdout: "", stderr: "连接已关闭", durationMs: 0))
         }
 
-        let pendingFiles = pendingFileCallbacks
-        pendingFileCallbacks.removeAll()
-        for (tfId, cb) in pendingFiles {
-            cb(FileTransferStatus(transferId: tfId, finished: true, savedPath: nil, errorMessage: "连接已关闭"))
+        for upload in Array(uploads.values) {
+            upload.cancel("连接已关闭", notify: false)
         }
+        clipboardEnabledOnQueue = false
+        usesTransferProtocol = false
+        discardPendingPaste()
+        clipboard.reset()
 
         connection?.cancel()
         connection = nil

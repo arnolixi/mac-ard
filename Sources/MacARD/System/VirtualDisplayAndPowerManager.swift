@@ -47,10 +47,14 @@ public final class VirtualDisplayAndPowerManager {
     // CoreGraphics CGVirtualDisplay 实例强引用
     private var virtualDisplayObject: AnyObject?
     private var activeVirtualDisplayID: CGDirectDisplayID = 0
+    // 物理屏尚未恢复时只保留引用。新会话必须经拓扑队列重新确认独占，不能直接使用这块屏幕。
+    private var restorationFallback: (display: AnyObject, id: CGDirectDisplayID)?
     private var activeRole: VirtualDisplayRole = .disabled
     private var disabledPhysicalIDs: [CGDirectDisplayID] = []
     private var savedPhysicalOrigins: [CGDirectDisplayID: CGPoint] = [:]
     private var lastPhysicalReEnableUptime: TimeInterval = 0
+    // 仅在 topologyQueue 变更。新挂载或显式恢复使上一轮的延迟重试失效。
+    private var restorationGeneration: UInt64 = 0
 
     // IOKit 电源断言句柄
     private var systemSleepAssertionID: IOPMAssertionID = IOPMAssertionID(0)
@@ -64,6 +68,10 @@ public final class VirtualDisplayAndPowerManager {
 
     public var isVirtualDisplayActive: Bool {
         lock.withLock { virtualDisplayObject != nil && activeVirtualDisplayID != 0 }
+    }
+
+    var isRestoringPhysicalDisplays: Bool {
+        lock.withLock { restorationFallback != nil }
     }
 
     public var virtualDisplayID: CGDirectDisplayID? {
@@ -196,9 +204,12 @@ public final class VirtualDisplayAndPowerManager {
 
     /// 在串行拓扑队列异步恢复物理显示器并卸载虚拟屏，严格与挂载操作排队，0ms 阻塞调用方队列
     public func disableVirtualDisplayAsync(completion: (() -> Void)? = nil) {
+        disableVirtualDisplayAsync(reporting: { _ in completion?() })
+    }
+
+    public func disableVirtualDisplayAsync(reporting completion: @escaping (Bool) -> Void) {
         topologyQueue.async {
-            self.disableVirtualDisplayOnTopologyQueue()
-            completion?()
+            completion(self.disableVirtualDisplayOnTopologyQueue())
         }
     }
 
@@ -219,9 +230,10 @@ public final class VirtualDisplayAndPowerManager {
     }
 
     /// 同步恢复所有被离线隐藏的物理显示器并卸载虚拟屏（用于应用退出或后台管控动作）
-    public func disableVirtualDisplay() {
+    @discardableResult
+    public func disableVirtualDisplay(requirePhysicalDisplay: Bool = false) -> Bool {
         runOnTopologyQueueSync {
-            disableVirtualDisplayOnTopologyQueue()
+            disableVirtualDisplayOnTopologyQueue(requirePhysicalDisplay: requirePhysicalDisplay)
         }
     }
 
@@ -244,13 +256,16 @@ public final class VirtualDisplayAndPowerManager {
         preferredLogicalWidth: Int,
         preferredLogicalHeight: Int
     ) -> (Bool, CGDirectDisplayID, String) {
+        restorationGeneration &+= 1
         _ = CGMainDisplayID()
         if role == .disabled {
-            disableVirtualDisplayOnTopologyQueue()
-            return (true, CGMainDisplayID(), "已关闭虚拟显示屏并恢复物理显示器")
+            let restored = disableVirtualDisplayOnTopologyQueue()
+            return (restored, CGMainDisplayID(), restored ? "已关闭虚拟显示屏并恢复物理显示器" : "物理显示器尚未全部恢复")
         }
 
-        let (existing, existingID) = lock.withLock { (virtualDisplayObject, activeVirtualDisplayID) }
+        let (existing, existingID) = lock.withLock {
+            (virtualDisplayObject ?? restorationFallback?.display, restorationFallback?.id ?? activeVirtualDisplayID)
+        }
         if let existing {
             return activateDisplay(existing, id: existingID, role: role,
                                    width: preferredLogicalWidth, height: preferredLogicalHeight)
@@ -347,7 +362,7 @@ public final class VirtualDisplayAndPowerManager {
         // 首次创建与复用同样检查。失败时在释放候选屏之前还原可能已离线的物理屏。
         var committed = false
         defer {
-            if !committed { disableVirtualDisplayOnTopologyQueue() }
+            if !committed { disableVirtualDisplayOnTopologyQueue(fallback: (display, id)) }
             withExtendedLifetime(display) {}
         }
 
@@ -369,18 +384,23 @@ public final class VirtualDisplayAndPowerManager {
         lock.withLock {
             virtualDisplayObject = display
             activeVirtualDisplayID = id
+            restorationFallback = nil
             activeRole = role
         }
         committed = true
         return (true, id, "已启用 MacARD 虚拟显示屏")
     }
 
-    private func disableVirtualDisplayOnTopologyQueue() {
+    @discardableResult
+    private func disableVirtualDisplayOnTopologyQueue(
+        requirePhysicalDisplay: Bool = false, fallback: (AnyObject, CGDirectDisplayID)? = nil, retry: Int = 0
+    ) -> Bool {
+        restorationGeneration &+= 1
         _ = CGMainDisplayID()
         let (hadVirtual, toReEnable, originsSnapshot): (
             Bool, [CGDirectDisplayID], [CGDirectDisplayID: CGPoint]
         ) = lock.withLock {
-            let active = (virtualDisplayObject != nil)
+            let active = virtualDisplayObject != nil || restorationFallback != nil
             var disabled = disabledPhysicalIDs
             let origins = savedPhysicalOrigins
             if let persisted = UserDefaults.standard.array(forKey: Self.disabledDisplaysDefaultsKey) as? [Int] {
@@ -405,15 +425,44 @@ public final class VirtualDisplayAndPowerManager {
             return (active, disabled, origins)
         }
 
-        guard hadVirtual || !toReEnable.isEmpty else { return }
+        guard hadVirtual || !toReEnable.isEmpty else {
+            return !requirePhysicalDisplay || hasDrawablePhysicalDisplay()
+        }
 
         // 1. 在虚拟屏尚未销毁前先把所有物理显示器重新启用上线，避免出现 0 屏幕空窗期
         let pending = restorePhysicalDisplays(toReEnable)
         persistDisabledDisplays(pending)
 
+        if !pending.isEmpty, retry < 3 {
+            let token = restorationGeneration
+            let delays: [TimeInterval] = [0.6, 1.5, 3.0]
+            topologyQueue.asyncAfter(deadline: .now() + delays[retry]) { [weak self] in
+                guard let self, self.restorationGeneration == token else { return }
+                self.disableVirtualDisplayOnTopologyQueue(requirePhysicalDisplay: requirePhysicalDisplay,
+                                                          retry: retry + 1)
+            }
+        }
+
+        // 原有物理屏都未恢复时保留唯一可用的显示通路。无头机器正常结束会话时仍可卸载。
+        if (requirePhysicalDisplay || !pending.isEmpty), !hasDrawablePhysicalDisplay() {
+            let candidate = fallback.flatMap { isDrawable($0.1) ? $0 : nil }
+            lock.withLock {
+                if let virtualDisplayObject {
+                    restorationFallback = (virtualDisplayObject, activeVirtualDisplayID)
+                } else if restorationFallback == nil {
+                    restorationFallback = candidate
+                }
+                virtualDisplayObject = nil
+                activeVirtualDisplayID = 0
+                activeRole = .disabled
+            }
+            return false
+        }
+
         // 2. 在锁外释放虚拟屏，避免 CoreGraphics 析构回调与状态读取互相等待。
         let oldDisplay = lock.withLock {
-            let previous = virtualDisplayObject
+            let previous = virtualDisplayObject ?? restorationFallback?.display
+            restorationFallback = nil
             disabledPhysicalIDs = pending
             savedPhysicalOrigins = originsSnapshot.filter { pending.contains($0.key) }
             virtualDisplayObject = nil
@@ -448,6 +497,17 @@ public final class VirtualDisplayAndPowerManager {
                 }
             }
         }
+        return pending.isEmpty
+    }
+
+    private func isDrawable(_ id: CGDirectDisplayID) -> Bool {
+        guard CGDisplayIsOnline(id) != 0, CGDisplayIsActive(id) != 0,
+              let mode = CGDisplayCopyDisplayMode(id) else { return false }
+        return mode.pixelWidth > 0 && mode.pixelHeight > 0
+    }
+
+    private func hasDrawablePhysicalDisplay() -> Bool {
+        allPhysicalDisplayIDs().contains(where: isDrawable)
     }
 
     private func persistDisabledDisplays(_ ids: [CGDirectDisplayID]) {
@@ -460,7 +520,7 @@ public final class VirtualDisplayAndPowerManager {
 
     /// 事务提交后仍可能需要链路训练。未能确认上线的屏幕保留恢复记录，供退出或下次启动重试。
     private func restorePhysicalDisplays(_ ids: [CGDirectDisplayID]) -> [CGDirectDisplayID] {
-        var pending = ids.filter { CGDisplayIsOnline($0) == 0 }
+        var pending = ids.filter { !isDrawable($0) }
         guard !pending.isEmpty, let setEnabled = Self.cgsConfigureDisplayEnabled else { return pending }
         for attempt in 0..<3 {
             // 第一次尽量一起恢复；若某一块已经拔掉，不让它阻塞其他显示器。
@@ -480,8 +540,16 @@ public final class VirtualDisplayAndPowerManager {
                 }
             }
             Thread.sleep(forTimeInterval: 0.10)
-            pending = ids.filter { CGDisplayIsOnline($0) == 0 }
+            pending = ids.filter { !isDrawable($0) }
             if pending.isEmpty { break }
+        }
+        // 事务成功不代表 HDMI/DP 已完成链路训练。给尚无任何画面的物理屏留出上线时间。
+        if !pending.isEmpty && !hasDrawablePhysicalDisplay() {
+            let deadline = DispatchTime.now() + .seconds(2)
+            repeat {
+                Thread.sleep(forTimeInterval: 0.05)
+                pending = ids.filter { !isDrawable($0) }
+            } while pending.count == ids.count && DispatchTime.now() < deadline
         }
         return pending
     }

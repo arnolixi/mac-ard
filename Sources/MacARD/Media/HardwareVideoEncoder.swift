@@ -8,6 +8,7 @@ import VideoToolbox
 public final class HardwareVideoEncoder {
     public var onEncodedPacket: ((VideoPacket) -> Void)?
     var onConfigurationFailure: (() -> Void)?
+    var onEncodingFailure: (() -> Void)?
 
     private let queue = DispatchQueue(label: "com.macard.video.encoder", qos: .userInteractive)
     private var session: VTCompressionSession?
@@ -16,7 +17,9 @@ public final class HardwareVideoEncoder {
     private var sessionGeneration: UInt64 = 0
     private var forceNextKeyFrame: Bool = true
     private var hasPolishQPOverride = false
-    private var pendingFrames = 0
+    private var nextSubmission: UInt64 = 0
+    private var pendingFrames = Set<UInt64>()
+    private var consecutiveFailures = 0
     private var lastSubmittedPTS: CMTime?
 
     public init() {}
@@ -63,7 +66,7 @@ public final class HardwareVideoEncoder {
         queue.async { [weak self] in
             guard let self else { return }
             // 网络在途量看不到硬编内部的排队。只丢尚未送编的过时采样，保留首帧和静止补帧。
-            guard self.forceNextKeyFrame || (self.pendingFrames < 3 && .now() < queued + .milliseconds(50)) else { return }
+            guard self.forceNextKeyFrame || (self.pendingFrames.count < 3 && .now() < queued + .milliseconds(50)) else { return }
             self.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, polishMaxQP: nil)
         }
     }
@@ -116,6 +119,8 @@ public final class HardwareVideoEncoder {
         }
 
         var infoFlags = VTEncodeInfoFlags()
+        nextSubmission &+= 1
+        let submission = nextSubmission
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
@@ -126,21 +131,36 @@ public final class HardwareVideoEncoder {
         ) { [weak self] encodeStatus, flags, sampleBuffer in
             // VideoToolbox 可以在重建会话后才交付旧帧，不能用新尺寸给旧帧打包。
             self?.queue.async { [weak self] in
-                guard let self, self.sessionGeneration == generation else { return }
-                self.pendingFrames = max(0, self.pendingFrames - 1)
-                guard encodeStatus == noErr, !flags.contains(.frameDropped), let sampleBuffer else {
+                // 同步失败或丢帧的提交未记入 pending，迟到的回调也不能重复扣减。
+                guard let self, self.sessionGeneration == generation,
+                      self.pendingFrames.remove(submission) != nil else { return }
+                if encodeStatus == noErr, flags.contains(.frameDropped) {
                     self.forceNextKeyFrame = true
+                    return
+                }
+                guard encodeStatus == noErr, let sampleBuffer else {
+                    self.noteEncodingFailure()
                     return
                 }
                 self.handleEncodedSampleBuffer(sampleBuffer, plan: plan)
             }
         }
 
-        if status == noErr {
+        if status != noErr {
+            noteEncodingFailure()
+        } else if infoFlags.contains(.frameDropped) {
+            // 实时编码器可因负载主动丢帧。长时间无产出由采集队列监测，偶发丢帧无需换编码器。
+            forceNextKeyFrame = true
+        } else {
             lastSubmittedPTS = pts
-            pendingFrames += 1
+            pendingFrames.insert(submission)
         }
-        if status != noErr || infoFlags.contains(.frameDropped) { forceNextKeyFrame = true }
+    }
+
+    private func noteEncodingFailure() {
+        forceNextKeyFrame = true
+        consecutiveFailures += 1
+        if consecutiveFailures == 3 { onEncodingFailure?() }
     }
 
     private func rebuildSession(_ plan: CapturePlan, fallbackLevel: Int) {
@@ -250,7 +270,8 @@ public final class HardwareVideoEncoder {
         }
         configuredPlan = nil
         hasPolishQPOverride = false
-        pendingFrames = 0
+        pendingFrames.removeAll()
+        consecutiveFailures = 0
         lastSubmittedPTS = nil
         sessionGeneration &+= 1
     }
@@ -260,6 +281,7 @@ public final class HardwareVideoEncoder {
     private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, plan: CapturePlan) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+            noteEncodingFailure()
             return
         }
 
@@ -286,13 +308,19 @@ public final class HardwareVideoEncoder {
             naluPayload = Data(bytes: ptr, count: totalLength)
         } else {
             let byteLen = CMBlockBufferGetDataLength(dataBuffer)
-            guard byteLen > 0 else { return }
+            guard byteLen > 0 else {
+                noteEncodingFailure()
+                return
+            }
             var temp = Data(count: byteLen)
             let copyRes = temp.withUnsafeMutableBytes { rawBuf -> OSStatus in
                 guard let base = rawBuf.baseAddress else { return -1 }
                 return CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: byteLen, destination: base)
             }
-            guard copyRes == kCMBlockBufferNoErr else { return }
+            guard copyRes == kCMBlockBufferNoErr else {
+                noteEncodingFailure()
+                return
+            }
             naluPayload = temp
         }
 
@@ -312,6 +340,7 @@ public final class HardwareVideoEncoder {
             parameterSets: paramSets,
             naluData: naluPayload
         )
+        consecutiveFailures = 0
         onEncodedPacket?(packet)
     }
 

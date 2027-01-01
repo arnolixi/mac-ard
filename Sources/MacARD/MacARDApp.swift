@@ -30,7 +30,6 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
     public func applicationWillTerminate(_ notification: Notification) {
         // 必须先通过 stopSynchronously 重新启用所有被离线隐藏的物理显示器，再还原物理屏被临时修改过的分辨率
         AgentHostServer.shared.stopSynchronously()
-        DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
         FleetStore.shared.stopDiscovery()
         FleetStore.shared.disconnectAllPeers()
     }

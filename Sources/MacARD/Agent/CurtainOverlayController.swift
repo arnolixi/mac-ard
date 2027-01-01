@@ -58,6 +58,10 @@ public final class CurtainOverlayController {
     private var didApplyHardwareGammaBlanking = false
     private var isCursorHiddenByLock = false
 
+    // 只在主线程访问。拦住紧急解锁之前已排队、之后才执行的黑屏任务。
+    private var localUnlockActive = false
+    func allowRemoteCurtainAgain() { localUnlockActive = false }
+
     private var activeStyle: Style = .stealthPureBlack
     private var lastReportedWindowIDs: Set<CGWindowID> = []
     public private(set) var isActive: Bool = false
@@ -89,6 +93,7 @@ public final class CurtainOverlayController {
             : .curtainBanner(message ?? "管理员正在远程维护此 Mac")
         let work = {
             if enabled {
+                guard !self.localUnlockActive else { completion?(); return }
                 let styleChanged = self.activeStyle != targetStyle
                 self.activeStyle = targetStyle
                 if !self.isActive || styleChanged {
@@ -367,6 +372,7 @@ public final class CurtainOverlayController {
     }
 
     private func triggerEmergencyLocalUnlock() {
+        localUnlockActive = true
         hideOverlays()
         onLocalEmergencyUnlock?()
     }

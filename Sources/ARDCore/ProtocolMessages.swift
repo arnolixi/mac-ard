@@ -396,6 +396,9 @@ public struct SystemTelemetry: Codable, Equatable, Sendable {
     public let activeControllerCount: Int
     public let displays: [RemoteDisplayDescriptor]
     public let videoStartupStatus: VideoStartupStatus?
+    /// 1 支持分片剪贴板、文件就绪握手和关键帧输入确认。旧端缺省为 nil。
+    public var transferVersion: Int?
+    public var clipboardSyncEnabled: Bool?
 
     public init(
         deviceId: String,
@@ -445,6 +448,7 @@ public struct StreamConfigRequest: Codable, Equatable, Sendable {
     public let forceKeyFrame: Bool
     /// 一次性手动恢复指令。普通订阅、切换档位、自动补发均不设置。
     public let restartVideo: Bool?
+    public var clipboardSyncEnabled: Bool?
 
     public init(
         tier: StreamQualityTier,
@@ -595,11 +599,17 @@ public enum ControlEnvelope: Codable, Equatable, Sendable {
     case streamConfig(StreamConfigRequest)
     case videoTransport(VideoTransportMessage)
     case requestKeyFrame
+    case receivedKeyFrame(timestampUs: UInt64)
+    case inputTarget(ready: Bool, message: String?)
+    case releaseInput
     case setDisplayMode(SetDisplayModeRequest)
     case displayModeResult(success: Bool, message: String, telemetry: SystemTelemetry?)
 
     // 双向剪贴板
     case clipboardSync(ClipboardSyncMessage)
+    case clipboardPreference(enabled: Bool)
+    case clipboardChunk(ClipboardChunk)
+    case clipboardAck(id: UUID, nextOffset: Int, accepted: Bool)
 
     // 远程 Shell 命令与 ARD 管理员动作
     case shellRequest(ShellCommandRequest)
@@ -610,6 +620,7 @@ public enum ControlEnvelope: Codable, Equatable, Sendable {
     // 文件投递
     case fileOffer(FileTransferOffer)
     case fileFinish(transferId: UUID)
+    case fileCancel(transferId: UUID)
     case fileStatus(FileTransferStatus)
 
     public func encodeFrame() throws -> WireFrame {

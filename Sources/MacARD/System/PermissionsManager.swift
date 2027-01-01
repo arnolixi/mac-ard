@@ -180,7 +180,6 @@ public final class PermissionsManager: ObservableObject {
         try? runner.run()
 
         AgentHostServer.shared.stopSynchronously()
-        DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
         FleetStore.shared.stopDiscovery()
         FleetStore.shared.disconnectAllPeers()
         NSApplication.shared.terminate(nil)

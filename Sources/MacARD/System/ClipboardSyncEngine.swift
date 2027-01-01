@@ -9,10 +9,12 @@ public final class ClipboardSyncEngine {
     private let lock = NSLock()
     private var subscribers: [UUID: (ClipboardSyncMessage) -> Void] = [:]
     private var timer: DispatchSourceTimer?
-    private var lastObservedChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastObservedChangeCount = -1
     private var lastAppliedContentHash: String = ""
 
     private init() {}
+
+    public var changeCount: Int { NSPasteboard.general.changeCount }
 
     /// 注册双向剪贴板接收通道（当存在至少 1 个订阅者时才激活轻量 changeCount 监测）
     @discardableResult
@@ -54,35 +56,39 @@ public final class ClipboardSyncEngine {
     }
 
     /// 将远端发来的剪贴板消息安全写入本地 NSPasteboard（自动登记哈希阻止反弹死循环）
-    public func applyRemoteClipboard(_ msg: ClipboardSyncMessage) {
-        guard AppSettings.shared.clipboardSyncEnabled else { return }
-
+    public func applyRemoteClipboard(_ msg: ClipboardSyncMessage, lifetime: TransferCancellation? = nil,
+                                     completion: @escaping (Bool) -> Void = { _ in }) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-
-            self.lock.lock()
-            let sameHash = (msg.contentHash == self.lastAppliedContentHash)
-            self.lock.unlock()
-            if sameHash { return }
-
+            guard let self, lifetime?.isCancelled != true, AppSettings.shared.clipboardSyncEnabled else {
+                completion(false)
+                return
+            }
             let pb = NSPasteboard.general
+            // 轮询前本机也可能已经复制过新内容，单独比较上次哈希会误报成功。
+            if pb.changeCount == self.lastObservedChangeCount, msg.contentHash == self.lastAppliedContentHash {
+                completion(true)
+                return
+            }
+            let success: Bool
             switch msg.kind {
             case .plainText:
-                guard let text = msg.textValue else { return }
+                guard let text = msg.textValue, text.utf8.count <= ARDConstants.maxAutoClipboardBytes else {
+                    completion(false)
+                    return
+                }
                 pb.clearContents()
-                pb.setString(text, forType: .string)
-
+                success = pb.setString(text, forType: .string)
             case .pngImage:
-                guard let png = msg.imagePNGData, NSImage(data: png) != nil else { return }
+                guard let png = msg.imagePNGData, png.count <= ARDConstants.maxAutoClipboardBytes,
+                      NSImage(data: png) != nil else { completion(false); return }
                 pb.clearContents()
-                pb.setData(png, forType: .png)
+                success = pb.setData(png, forType: .png)
             }
-
-            let newCount = pb.changeCount
-            self.lock.lock()
-            self.lastObservedChangeCount = newCount
-            self.lastAppliedContentHash = msg.contentHash
-            self.lock.unlock()
+            if success {
+                self.lastObservedChangeCount = pb.changeCount
+                self.lastAppliedContentHash = msg.contentHash
+            }
+            completion(success)
         }
     }
 
@@ -92,6 +98,7 @@ public final class ClipboardSyncEngine {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.timer == nil else { return }
             self.lastObservedChangeCount = NSPasteboard.general.changeCount
+            self.lastAppliedContentHash = ""
 
             let t = DispatchSource.makeTimerSource(queue: .main)
             t.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(120))
@@ -119,6 +126,7 @@ public final class ClipboardSyncEngine {
         let unchanged = (currentCount == lastObservedChangeCount)
         if !unchanged {
             lastObservedChangeCount = currentCount
+            lastAppliedContentHash = ""
         }
         let callbacks = Array(subscribers.values)
         lock.unlock()
@@ -127,10 +135,6 @@ public final class ClipboardSyncEngine {
         guard let message = extractClipboardMessage(from: pb) else { return }
 
         lock.lock()
-        if message.contentHash == lastAppliedContentHash {
-            lock.unlock()
-            return
-        }
         lastAppliedContentHash = message.contentHash
         lock.unlock()
 

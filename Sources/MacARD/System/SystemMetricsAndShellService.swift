@@ -184,21 +184,17 @@ public final class SystemMetricsAndShellService {
         curtainHandler: @escaping (_ enabled: Bool, _ message: String?, _ stealthPureBlack: Bool) -> Void
     ) -> (Bool, String) {
         switch req.action {
-        case .wakeDisplay:
-            // 用户显式要求切回并重新上线所有物理屏幕
-            VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+        case .wakeDisplay, .disableVirtualDisplay:
+            let manager = VirtualDisplayAndPowerManager.shared
+            manager.wakeAndHoldDisplayActive(true)
+            let restored = manager.disableVirtualDisplay(requirePhysicalDisplay: true)
             curtainHandler(false, nil, false)
-            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-            p.arguments = ["-u", "-t", "2"]
-            try? p.run()
-            // 若机器为无头 Mac mini 无任何可用物理屏，自动回退挂载虚拟屏保证不断流
-            if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
-                let (ok, _, msg) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
-                return (ok, msg)
+            guard restored else {
+                manager.preventDisplayIdleSleep(false)
+                return (false, "物理显示器尚未全部就绪，已解除本地输入锁定，请检查显示器连接后重试")
             }
-            return (true, "已恢复上线并点亮所有远程物理显示器")
+            manager.wakeAndHoldDisplayActive(true)
+            return (true, "已恢复上线远程物理显示器")
 
         case .sleepDisplay, .enableVirtualDisplayMain, .enableVirtualDisplayExtended:
             // 先挂载独占虚拟主屏并将所有物理屏从系统离线隐藏，再激活外部物理键鼠禁控
@@ -207,12 +203,6 @@ public final class SystemMetricsAndShellService {
             guard ok else { return (false, message) }
             curtainHandler(true, nil, true)
             return (true, message)
-
-        case .disableVirtualDisplay:
-            VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
-            curtainHandler(false, nil, false)
-            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
-            return (true, "已关闭虚拟显示屏并恢复上线所有远程物理显示器")
 
         case .missionControl:
             return Self.triggerDockExposeNotification("com.apple.expose.awake", fallbackArgs: [])
@@ -227,16 +217,17 @@ public final class SystemMetricsAndShellService {
             return Self.triggerDockExposeNotification("com.apple.expose.front.awake", fallbackArgs: ["2"])
 
         case .lockScreen:
-            // 发送系统锁屏组合键 Ctrl + Cmd + Q (keyCode 12 = Q)
-            if let src = CGEventSource(stateID: .hidSystemState),
+            guard AXIsProcessTrusted() else {
+                return (false, "未发送锁屏请求，请先在远程 Mac 授予辅助功能权限")
+            }
+            if let src = CGEventSource(stateID: .privateState),
                let down = CGEvent(keyboardEventSource: src, virtualKey: 12, keyDown: true),
                let up = CGEvent(keyboardEventSource: src, virtualKey: 12, keyDown: false) {
-                let flags: CGEventFlags = [.maskControl, .maskCommand]
-                down.flags = flags
-                up.flags = flags
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
-                return (true, "已触发远程系统锁屏")
+                for event in [down, up] {
+                    event.flags = [.maskControl, .maskCommand]
+                    InputInjector.postTagged(event)
+                }
+                return (true, "已向远程系统发送锁屏请求，请确认锁屏画面")
             }
             return (false, "无法创建系统锁屏事件（请检查辅助功能权限）")
 

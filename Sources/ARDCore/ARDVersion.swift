@@ -2,7 +2,7 @@ import Foundation
 
 /// 全局版本与 GitHub 仓库元数据（单一配置入口）
 public enum ARDVersion {
-    public static let fallback = "0.0.15"
+    public static let fallback = "0.0.16"
     public static let bundleIdentifier = "com.macard.unified"
     public static let githubOwner = "arnolixi"
     public static let githubRepo = "mac-ard"

@@ -685,7 +685,11 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
                 onSkippedOrMissingCache: { [weak view] in
                     view?.surfaceView.awaitInitialKeyFrame()
                 }
-            ) { [weak view] packet in
+            ) { [weak view, weak self] packet in
+                if packet.looksLikeWallPreview,
+                   (self?.boundSession?.videoSettings.tier.maxLongEdgePixels ?? 2880) > StreamQualityTier.wallPreview.maxLongEdgePixels {
+                    return
+                }
                 view?.surfaceView.enqueue(packet)
             }
         }

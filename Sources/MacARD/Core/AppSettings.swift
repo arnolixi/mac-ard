@@ -14,7 +14,7 @@ public final class AppSettings: ObservableObject {
         static let defaultPrivacyVirtualDisplay = "macard.defaultPrivacyVirtualDisplay"
         static let clipboardSyncEnabled = "macard.clipboardSyncEnabled"
         static let defaultQualityTier = "macard.defaultQualityTier"
-        static let adaptiveResolutionEnabled = "macard.downscaleToViewport"
+        static let adaptiveResolutionEnabled = "macard.weakNetViewportDownscale"
         static let preferHEVC = "macard.preferHEVC"
         static let globalDefaultResolution = "macard.globalDefaultResolution"
         static let perHostResolutionPrefix = "macard.hostDefaultRes."

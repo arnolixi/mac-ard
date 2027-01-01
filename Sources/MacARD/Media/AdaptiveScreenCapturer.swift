@@ -30,6 +30,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private var polishWorkItem: DispatchWorkItem?
     private var deepPolishWorkItem: DispatchWorkItem?
     private var consecutiveBlankFrames: Int = 0
+    private var consecutiveMismatchedSizeFrames: Int = 0
     private var deadDisplayCheckTimer: DispatchSourceTimer?
     private var receivedAnyValidFrame: Bool = false
     private var transientConfigureRetryCount: Int = 0
@@ -121,9 +122,17 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         lastCompletePixelBuffer = nil
         lastCompletePTS = .zero
         consecutiveBlankFrames = 0
+        consecutiveMismatchedSizeFrames = 0
         receivedAnyValidFrame = false
         encoder.stop()
         return oldStream
+    }
+
+    private func stopDetachedStreamNonBlocking(_ oldStream: SCStream?) {
+        guard let oldStream else { return }
+        Task.detached(priority: .utility) {
+            try? await oldStream.stopCapture()
+        }
     }
 
     private func performConfiguration(_ request: StreamConfigRequest, restart: Bool,
@@ -133,7 +142,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                 transientConfigureRetryCount = 0
                 return detachStream()
             }
-            try? await old?.stopCapture()
+            stopDetachedStreamNonBlocking(old)
             return
         }
 
@@ -141,16 +150,23 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             let activeVirtualID = VirtualDisplayAndPowerManager.shared.virtualDisplayID
 
-            // 多物理屏刚离线隐藏切换至独占虚拟屏的 100~300ms 窗口期内，若 replayd 尚未刷出虚拟屏 ID，自动快速重试而非放弃等待
+            // 多物理屏刚离线隐藏切换至独占虚拟屏的过渡期内，若 replayd 尚未刷出虚拟屏 ID：
+            // 必须立即先解绑并异步停掉旧物理屏上的 800×450 预览流，确保后续重试不被旧 stream 阻断，也绝不泄漏模糊预览帧！
             if let vID = activeVirtualID, (request.displayID == nil || request.displayID == vID),
                !content.displays.contains(where: { $0.displayID == vID }) {
-                scheduleTransientConfigurationRetryIfNeeded()
+                let stale = captureQueue.sync {
+                    activePlan?.displayID != vID ? detachStream() : nil
+                }
+                stopDetachedStreamNonBlocking(stale)
+                scheduleTransientConfigurationRetryIfNeeded(expectedDisplayID: vID)
                 return
             }
 
             guard !content.displays.isEmpty else {
-                if activeVirtualID != nil {
-                    scheduleTransientConfigurationRetryIfNeeded()
+                let stale = captureQueue.sync { detachStream() }
+                stopDetachedStreamNonBlocking(stale)
+                if let vID = activeVirtualID {
+                    scheduleTransientConfigurationRetryIfNeeded(expectedDisplayID: vID)
                 } else {
                     onPhysicalDisplayUnavailable?()
                 }
@@ -200,9 +216,9 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             }
             if reused { return }
 
-            // 在停流前先注销身份和定时器，旧流即使还有回调也不能喂给新编码器。
+            // 非阻塞后台停旧流：当旧流绑定的物理屏刚被离线卸载时，await old.stopCapture() 可能在 replayd 中挂起数秒，绝不能阻塞新虚拟屏开流！
             let old = captureQueue.sync { detachStream() }
-            try? await old?.stopCapture()
+            stopDetachedStreamNonBlocking(old)
             guard !captureQueue.sync(execute: { pendingConfiguration }) else { return }
 
             let filter = SCContentFilter(display: targetDisplay, excludingWindows: content.windows.filter {
@@ -238,10 +254,10 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             scheduleDeadPhysicalDisplayWatchdog(for: newStream, displayID: plan.displayID)
         } catch {
             let old = captureQueue.sync { detachStream() }
-            try? await old?.stopCapture()
+            stopDetachedStreamNonBlocking(old)
             if !captureQueue.sync(execute: { pendingConfiguration }) {
-                if VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
-                    scheduleTransientConfigurationRetryIfNeeded()
+                if let vID = VirtualDisplayAndPowerManager.shared.virtualDisplayID {
+                    scheduleTransientConfigurationRetryIfNeeded(expectedDisplayID: vID)
                 } else {
                     onPhysicalDisplayUnavailable?()
                 }
@@ -249,17 +265,19 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         }
     }
 
-    private func scheduleTransientConfigurationRetryIfNeeded() {
+    private func scheduleTransientConfigurationRetryIfNeeded(expectedDisplayID: UInt32?) {
         captureQueue.async { [weak self] in
-            guard let self, self.latestRequest.tier != .idle, self.transientConfigureRetryCount < 8 else { return }
+            guard let self, self.latestRequest.tier != .idle, self.transientConfigureRetryCount < 25 else { return }
             self.transientConfigureRetryCount += 1
             self.retryConfigurationWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                guard let self, self.stream == nil, self.latestRequest.tier != .idle else { return }
+                guard let self, self.latestRequest.tier != .idle else { return }
+                let alreadyOnExpected = (self.stream != nil) && (expectedDisplayID == nil || self.activePlan?.displayID == expectedDisplayID)
+                guard !alreadyOnExpected else { return }
                 self.enqueueConfiguration(self.latestRequest, restart: true)
             }
             self.retryConfigurationWorkItem = work
-            self.captureQueue.asyncAfter(deadline: .now() + 0.22, execute: work)
+            self.captureQueue.asyncAfter(deadline: .now() + 0.20, execute: work)
         }
     }
 
@@ -288,12 +306,20 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             return
         }
 
-        guard status == .complete, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              CVPixelBufferGetWidth(pixelBuffer) == plan.width,
-              CVPixelBufferGetHeight(pixelBuffer) == plan.height else {
+        guard status == .complete, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
 
+        if CVPixelBufferGetWidth(pixelBuffer) != plan.width || CVPixelBufferGetHeight(pixelBuffer) != plan.height {
+            consecutiveMismatchedSizeFrames += 1
+            if consecutiveMismatchedSizeFrames >= 3 {
+                consecutiveMismatchedSizeFrames = 0
+                enqueueConfiguration(latestRequest, restart: true)
+            }
+            return
+        }
+
+        consecutiveMismatchedSizeFrames = 0
         receivedAnyValidFrame = true
         consecutiveBlankFrames = 0
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)

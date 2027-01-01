@@ -108,6 +108,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             privacyShieldVirtualActive = true
         }
         VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+        // 在卸载物理屏之前先立即停止旧的物理屏（如 800×450 屏幕墙预览）采集流，杜绝泄漏模糊预览帧及 replayd 停流超时
+        capturer.stopCapture()
 
         VirtualDisplayAndPowerManager.shared.enableVirtualDisplayAsync(role: .primaryTakeover) { [weak self] ok, vID, _ in
             self?.serverQueue.async {
@@ -421,11 +423,21 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         case .requestKeyFrame:
             guard client.isAuthenticated else { return }
+            let alreadyStreamingKeyFrame = client.inFlightVideoFrames > 0 || (client.udp?.inFlightFrames ?? 0) > 0
             client.needsKeyFrame = true
+            // 若当前已有视频帧正在向该客户端传输中，不再重复塞入全量关键帧，杜绝窄带/跨网下 500ms 关键帧雪崩积压
+            guard !alreadyStreamingKeyFrame, !isAutoSwitchingVirtualDisplay else { return }
             capturer.requestKeyFrame()
 
         case let .setDisplayMode(req):
             guard client.isAuthenticated else { return }
+            // 正在切换至独占虚拟屏或已离线隐藏物理屏期间，忽略针对已离线旧物理屏 ID 的过时分辨率指令
+            if isAutoSwitchingVirtualDisplay {
+                return
+            }
+            if let vID = VirtualDisplayAndPowerManager.shared.virtualDisplayID, req.displayID != vID {
+                return
+            }
             let (ok, msg) = DisplayHiDPIManager.shared.applyDisplayMode(displayID: req.displayID, modeID: req.modeID)
             let telemetry = currentTelemetrySnapshotOnQueue()
             client.sendControl(.displayModeResult(success: ok, message: msg, telemetry: telemetry))

@@ -117,15 +117,39 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
         }
     }
 
-    /// 动态帧允许的最差量化参数上限（数值越小越清晰，51 为不额外限制仅受码率上限约束；高码率档强制低 QP 充分释放基础带宽）
+    /// 动态帧允许的最差量化参数上限（严禁硬件编码器跌入 QP 36~51 的马赛克模糊区，确保任何带宽档位下文字始终清晰可读）
     public var motionMaxQP: Int {
         switch self {
-        case .idle, .wallPreview, .ecoLowBW, .balanced5M, .ultra5M:
-            return 51
+        case .idle, .wallPreview:
+            return 42
+        case .ecoLowBW:
+            return 34
+        case .balanced5M:
+            return 30
+        case .ultra5M:
+            return 28
         case .highSpeed12M:
             return 18
         case .lanReference:
             return 13
+        }
+    }
+
+    /// 首张 IDR 关键帧专用 QP 范围：避免新会话满桶时以 QP=4~6 编出 3~4MB 巨型单帧冲垮 UDP 或造成数秒等待，实现 <0.15s 极速秒开再由 120ms 精修帧无感锐化
+    public var initialKeyFrameQPRange: (minQP: Int, maxQP: Int) {
+        switch self {
+        case .idle, .wallPreview:
+            return (28, 38)
+        case .ecoLowBW:
+            return (26, 34)
+        case .balanced5M:
+            return (24, 30)
+        case .ultra5M:
+            return (22, 28)
+        case .highSpeed12M:
+            return (20, 26)
+        case .lanReference:
+            return (16, 22)
         }
     }
 

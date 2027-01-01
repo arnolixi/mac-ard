@@ -107,7 +107,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var remoteWindowViewportPixels: CGSize = .zero
     private var viewportDebounceWorkItem: DispatchWorkItem?
     private var previewRecoveryWorkItem: DispatchWorkItem?
-    private var didRetryPreviewUpgrade = false
+    private var previewUpgradeRetries = 0
 
     private var usesAdaptiveViewport: Bool {
         videoSettings.adaptiveResolution
@@ -235,7 +235,12 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func updateDisplays(_ info: SystemTelemetry) {
+        let prevVirtualID = telemetry?.virtualDisplayID
         telemetry = info
+        // 当远程主机刚挂载出新的虚拟显示屏时，重置默认分辨率应用标记以便按需应用在虚拟屏上
+        if info.virtualDisplayID != nil && info.virtualDisplayID != prevVirtualID {
+            hasAppliedPreferredResolution = false
+        }
         // 物理屏断开或虚拟屏被移除时，清除失效的显示器 ID，同时修正输入目标。
         if let selectedDisplayID, !info.displays.contains(where: { $0.displayID == selectedDisplayID }) {
             selectDisplay(nil)
@@ -552,28 +557,28 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             && videoFormat?.looksLikeWallPreview == true
     }
 
-    /// 只有收到过预览且两秒后仍未升档才重发一次。
+    /// 若收到过预览小帧且仍未升档，持续按 1.5s 间隔自动重发升档请求（最多 5 次）覆盖远程多屏切换耗时。
     private func monitorPreviewUpgrade(reset: Bool = false) {
         if reset || !needsPreviewUpgrade {
             previewRecoveryWorkItem?.cancel()
             previewRecoveryWorkItem = nil
-            if reset { didRetryPreviewUpgrade = false }
+            if reset { previewUpgradeRetries = 0 }
         }
         guard needsPreviewUpgrade, previewRecoveryWorkItem == nil else { return }
 
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.needsPreviewUpgrade else { return }
-            if self.didRetryPreviewUpgrade {
-                self.showBanner("视频仍为预览分辨率，请检查被控端版本和采集状态")
+            if self.previewUpgradeRetries >= 5 {
+                self.showBanner("视频仍为预览分辨率，请点击刷新或检查被控端版本")
                 return
             }
-            self.didRetryPreviewUpgrade = true
+            self.previewUpgradeRetries += 1
             self.syncStreamConfig(forceKeyFrame: true)
             self.previewRecoveryWorkItem = nil
             self.monitorPreviewUpgrade()
         }
         previewRecoveryWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
     }
 
     private func syncStreamConfig(forceKeyFrame: Bool = false) {

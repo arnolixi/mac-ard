@@ -291,38 +291,38 @@ public final class VirtualDisplayAndPowerManager {
         desc.setValue(cgCallbackQueue, forKey: "queue")
 
         let makeMode: (UInt32, UInt32, Double) -> AnyObject = { w, h, hz in
-            let alloced = (modeCls as AnyObject).perform(NSSelectorFromString("alloc"))!.takeUnretainedValue()
-            typealias InitModeFn = @convention(c) (AnyObject, Selector, UInt32, UInt32, Double) -> AnyObject
-            let sel = NSSelectorFromString("initWithWidth:height:refreshRate:")
-            let imp = class_getMethodImplementation(modeCls, sel)!
-            return unsafeBitCast(imp, to: InitModeFn.self)(alloced, sel, w, h, hz)
+            typealias AllocFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer
+            typealias InitModeFn = @convention(c) (UnsafeMutableRawPointer, Selector, UInt32, UInt32, Double) -> UnsafeMutableRawPointer
+            let allocSel = NSSelectorFromString("alloc")
+            let initSel = NSSelectorFromString("initWithWidth:height:refreshRate:")
+            let rawAlloc = unsafeBitCast(method_getImplementation(class_getClassMethod(modeCls, allocSel)!), to: AllocFn.self)(modeCls, allocSel)
+            let rawInit = unsafeBitCast(class_getMethodImplementation(modeCls, initSel)!, to: InitModeFn.self)(rawAlloc, initSel, w, h, hz)
+            return Unmanaged<AnyObject>.fromOpaque(rawInit).takeRetainedValue()
         }
 
+        // 仅注册高清 Retina 2x 成对桌面分辨率，彻底剔除 1280x720 等会导致系统派生 640x360 / 800x450 模糊模式的低清档位
         let modes: [AnyObject] = [
             makeMode(5120, 2880, 60.0), makeMode(2560, 1440, 60.0), // 2560x1440 (2K 16:9 HiDPI)
             makeMode(5120, 3200, 60.0), makeMode(2560, 1600, 60.0), // 2560x1600 (2K 16:10 HiDPI)
             makeMode(3840, 2160, 60.0), makeMode(1920, 1080, 60.0), // 1920x1080 (1080p HiDPI) & 4K
             makeMode(3840, 2400, 60.0), makeMode(1920, 1200, 60.0), // 1920x1200 (16:10 HiDPI)
-            makeMode(3200, 1800, 60.0), makeMode(1600, 900, 60.0),  // 1600x900 HiDPI
             makeMode(3456, 2234, 60.0), makeMode(1728, 1117, 60.0), // 16" MacBook Pro 原生比例 HiDPI
-            makeMode(3024, 1964, 60.0), makeMode(1512, 982, 60.0),  // 14" MacBook Pro 原生比例 HiDPI
-            makeMode(2940, 1912, 60.0), makeMode(1470, 956, 60.0),  // MacBook Air 原生比例 HiDPI
-            makeMode(3360, 2100, 60.0), makeMode(1680, 1050, 60.0),
-            makeMode(2880, 1800, 60.0), makeMode(1440, 900, 60.0),
-            makeMode(1280, 720, 60.0)
+            makeMode(3024, 1964, 60.0), makeMode(1512, 982, 60.0)   // 14" MacBook Pro 原生比例 HiDPI
         ]
 
         let settings = setCls.init()
         settings.setValue(1, forKey: "hiDPI")
         settings.setValue(modes, forKey: "modes")
 
-        let allocDisp = (dispCls as AnyObject).perform(NSSelectorFromString("alloc"))!.takeUnretainedValue()
-        typealias InitDispFn = @convention(c) (AnyObject, Selector, AnyObject) -> AnyObject?
+        typealias AllocDispFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer
+        typealias InitDispFn = @convention(c) (UnsafeMutableRawPointer, Selector, AnyObject) -> UnsafeMutableRawPointer?
+        let allocDispSel = NSSelectorFromString("alloc")
         let initSel = NSSelectorFromString("initWithDescriptor:")
-        let initImp = class_getMethodImplementation(dispCls, initSel)!
-        guard let vDisp = unsafeBitCast(initImp, to: InitDispFn.self)(allocDisp, initSel, desc) else {
+        let rawDispAlloc = unsafeBitCast(method_getImplementation(class_getClassMethod(dispCls, allocDispSel)!), to: AllocDispFn.self)(dispCls, allocDispSel)
+        guard let rawDisp = unsafeBitCast(class_getMethodImplementation(dispCls, initSel)!, to: InitDispFn.self)(rawDispAlloc, initSel, desc) else {
             return (false, 0, "初始化 CGVirtualDisplay 实例失败")
         }
+        let vDisp = Unmanaged<AnyObject>.fromOpaque(rawDisp).takeRetainedValue()
 
         typealias ApplyFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
         let applySel = NSSelectorFromString("applySettings:")
@@ -498,7 +498,14 @@ public final class VirtualDisplayAndPowerManager {
                 }
 
                 if allDisabledOK && CGCompleteDisplayConfiguration(cfg, .forSession) == .success {
-                    Thread.sleep(forTimeInterval: 0.15)
+                    // 轮询等待所有物理屏完成 WindowServer 卸载收敛（最多 600ms），避免后续 HiDPI 分辨率设定被卸载事务覆盖
+                    for _ in 0..<10 {
+                        if currentOnlinePhysicalDisplayIDs(excludingVirtualID: virtualID).isEmpty {
+                            break
+                        }
+                        Thread.sleep(forTimeInterval: 0.06)
+                    }
+                    Thread.sleep(forTimeInterval: 0.08)
                     return
                 } else {
                     CGCancelDisplayConfiguration(cfg)

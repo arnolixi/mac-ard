@@ -48,7 +48,8 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
             rate = min(fiveMbpsWireCeiling, max(peak, 180_000, min(payloadBytes * 3, peak * 6 / 5)))
             maxQueuedSeconds = 0.48
         } else {
-            rate = max(peak * 2, min(payloadBytes * 10, peak * 4))
+            // 按档位平均码率至峰值码率 (16~28 Mbps) 平滑步进发包，避免 56~112 Mbps 瞬时突发冲爆跨网路由器队列导致 UDP 丢包回退
+            rate = min(peak, max(tier.targetAverageBitrate / 8, payloadBytes * 5))
             maxQueuedSeconds = 0.48
         }
         let count = (payloadBytes - 1) / fragmentBytes + 1

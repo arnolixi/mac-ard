@@ -82,24 +82,31 @@ public final class HardwareVideoEncoder {
             pts = CMTimeAdd(lastSubmittedPTS, CMTime(value: 1, timescale: 1_000_000))
         }
 
-        if let targetQP = polishMaxQP {
-            let clampedMax = max(4, min(51, targetQP))
-            let clampedMin = min(clampedMax, max(4, plan.tier.motionMinQP - 2))
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: clampedMin as CFNumber)
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: clampedMax as CFNumber)
-            hasPolishQPOverride = true
-        } else if hasPolishQPOverride {
-            // 恢复当前画质档位的动态帧 QP 上下界（传入显式数值 0..51，避免传 nil 报 -12902 参数错误）
-            applyRateControlProperties(plan.tier)
-            hasPolishQPOverride = false
-        }
-
         var frameProps: CFDictionary?
-        if self.forceNextKeyFrame {
+        let isForcedIDR = self.forceNextKeyFrame
+        if isForcedIDR {
             self.forceNextKeyFrame = false
             frameProps = [
                 kVTEncodeFrameOptionKey_ForceKeyFrame as String: kCFBooleanTrue!
             ] as CFDictionary
+        }
+
+        if let targetQP = polishMaxQP {
+            let clampedMax = max(4, min(51, targetQP))
+            let clampedMin = min(clampedMax, max(6, plan.tier.motionMinQP))
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: clampedMin as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: clampedMax as CFNumber)
+            hasPolishQPOverride = true
+        } else if isForcedIDR {
+            // 控制首张全量 IDR 关键帧体积在 ~150-450KB 内，杜绝满桶 QP=6 产生 3~4MB 巨帧冲爆 UDP 引起数秒黑屏等待
+            let idrQP = plan.tier.initialKeyFrameQPRange
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: idrQP.minQP as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: idrQP.maxQP as CFNumber)
+            hasPolishQPOverride = true
+        } else if hasPolishQPOverride {
+            // 恢复当前画质档位的动态帧 QP 上下界
+            applyRateControlProperties(plan.tier)
+            hasPolishQPOverride = false
         }
 
         var infoFlags = VTEncodeInfoFlags()
@@ -209,10 +216,12 @@ public final class HardwareVideoEncoder {
             key: kVTCompressionPropertyKey_MaxAllowedFrameQP,
             value: tier.motionMaxQP as CFNumber
         )
+        // 按桌面 UI 真实平均变化帧率提示 ABR 分配单帧比特预算（不影响 60fps 实时输入采样），防止 5M 档把码率摊薄成 7KB/帧
+        let abrExpectedFPS = tier == .wallPreview ? 5 : (tier.is5MCappedTier ? 24 : 30)
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_ExpectedFrameRate,
-            value: tier.maxFPS as CFNumber
+            value: abrExpectedFPS as CFNumber
         )
         VTSessionSetProperty(
             session,

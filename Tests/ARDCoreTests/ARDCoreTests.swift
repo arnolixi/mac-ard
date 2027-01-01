@@ -121,9 +121,13 @@ final class ARDCoreTests: XCTestCase {
                 "\(tier.rawValue) 5M 档位每秒峰值速率必须严守 < 5 Mbps 红线"
             )
         }
-        // 验证所有远控档位均解锁 60fps 高刷运动流畅度，且高速/原画档开启 HEVC 4:4:4
+        // 验证所有远控档位均解锁 60fps 高刷运动流畅度、严禁跌入 QP > 34 模糊区间，且首帧 QP 区间合法
         for tier in StreamQualityTier.remoteSelectableTiers {
             XCTAssertEqual(tier.maxFPS, 60)
+            XCTAssertLessThanOrEqual(tier.motionMaxQP, 34, "\(tier.rawValue) 动态帧必须限制最差 QP 防止文字糊成马赛克")
+            let idrRange = tier.initialKeyFrameQPRange
+            XCTAssertLessThanOrEqual(idrRange.minQP, idrRange.maxQP)
+            XCTAssertGreaterThanOrEqual(idrRange.minQP, 16)
         }
         XCTAssertTrue(StreamQualityTier.highSpeed12M.usesChroma444)
         XCTAssertTrue(StreamQualityTier.lanReference.usesChroma444)

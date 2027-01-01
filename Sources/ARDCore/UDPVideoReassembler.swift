@@ -24,11 +24,14 @@ public struct UDPVideoReassembler: Sendable {
     // 这样即使整个帧丢失，也能从第一次观察到间隙时开始计时。
     private var slots: [Slot] = []
     private(set) var reservedBytes = 0
-    private var failed = false
+    private(set) var failureReason: UDPVideoFallbackReason?
+    public internal(set) var diagnostics: VideoReceiverDiagnostics
     public private(set) var lastDeliveredSequence: UInt64 = 0
     public var hasPendingFrames: Bool { !slots.isEmpty }
 
-    public init() {}
+    public init(previousDiagnostics: VideoReceiverDiagnostics = .init()) {
+        diagnostics = previousDiagnostics
+    }
 
     public mutating func receive(_ datagram: VideoDatagram, now: TimeInterval) -> Result {
         guard tick(now: now) != .failed else { return .failed }
@@ -36,16 +39,19 @@ public struct UDPVideoReassembler: Sendable {
         guard sequence != 0 else { return fail() }
         guard sequence > lastDeliveredSequence else { return .waiting }
 
-        guard VideoDatagramCodec.validFragment(index, totalBytes, payload.count),
-              let position = reserve(through: sequence, now: now) else { return fail() }
+        guard VideoDatagramCodec.validFragment(index, totalBytes, payload.count) else { return fail() }
+        guard let position = reserve(through: sequence, now: now) else { return fail(.windowExceeded) }
 
         if slots[position].bytes.isEmpty {
-            guard reservedBytes + totalBytes <= UDPVideoLimits.windowBytes else { return fail() }
-            reservedBytes += totalBytes
-            slots[position].allocate(totalBytes: totalBytes)
+            guard allocate(at: position, bytes: totalBytes) else { return fail(.windowExceeded) }
         }
+        let missing = slots[position].missing
         guard slots[position].bytes.count == totalBytes,
               slots[position].insert(payload, at: index, now: now) else { return fail() }
+        if slots[position].missing < missing {
+            diagnostics.receivedFragments += 1
+            if slots[position].requestedRepair { diagnostics.recoveredFragments += 1 }
+        }
 
         var ready: [Data] = []
         while slots.first?.complete == true {
@@ -65,14 +71,12 @@ public struct UDPVideoReassembler: Sendable {
     public mutating func noteSent(through sequence: UInt64, totalBytes: Int? = nil, now: TimeInterval) -> Result {
         guard tick(now: now) != .failed else { return .failed }
         guard sequence > lastDeliveredSequence else { return .waiting }
-        guard let last = reserve(through: sequence, now: now) else { return fail() }
+        guard let last = reserve(through: sequence, now: now) else { return fail(.windowExceeded) }
         // 鼠标或光标变化常常只产生一个分片。即使整帧都丢了，仍能按 TCP 通知补发小帧。
         if let totalBytes {
             guard (1...VideoDatagramCodec.maxFrameBytes).contains(totalBytes) else { return fail() }
             if slots[last].bytes.isEmpty {
-                guard reservedBytes + totalBytes <= UDPVideoLimits.windowBytes else { return fail() }
-                reservedBytes += totalBytes
-                slots[last].allocate(totalBytes: totalBytes)
+                guard allocate(at: last, bytes: totalBytes) else { return fail(.windowExceeded) }
             } else if slots[last].bytes.count != totalBytes {
                 return fail()
             }
@@ -87,31 +91,54 @@ public struct UDPVideoReassembler: Sendable {
 
     /// 只对确认发完、已知大小且仅缺少量分片的队首帧请求一次补发，并按实时 RTT 赋予补片回程宽限期。
     public mutating func takeRepairRequest(now: TimeInterval, rtt: TimeInterval = 0) -> (sequence: UInt64, indices: [Int])? {
-        guard !isExpired(now: now),
+        guard expirationReason(now: now) == nil,
               let first = slots.first, !first.requestedRepair, let sentAt = first.sentAt,
-              (1...UDPVideoLimits.maxRepairFragments).contains(first.missing),
               now >= max(sentAt, first.lastProgress) + Self.reorderDelay else { return nil }
+        recordHeadGap()
+        guard (1...UDPVideoLimits.maxRepairFragments).contains(first.missing) else { return nil }
+        diagnostics.repairRequests += 1
+        diagnostics.requestedFragments += first.missing
         slots[0].requestedRepair = true
         slots[0].stallDeadline = max(slots[0].stallDeadline, now + Self.repairGrace(forRTT: rtt))
         return (lastDeliveredSequence + 1, first.received.indices.filter { !first.received[$0] })
     }
 
     public mutating func tick(now: TimeInterval) -> Result {
-        isExpired(now: now) ? fail() : .waiting
+        guard let reason = expirationReason(now: now) else { return .waiting }
+        recordHeadGap()
+        return fail(reason)
     }
 
     // 查询补发时不消费超时，只有能向调用方返回 .failed 的入口才清空缓冲区。
-    private func isExpired(now: TimeInterval) -> Bool {
-        if failed || !now.isFinite { return true }
+    private func expirationReason(now: TimeInterval) -> UDPVideoFallbackReason? {
+        if let failureReason { return failureReason }
+        guard now.isFinite else { return .invalidFrame }
         // 槽位按观察时间依次创建，队首最早到达绝对期限。只有队首可以请求补片，
         // 后续帧尚无机会修复，不能因它们原来的停滞期限而提前终止整个窗口。
-        guard let first = slots.first else { return false }
-        if now >= first.startedAt + Self.assemblyTimeout { return true }
+        guard let first = slots.first else { return nil }
+        if now >= first.startedAt + Self.assemblyTimeout { return .assemblyTimeout }
         if first.sentAt == nil && !first.bytes.isEmpty {
             // 当前帧可能仍在等待上一批内核回调。只对真正收到部分分片的帧放宽期限。
-            return now >= max(first.stallDeadline, first.lastProgress + Self.pendingBatchTimeout)
+            return now >= max(first.stallDeadline, first.lastProgress + Self.pendingBatchTimeout) ? .stalled : nil
         }
-        return now >= first.stallDeadline
+        guard now >= first.stallDeadline else { return nil }
+        if first.requestedRepair { return .repairTimeout }
+        return first.missing > UDPVideoLimits.maxRepairFragments ? .tooManyMissing : .stalled
+    }
+
+    private mutating func allocate(at position: Int, bytes: Int) -> Bool {
+        guard reservedBytes + bytes <= UDPVideoLimits.windowBytes else { return false }
+        reservedBytes += bytes
+        slots[position].allocate(totalBytes: bytes)
+        diagnostics.expectedFragments += slots[position].missing
+        return true
+    }
+
+    // 只记录已知发完的队首帧首次出现的缺口。超过补发上限的缺口也计入，重复轮询不重计。
+    private mutating func recordHeadGap() {
+        guard let first = slots.first, first.sentAt != nil, first.missing > 0, !first.gapObserved else { return }
+        diagnostics.missingFragments += first.missing
+        slots[0].gapObserved = true
     }
 
     private mutating func reserve(through sequence: UInt64, now: TimeInterval) -> Int? {
@@ -123,8 +150,8 @@ public struct UDPVideoReassembler: Sendable {
         return Int(distance) - 1
     }
 
-    private mutating func fail() -> Result {
-        failed = true
+    private mutating func fail(_ reason: UDPVideoFallbackReason = .invalidFrame) -> Result {
+        failureReason = reason
         slots.removeAll()
         reservedBytes = 0
         return .failed
@@ -136,6 +163,7 @@ public struct UDPVideoReassembler: Sendable {
         var stallDeadline: TimeInterval
         var sentAt: TimeInterval?
         var requestedRepair = false
+        var gapObserved = false
         var bytes = Data()
         var received: [Bool] = []
         var missing = 0

@@ -16,12 +16,20 @@ public final class UDPVideoReceiver {
     private var probeSentTimes: [UInt64: TimeInterval] = [:]
     private var estimatedRTT: TimeInterval = 0
     private var active = false
-    private var reassembler = UDPVideoReassembler()
+    private var reassembler: UDPVideoReassembler
     private var earlyFrames: [Data] = []
     private var earlyBytes = 0
     private var repairTimer: DispatchSourceTimer?
 
+    /// 仅读取当前控制队列上的快照，重试协商时保留本连接的累计值。
+    public var diagnostics: VideoReceiverDiagnostics {
+        var result = reassembler.diagnostics
+        result.isActive = active
+        return result
+    }
+
     public init(id: UUID, codec: VideoDatagramCodec, queue: DispatchQueue,
+                previousDiagnostics: VideoReceiverDiagnostics = .init(),
                 sendControl: @escaping (VideoTransportMessage) -> Void,
                 onVideo: @escaping (VideoPacket, Int) -> Void, onFallback: @escaping () -> Void) {
         self.id = id
@@ -30,6 +38,8 @@ public final class UDPVideoReceiver {
         self.sendControl = sendControl
         self.onVideo = onVideo
         self.onFallback = onFallback
+        reassembler = UDPVideoReassembler(previousDiagnostics: previousDiagnostics)
+        reassembler.diagnostics.udpRTTMs = nil
     }
 
     public func start(to endpoint: NWEndpoint) {
@@ -43,14 +53,14 @@ public final class UDPVideoReceiver {
                 // 预先挂起多个接收请求，给大关键帧连续到达的分片留出余量。
                 for _ in 0..<8 { self.receiveNext() }
                 self.sendProbe()
-            case .failed, .cancelled: self.fallback()
+            case .failed, .cancelled: self.fallback(.connectionFailure)
             default: break
             }
         }
         connection.start(queue: queue)
         queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, !self.active else { return }
-            self.fallback()
+            self.fallback(self.lastProbeAck == 0 ? .probeTimeout : .handshakeTimeout)
         }
     }
 
@@ -71,16 +81,16 @@ public final class UDPVideoReceiver {
     private func sendProbe() {
         probeWorkItem = nil
         guard let connection else { return }
-        if active && probe - lastProbeAck >= 2 { fallback(); return }
+        if active && probe - lastProbeAck >= 2 { fallback(.keepaliveTimeout); return }
         probe += 1
         let serial = probe
-        guard let data = codec.seal(.probe(serial)) else { fallback(); return }
+        guard let data = codec.seal(.probe(serial)) else { fallback(.sendFailure); return }
         probeSentTimes[serial] = ProcessInfo.processInfo.systemUptime
         if probeSentTimes.count > 8, let oldest = probeSentTimes.keys.min() {
             probeSentTimes.removeValue(forKey: oldest)
         }
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
-            if error != nil { self?.fallback() }
+            if error != nil { self?.fallback(.sendFailure) }
         })
         // 初次协商未收到首个应答前可重试；激活后桌面静止时用低频探测保持 UDP 映射。
         if active {
@@ -93,14 +103,17 @@ public final class UDPVideoReceiver {
     private func receiveNext() {
         connection?.receiveMessage { [weak self] data, _, _, error in
             guard let self, self.connection != nil else { return }
-            guard error == nil else { self.fallback(); return }
+            guard error == nil else { self.fallback(.connectionFailure); return }
             self.receiveNext()
             guard let data, let message = self.codec.open(data, from: .agent) else { return }
             switch message {
             case let .probeAck(number):
                 guard number > self.lastProbeAck, number <= self.probe else { return }
                 if let sentAt = self.probeSentTimes.removeValue(forKey: number) {
-                    let sample = min(0.500, max(0.001, ProcessInfo.processInfo.systemUptime - sentAt))
+                    // 展示真实探测样本，补片算法另用原来的限幅平滑值，避免混入 TCP ping。
+                    let elapsed = max(0, ProcessInfo.processInfo.systemUptime - sentAt)
+                    self.reassembler.diagnostics.udpRTTMs = elapsed * 1000
+                    let sample = min(0.500, max(0.001, elapsed))
                     self.estimatedRTT = self.estimatedRTT > 0 ? (self.estimatedRTT * 0.7 + sample * 0.3) : sample
                 }
                 let first = self.lastProbeAck == 0
@@ -139,6 +152,7 @@ public final class UDPVideoReceiver {
             let result = reassembler.noteSent(through: through, totalBytes: bytes, now: ProcessInfo.processInfo.systemUptime)
             process(result)
         case let .fallback(id) where id == self.id:
+            reassembler.diagnostics.recordFallback(.peerRequested)
             stop()
             onFallback()
         default: break
@@ -147,7 +161,7 @@ public final class UDPVideoReceiver {
 
     private func process(_ result: UDPVideoReassembler.Result) {
         switch result {
-        case .failed: fallback(); return
+        case .failed: fallback(reassembler.failureReason ?? .invalidFrame); return
         case .waiting: break
         case let .frames(frames):
             if active {
@@ -159,7 +173,7 @@ public final class UDPVideoReceiver {
         }
         if !active && (earlyFrames.count > UDPVideoLimits.windowFrames
             || earlyBytes + reassembler.reservedBytes > UDPVideoLimits.windowBytes) {
-            fallback()
+            fallback(.windowExceeded)
             return
         }
         updateRepairTimer()
@@ -168,7 +182,7 @@ public final class UDPVideoReceiver {
     private func deliver(_ frames: [Data]) {
         for frame in frames {
             guard let packet = VideoPacket.deserialize(frame), !packet.naluData.isEmpty,
-                  packet.encodedWidth > 0, packet.encodedHeight > 0 else { fallback(); return }
+                  packet.encodedWidth > 0, packet.encodedHeight > 0 else { fallback(.invalidFrame); return }
             onVideo(packet, frame.count)
         }
         sendControl(.ack(id: id, through: reassembler.lastDeliveredSequence))
@@ -187,7 +201,7 @@ public final class UDPVideoReceiver {
             guard let self, self.connection != nil else { return }
             let now = ProcessInfo.processInfo.systemUptime
             if self.reassembler.tick(now: now) == .failed {
-                self.fallback()
+                self.fallback(self.reassembler.failureReason ?? .assemblyTimeout)
             } else if self.active, let repair = self.reassembler.takeRepairRequest(now: now, rtt: self.estimatedRTT) {
                 self.sendControl(.repair(id: self.id, sequence: repair.sequence, indices: repair.indices))
             }
@@ -196,8 +210,9 @@ public final class UDPVideoReceiver {
         timer.resume()
     }
 
-    private func fallback() {
+    private func fallback(_ reason: UDPVideoFallbackReason) {
         guard connection != nil else { return }
+        reassembler.diagnostics.recordFallback(reason)
         stop()
         sendControl(.fallback(id: id))
         onFallback()
@@ -212,7 +227,7 @@ public final class UDPVideoReceiver {
         connection = nil
         repairTimer?.cancel()
         repairTimer = nil
-        reassembler = UDPVideoReassembler()
+        reassembler = UDPVideoReassembler(previousDiagnostics: reassembler.diagnostics)
         earlyFrames.removeAll()
         earlyBytes = 0
     }

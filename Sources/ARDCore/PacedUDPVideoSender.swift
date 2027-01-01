@@ -24,6 +24,7 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         let wireSeconds: TimeInterval
         let deadline: DispatchTime
         var cursor = 0
+        var startedAt: DispatchTime?
 
         init(payload: Data, sequence: UInt64, indices: [Int]? = nil, bytesPerSecond: Int, peak: Int) {
             self.payload = payload
@@ -70,8 +71,8 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
     private let sendBatch: SendBatch
     private let codec: VideoDatagramCodec
     private let timer: DispatchSourceTimer
-    private let onSent: (UInt64) -> Void
-    private let onFailure: () -> Void
+    private let onFrameSent: (UInt64, DispatchTime) -> Void
+    private let onSendFailure: (UDPVideoFallbackReason) -> Void
     private var frames: [Frame] = []
     private var retransmission: Frame?
     private var pendingRepair: Frame?
@@ -83,7 +84,14 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
 
     public convenience init(connection: NWConnection, codec: VideoDatagramCodec, queue: DispatchQueue,
                             onSent: @escaping (UInt64) -> Void, onFailure: @escaping () -> Void) {
-        self.init(codec: codec, queue: queue, onSent: onSent, onFailure: onFailure) { packets, complete in
+        self.init(connection: connection, codec: codec, queue: queue, onFrameSent: { sequence, _ in onSent(sequence) },
+                  onSendFailure: { _ in onFailure() })
+    }
+
+    convenience init(connection: NWConnection, codec: VideoDatagramCodec, queue: DispatchQueue,
+                     onFrameSent: @escaping (UInt64, DispatchTime) -> Void,
+                     onSendFailure: @escaping (UDPVideoFallbackReason) -> Void) {
+        self.init(codec: codec, queue: queue, onFrameSent: onFrameSent, onSendFailure: onSendFailure) { packets, complete in
             connection.batch {
                 for packet in packets {
                     connection.send(content: packet, completion: .contentProcessed { error in
@@ -94,11 +102,18 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         }
     }
 
-    init(codec: VideoDatagramCodec, queue: DispatchQueue, onSent: @escaping (UInt64) -> Void,
-         onFailure: @escaping () -> Void, sendBatch: @escaping SendBatch) {
+    convenience init(codec: VideoDatagramCodec, queue: DispatchQueue, onSent: @escaping (UInt64) -> Void,
+                     onFailure: @escaping () -> Void, sendBatch: @escaping SendBatch) {
+        self.init(codec: codec, queue: queue, onFrameSent: { sequence, _ in onSent(sequence) },
+                  onSendFailure: { _ in onFailure() }, sendBatch: sendBatch)
+    }
+
+    init(codec: VideoDatagramCodec, queue: DispatchQueue,
+         onFrameSent: @escaping (UInt64, DispatchTime) -> Void,
+         onSendFailure: @escaping (UDPVideoFallbackReason) -> Void, sendBatch: @escaping SendBatch) {
         self.codec = codec
-        self.onSent = onSent
-        self.onFailure = onFailure
+        self.onFrameSent = onFrameSent
+        self.onSendFailure = onSendFailure
         self.sendBatch = sendBatch
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.setEventHandler { [weak self] in self?.pump() }
@@ -152,10 +167,10 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         pendingRepair = nil
     }
 
-    private func fail() {
+    private func fail(_ reason: UDPVideoFallbackReason) {
         guard !stopped else { return }
         stop()
-        onFailure()
+        onSendFailure(reason)
     }
 
     private func schedule(_ deadline: DispatchTime) {
@@ -168,7 +183,9 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         let now = DispatchTime.now()
         guard now >= wakeTime else { schedule(wakeTime); return }
         // 未完成上一批时，定时器只承担阻塞超时检查。
-        guard outstanding == 0, now < frame.deadline else { fail(); return }
+        guard outstanding == 0 else { fail(.batchTimeout); return }
+        guard now < frame.deadline else { fail(.sendDeadline); return }
+        if frame.cursor == 0 { frame.startedAt = now }
 
         // 一批约 1 ms 流量，最多 16 个未完成的数据报。调度迟到时不积攒突发额度。
         let burst = min(16, max(1, frame.bytesPerSecond / 1_000_000))
@@ -183,7 +200,7 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
             guard let packet = codec.seal(.fragment(
                 sequence: frame.sequence, index: index, totalBytes: frame.payload.count,
                 payload: frame.payload[start..<limit]
-            )) else { fail(); return }
+            )) else { fail(.sendFailure); return }
             bytes += packet.count + Self.networkHeaders
             packets.append(packet)
         }
@@ -198,18 +215,18 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         schedule(min(frame.deadline, now + .milliseconds(UDPVideoLimits.batchTimeoutMs)))
         sendBatch(packets) { [weak self, weak frame] success in
             guard let self, let frame, !self.stopped else { return }
-            guard success else { self.fail(); return }
+            guard success else { self.fail(.sendFailure); return }
             self.outstanding -= 1
             guard self.outstanding == 0 else { return }
             // 只要整帧未超过自身截止时间，单批调度抖动完成后允许继续推进。
-            guard DispatchTime.now() < frame.deadline else { self.fail(); return }
+            guard DispatchTime.now() < frame.deadline else { self.fail(.sendDeadline); return }
             if frame.cursor == frame.count {
                 if frame.indices != nil {
                     self.retransmission = self.pendingRepair
                     self.pendingRepair = nil
                 } else {
                     self.frames.removeFirst()
-                    self.onSent(frame.sequence)
+                    self.onFrameSent(frame.sequence, frame.startedAt ?? now)
                 }
             }
             guard !self.stopped else { return }

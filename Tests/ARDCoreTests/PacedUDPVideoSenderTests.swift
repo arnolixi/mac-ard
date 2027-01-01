@@ -128,7 +128,8 @@ final class PacedUDPVideoSenderTests: XCTestCase {
         for stall in [false, true] {
             let failed = DispatchSemaphore(value: 0)
             var failures = 0
-            let sender = PacedUDPVideoSender(codec: codec, queue: queue, onSent: { _ in XCTFail() }, onFailure: {
+            let sender = PacedUDPVideoSender(codec: codec, queue: queue, onFrameSent: { _, _ in XCTFail() }, onSendFailure: { reason in
+                XCTAssertEqual(reason, stall ? .batchTimeout : .sendFailure)
                 failures += 1
                 failed.signal()
             }) { packets, complete in

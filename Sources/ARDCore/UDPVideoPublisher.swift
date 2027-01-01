@@ -7,6 +7,15 @@ public final class UDPVideoPublisher {
     public private(set) var isActive = false
     public var inFlightFrames: Int { outstanding.count }
     public private(set) var inFlightBytes = 0
+    private var measurements = VideoSenderDiagnostics()
+
+    public var diagnostics: VideoSenderDiagnostics {
+        var result = measurements
+        result.queuedFrames = unsent.frames
+        result.inFlightFrames = inFlightFrames
+        result.inFlightBytes = inFlightBytes
+        return result
+    }
 
     /// 在控制队列、编码之前查询。已发完但尚未 ACK 的帧只占用重组窗口，不占用本地发送预算。
     public var canAcceptFrameForEncoding: Bool {
@@ -19,7 +28,8 @@ public final class UDPVideoPublisher {
         let sequence: UInt64
         let payload: Data
         let wireSeconds: Double
-        let deadline: DispatchTime
+        let enqueuedAt: DispatchTime
+        var deadline: DispatchTime { enqueuedAt + .milliseconds(800) }
         var sentOnWire = false
         var repaired = false
     }
@@ -48,6 +58,7 @@ public final class UDPVideoPublisher {
     }
 
     public init(id: UUID, codec: VideoDatagramCodec, queue: DispatchQueue,
+                previousDiagnostics: VideoSenderDiagnostics = .init(),
                 sendControl: @escaping (VideoTransportMessage) -> Void,
                 onFeedback: @escaping () -> Void, onFallback: @escaping (Bool) -> Void) {
         self.id = id
@@ -56,9 +67,12 @@ public final class UDPVideoPublisher {
         self.sendControl = sendControl
         self.onFeedback = onFeedback
         self.onFallback = onFallback
+        measurements.queueRejections = previousDiagnostics.queueRejections
+        measurements.fallbackCount = previousDiagnostics.fallbackCount
+        measurements.lastFallbackReason = previousDiagnostics.lastFallbackReason
         queue.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, !self.isActive else { return }
-            self.fallback()
+            self.fallback(reason: .handshakeTimeout)
         }
     }
 
@@ -69,7 +83,7 @@ public final class UDPVideoPublisher {
         self.mediaQueue = mediaQueue
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
-            case .failed, .cancelled: self?.scheduleFallback()
+            case .failed, .cancelled: self?.scheduleFallback(.connectionFailure)
             default: break
             }
         }
@@ -82,7 +96,7 @@ public final class UDPVideoPublisher {
         connection?.receiveMessage { [weak self] data, _, _, error in
             self?.queue.async { [weak self] in
                 guard let self, let connection = self.connection else { return }
-                guard error == nil else { self.fallback(); return }
+                guard error == nil else { self.fallback(reason: .connectionFailure); return }
                 if let data, case let .probe(number)? = self.codec.open(data, from: .controller) {
                     self.respond(to: number, on: connection)
                 }
@@ -95,7 +109,7 @@ public final class UDPVideoPublisher {
         guard number > lastProbe, let data = codec.seal(.probeAck(number)) else { return }
         lastProbe = number
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
-            if error != nil { self?.scheduleFallback() }
+            if error != nil { self?.scheduleFallback(.sendFailure) }
         })
     }
 
@@ -105,24 +119,28 @@ public final class UDPVideoPublisher {
         case let .ready(id, probe) where id == self.id:
             guard !isActive, let connection, let mediaQueue, probe > 0, probe <= lastProbe else { return }
             sender = PacedUDPVideoSender(connection: connection, codec: codec, queue: mediaQueue,
-                onSent: { [weak self] through in
+                onFrameSent: { [weak self] through, startedAt in
                     self?.queue.async { [weak self] in
                         guard let self, self.isActive,
                               let index = self.outstanding.firstIndex(where: { $0.sequence == through }) else { return }
                         self.outstanding[index].sentOnWire = true
+                        self.measurements.queueMs = startedAt.videoMilliseconds(since: self.outstanding[index].enqueuedAt)
                         if through > self.acknowledged {
                             self.sendControl(.sent(id: self.id, through: through, bytes: self.outstanding[index].payload.count))
                         }
                         self.retireAcknowledgedFrames()
                         self.onFeedback()
                     }
-                }, onFailure: { [weak self] in self?.scheduleFallback() })
+                }, onSendFailure: { [weak self] reason in self?.scheduleFallback(reason) })
             isActive = true
             // 所有先前 TCP 帧都位于这个标记之前，之后的视频从 UDP 序号 1 开始。
             sendControl(.began(id: id))
 
         case let .ack(id, through) where id == self.id:
             guard isActive, through <= sequence, through > acknowledged else { return }
+            if let frame = outstanding.first(where: { $0.sequence == through }) {
+                measurements.ackMs = DispatchTime.now().videoMilliseconds(since: frame.enqueuedAt)
+            }
             acknowledged = through
             retireAcknowledgedFrames()
             onFeedback()
@@ -138,11 +156,11 @@ public final class UDPVideoPublisher {
             outstanding[index].repaired = true
             mediaQueue.async { [weak self] in
                 if !sender.repair(payload, sequence: number, indices: indices) {
-                    self?.scheduleFallback()
+                    self?.scheduleFallback(.repairQueueFailure)
                 }
             }
 
-        case let .fallback(id) where id == self.id: fallback()
+        case let .fallback(id) where id == self.id: fallback(reason: .peerRequested)
         default: break
         }
     }
@@ -161,28 +179,34 @@ public final class UDPVideoPublisher {
     /// 单帧本身就超限时，继续排队不能解决问题，才按原协议切回 TCP。
     public func send(_ payload: Data, tier: StreamQualityTier) -> Bool {
         guard isActive, let sender, let mediaQueue else { return false }
-        guard let budget = PacedUDPVideoSender.transferBudget(payloadBytes: payload.count, tier: tier),
-              budget.seconds <= budget.maxQueuedSeconds else {
-            fallback()
+        guard let budget = PacedUDPVideoSender.transferBudget(payloadBytes: payload.count, tier: tier) else {
+            fallback(reason: payload.count > VideoDatagramCodec.maxFrameBytes ? .frameTooLarge : .invalidFrame)
+            return false
+        }
+        guard budget.seconds <= budget.maxQueuedSeconds else {
+            fallback(reason: .frameOverBudget)
             return false
         }
         guard outstanding.count < UDPVideoLimits.windowFrames,
               inFlightBytes + payload.count <= UDPVideoLimits.windowBytes,
               unsent.canAppend(bytes: payload.count, seconds: budget.seconds, limit: budget.maxQueuedSeconds)
-        else { return false }
+        else {
+            measurements.queueRejections += 1
+            return false
+        }
         sequence += 1
         let number = sequence
         outstanding.append(PendingFrame(
             sequence: number,
             payload: payload,
             wireSeconds: budget.seconds,
-            deadline: .now() + .milliseconds(800)
+            enqueuedAt: .now()
         ))
         inFlightBytes += payload.count
         if outstanding.count == 1 { scheduleAckTimeout() }
         mediaQueue.async { [weak self] in
             if !sender.enqueue(payload, sequence: number, tier: tier) {
-                self?.scheduleFallback()
+                self?.scheduleFallback(.sendQueueFailure)
             }
         }
         return true
@@ -201,7 +225,7 @@ public final class UDPVideoPublisher {
                     self.scheduleAckTimeout()
                     return
                 }
-                self.fallback()
+                self.fallback(reason: .ackTimeout)
             }
             ackTimer = timer
             timer.resume()
@@ -209,13 +233,17 @@ public final class UDPVideoPublisher {
         ackTimer?.schedule(deadline: first.deadline)
     }
 
-    private func scheduleFallback() {
-        queue.async { [weak self] in self?.fallback() }
+    private func scheduleFallback(_ reason: UDPVideoFallbackReason) {
+        queue.async { [weak self] in self?.fallback(reason: reason) }
     }
 
-    public func fallback() {
+    public func fallback(reason: UDPVideoFallbackReason = .unsubscribed) {
         guard !stopped else { return }
         let wasActive = isActive
+        if reason != .unsubscribed {
+            measurements.fallbackCount += 1
+            measurements.lastFallbackReason = reason.rawValue
+        }
         stop()
         sendControl(.fallback(id: id))
         onFallback(wasActive)

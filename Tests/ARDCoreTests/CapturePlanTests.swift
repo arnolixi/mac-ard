@@ -39,6 +39,8 @@ final class CapturePlanTests: XCTestCase {
     func testReferencePreservesAspectRatioAndHonorsLongEdgeLimit() {
         let big = CapturePlan(request: StreamConfigRequest(tier: .lanReference), displayID: 8,
                               logicalWidth: 3072, logicalHeight: 1728, sourcePixelWidth: 6144, sourcePixelHeight: 3456)
+        XCTAssertEqual(big.sourcePixelWidth, 6144)
+        XCTAssertEqual(big.sourcePixelHeight, 3456)
         XCTAssertEqual(big.width, 5120)
         XCTAssertEqual(big.height, 2880)
     }

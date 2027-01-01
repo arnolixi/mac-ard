@@ -21,6 +21,14 @@ public final class HardwareVideoEncoder {
     private var pendingFrames = Set<UInt64>()
     private var consecutiveFailures = 0
     private var lastSubmittedPTS: CMTime?
+    private let metricsLock = NSLock()
+    private var measurements = VideoEncodingDiagnostics()
+
+    var encodingDiagnostics: VideoEncodingDiagnostics { metricsLock.withLock { measurements } }
+
+    func recordSkippedSample() {
+        metricsLock.withLock { measurements.skippedSamples += 1 }
+    }
 
     public init() {}
 
@@ -52,6 +60,11 @@ public final class HardwareVideoEncoder {
                plan.canReuseCapture(from: old), plan.preferHEVC == old.preferHEVC {
                 self.configuredPlan = plan
                 if old.tier != plan.tier {
+                    self.metricsLock.withLock {
+                        let hardware = self.measurements.hardwareAccelerated
+                        self.measurements = .init()
+                        self.measurements.hardwareAccelerated = hardware
+                    }
                     self.applyRateControlProperties(plan.tier)
                 }
                 return
@@ -66,21 +79,27 @@ public final class HardwareVideoEncoder {
         queue.async { [weak self] in
             guard let self else { return }
             // 网络在途量看不到硬编内部的排队。只丢尚未送编的过时采样，保留首帧和静止补帧。
-            guard self.forceNextKeyFrame || (self.pendingFrames.count < 3 && .now() < queued + .milliseconds(50)) else { return }
+            guard self.forceNextKeyFrame || (self.pendingFrames.count < 3 && .now() < queued + .milliseconds(50)) else {
+                self.recordSkippedSample()
+                return
+            }
             self.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, polishMaxQP: nil)
         }
     }
 
     /// 静止桌面渐进式超清锐化帧：直接通过硬件 MaxAllowedFrameQP 压低量化步长（取代在 ABR 模式下被硬编忽略的 Quality 属性）
-    public func encodeStillPolishFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, maxQP: Int) {
+    public func encodeStillPolishFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, maxQP: Int,
+                                       sampledAt: DispatchTime? = nil) {
         queue.async { [weak self] in
-            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, polishMaxQP: maxQP)
+            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime,
+                                polishMaxQP: maxQP, sampledAt: sampledAt)
         }
     }
 
     // MARK: - Private Session Setup
 
-    private func encodeOnQueue(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, polishMaxQP: Int?) {
+    private func encodeOnQueue(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, polishMaxQP: Int?,
+                               sampledAt: DispatchTime? = nil) {
         guard let session, let plan = configuredPlan,
               CVPixelBufferGetWidth(pixelBuffer) == plan.width,
               CVPixelBufferGetHeight(pixelBuffer) == plan.height else { return }
@@ -121,6 +140,7 @@ public final class HardwareVideoEncoder {
         var infoFlags = VTEncodeInfoFlags()
         nextSubmission &+= 1
         let submission = nextSubmission
+        let submittedAt = DispatchTime.now()
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
@@ -129,6 +149,8 @@ public final class HardwareVideoEncoder {
             frameProperties: frameProps,
             infoFlagsOut: &infoFlags
         ) { [weak self] encodeStatus, flags, sampleBuffer in
+            // 取硬编回调到达时刻，排除编码队列后续调度与数据拷贝时间。
+            let completedAt = DispatchTime.now()
             // VideoToolbox 可以在重建会话后才交付旧帧，不能用新尺寸给旧帧打包。
             self?.queue.async { [weak self] in
                 // 同步失败或丢帧的提交未记入 pending，迟到的回调也不能重复扣减。
@@ -142,7 +164,9 @@ public final class HardwareVideoEncoder {
                     self.noteEncodingFailure()
                     return
                 }
-                self.handleEncodedSampleBuffer(sampleBuffer, plan: plan)
+                let stage = polishMaxQP.map { $0 == plan.tier.stillPolishQPs.stage1 ? 1 : 2 }
+                self.handleEncodedSampleBuffer(sampleBuffer, plan: plan, submittedAt: submittedAt,
+                                               completedAt: completedAt, polishStage: stage, sampledAt: sampledAt)
             }
         }
 
@@ -165,6 +189,7 @@ public final class HardwareVideoEncoder {
 
     private func rebuildSession(_ plan: CapturePlan, fallbackLevel: Int) {
         invalidateSessionSync()
+        metricsLock.withLock { measurements = .init() }
         let spec = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true] as CFDictionary
         var candidates: [(VideoCodecKind, CFString)] = []
         // 仅在有像素但无有效关键帧的重试中跳过已尝试的配置，保留原尺寸与码率。
@@ -195,6 +220,12 @@ public final class HardwareVideoEncoder {
             guard profileStatus == noErr, VTCompressionSessionPrepareToEncodeFrames(candidate) == noErr else {
                 invalidateSessionSync()
                 continue
+            }
+            var hardware: Unmanaged<CFTypeRef>?
+            if VTSessionCopyProperty(candidate, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                     allocator: nil, valueOut: &hardware) == noErr {
+                let enabled = hardware?.takeRetainedValue() as? Bool
+                metricsLock.withLock { measurements.hardwareAccelerated = enabled }
             }
             activeCodec = codec
             configuredPlan = plan
@@ -278,7 +309,9 @@ public final class HardwareVideoEncoder {
 
     // MARK: - SampleBuffer Extraction
 
-    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, plan: CapturePlan) {
+    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, plan: CapturePlan,
+                                           submittedAt: DispatchTime, completedAt: DispatchTime,
+                                           polishStage: Int?, sampledAt: DispatchTime?) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
             noteEncodingFailure()
@@ -341,6 +374,15 @@ public final class HardwareVideoEncoder {
             naluData: naluPayload
         )
         consecutiveFailures = 0
+        if configuredPlan == plan {
+            metricsLock.withLock {
+                measurements.tier = plan.tier
+                measurements.sourceWidth = plan.sourcePixelWidth
+                measurements.sourceHeight = plan.sourcePixelHeight
+                measurements.record(packet, submittedAt: submittedAt, completedAt: completedAt,
+                                    polishStage: polishStage, sampledAt: sampledAt)
+            }
+        }
         onEncodedPacket?(packet)
     }
 

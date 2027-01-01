@@ -24,6 +24,10 @@ public final class HardwareVideoSurfaceView: NSView {
     private var activeLogicalSize: CGSize = .zero
     private var pendingKeyFrameRequest: DispatchWorkItem?
     private var nextKeyFrameRequest = DispatchTime.now()
+    private var diagnosticsGeneration: UInt64 = 0
+    private var submittedFrames = 0
+    private var submissionNs: UInt64 = 0
+    private var chroma: String?
 
     // 布局和键鼠坐标只使用主线程上的尺寸快照。
     private var remoteEncodedSize = CGSize(width: 1, height: 1)
@@ -159,6 +163,7 @@ public final class HardwareVideoSurfaceView: NSView {
             self.pendingKeyFrameRequest = nil
             self.formatDescription = nil
             self.activeCodec = nil
+            self.resetDiagnosticsOnQueue()
             self.videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
     }
@@ -186,13 +191,14 @@ public final class HardwareVideoSurfaceView: NSView {
     }
 
     /// 送入网络收到的二进制 HEVC/H.264 视频帧，由 GPU 直接零拷贝硬解上屏
-    public func enqueue(_ packet: VideoPacket) {
+    public func enqueue(_ packet: VideoPacket, measureSubmission: Bool = false) {
+        let start = measureSubmission ? DispatchTime.now().uptimeNanoseconds : nil
         decodeQueue.async { [weak self] in
-            self?.decodePacketOnQueue(packet)
+            self?.decodePacketOnQueue(packet, start: start)
         }
     }
 
-    private func decodePacketOnQueue(_ packet: VideoPacket) {
+    private func decodePacketOnQueue(_ packet: VideoPacket, start: UInt64?) {
         let resolutionChanged = (packet.encodedWidth != activeEncodedWidth)
             || (packet.encodedHeight != activeEncodedHeight)
             || (packet.codec != activeCodec)
@@ -230,6 +236,7 @@ public final class HardwareVideoSurfaceView: NSView {
             if renderer.status == .failed || !renderer.isReadyForMoreMediaData ||
                 (activeCodec != nil && (resolutionChanged || formatDescription == nil)) {
                 renderer.flush()
+                resetDiagnosticsOnQueue()
             }
             pendingKeyFrameRequest?.cancel()
             pendingKeyFrameRequest = nil
@@ -239,6 +246,14 @@ public final class HardwareVideoSurfaceView: NSView {
             activeEncodedHeight = packet.encodedHeight
         }
         renderer.enqueue(sampleBuffer)
+        if let start {
+            submissionNs &+= DispatchTime.now().uptimeNanoseconds - start
+            submittedFrames += 1
+            if packet.isKeyFrame {
+                chroma = VideoRenderDiagnostics.chroma(codec: packet.codec, description: formatDesc,
+                                                        parameterSets: packet.parameterSets)
+            }
+        }
 
         let logical = CGSize(width: CGFloat(packet.logicalWidth), height: CGFloat(packet.logicalHeight))
         if resolutionChanged || logical != activeLogicalSize {
@@ -250,6 +265,33 @@ public final class HardwareVideoSurfaceView: NSView {
                 guard logical.width > 0, logical.height > 0, logical != self.remoteLogicalSize else { return }
                 self.remoteLogicalSize = logical
                 self.onRemoteDimensionsChanged?(logical)
+            }
+        }
+    }
+
+    private func resetDiagnosticsOnQueue() {
+        diagnosticsGeneration &+= 1
+        submittedFrames = 0
+        submissionNs = 0
+        chroma = nil
+    }
+
+    /// AVFoundation 异步解码，enqueue 返回只代表提交完成。系统计数器单独读取。
+    @MainActor
+    func renderSnapshot() async -> VideoRenderDiagnostics.Snapshot {
+        let metrics: VideoRenderDiagnostics.RendererCounters?
+        if #available(macOS 14.4, *), let data = await videoLayer.sampleBufferRenderer.videoPerformanceMetrics {
+            metrics = .init(total: data.totalNumberOfFrames, dropped: data.numberOfDroppedFrames,
+                            delay: data.totalAccumulatedFrameDelay)
+        } else {
+            metrics = nil
+        }
+        let pixels = convertToBacking(activeVideoContentRect()).size
+        return await withCheckedContinuation { continuation in
+            decodeQueue.async {
+                continuation.resume(returning: .init(timestamp: .now(), generation: self.diagnosticsGeneration,
+                    submitted: self.submittedFrames, submissionNs: self.submissionNs, chroma: self.chroma,
+                    viewportPixels: pixels, renderer: metrics))
             }
         }
     }
@@ -410,16 +452,20 @@ public struct PassiveVideoPreviewRepresentable: NSViewRepresentable {
 
     public final class Coordinator {
         private weak var currentFeed: VideoFrameBroadcaster?
+        private weak var surface: HardwareVideoSurfaceView?
         private var token: UUID?
 
         func bind(view: HardwareVideoSurfaceView, to feed: VideoFrameBroadcaster) {
             if currentFeed === feed, token != nil { return }
             unbind()
             currentFeed = feed
+            surface = view
             view.onNeedsKeyFrame = { [weak feed] in
                 feed?.onNeedsKeyFrame?()
             }
-            token = feed.addListener { [weak view] packet in
+            token = feed.addListener(onSkippedOrMissingCache: { [weak view] in
+                view?.awaitInitialKeyFrame()
+            }) { [weak view] packet in
                 view?.enqueue(packet)
             }
         }
@@ -428,6 +474,9 @@ public struct PassiveVideoPreviewRepresentable: NSViewRepresentable {
             if let token, let currentFeed {
                 currentFeed.removeListener(token)
             }
+            surface?.onNeedsKeyFrame = nil
+            surface?.resetDecoder()
+            surface = nil
             token = nil
             currentFeed = nil
         }

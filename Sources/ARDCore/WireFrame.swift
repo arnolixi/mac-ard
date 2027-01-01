@@ -78,7 +78,7 @@ public final class WireFrameDecoder {
         readOffset = 0
     }
 
-    public func feed(_ chunk: Data) throws -> [WireFrame] {
+    public func feed(_ chunk: Data, payloadLimit: Int = WireFrame.maxPayloadSize) throws -> [WireFrame] {
         guard !chunk.isEmpty else { return [] }
         buffer.append(chunk)
 
@@ -104,7 +104,7 @@ public final class WireFrameDecoder {
                 | (Int(buffer[base + 7]) << 8)
                 | Int(buffer[base + 8])
 
-            if len > WireFrame.maxPayloadSize || len < 0 {
+            if len > min(payloadLimit, WireFrame.maxPayloadSize) || len < 0 {
                 reset()
                 throw WireFrameError.payloadTooLarge(len)
             }

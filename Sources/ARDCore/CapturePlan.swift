@@ -3,6 +3,8 @@ public struct CapturePlan: Equatable, Sendable {
     public let displayID: UInt32
     public let logicalWidth: Int
     public let logicalHeight: Int
+    public let sourcePixelWidth: Int
+    public let sourcePixelHeight: Int
     public let width: Int
     public let height: Int
     public let tier: StreamQualityTier
@@ -11,6 +13,8 @@ public struct CapturePlan: Equatable, Sendable {
     public init(request: StreamConfigRequest, displayID: UInt32, logicalWidth: Int, logicalHeight: Int,
                 sourcePixelWidth: Int, sourcePixelHeight: Int) {
         self.displayID = displayID
+        self.sourcePixelWidth = sourcePixelWidth
+        self.sourcePixelHeight = sourcePixelHeight
         self.logicalWidth = logicalWidth
         self.logicalHeight = logicalHeight
         tier = request.tier

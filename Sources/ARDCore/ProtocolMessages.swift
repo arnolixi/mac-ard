@@ -398,6 +398,10 @@ public struct SystemTelemetry: Codable, Equatable, Sendable {
     public let videoStartupStatus: VideoStartupStatus?
     /// 1 支持分片剪贴板、文件就绪握手和关键帧输入确认。旧端缺省为 nil。
     public var transferVersion: Int?
+    /// 以下字段由 0.0.14 起按会话上报。旧端省略时保留未知状态。
+    public var videoSenderDiagnostics: VideoSenderDiagnostics?
+    public var supportsOrderlyRestart: Bool?
+    public var supportsShellCancellation: Bool?
     public var clipboardSyncEnabled: Bool?
 
     public init(
@@ -612,6 +616,8 @@ public enum ControlEnvelope: Codable, Equatable, Sendable {
     case clipboardAck(id: UUID, nextOffset: Int, accepted: Bool)
 
     // 远程 Shell 命令与 ARD 管理员动作
+    case requestReauthorization
+    case cancelShell(requestId: UUID)
     case shellRequest(ShellCommandRequest)
     case shellResponse(ShellCommandResponse)
     case adminAction(AdminActionRequest)

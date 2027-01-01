@@ -17,7 +17,14 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     public var canAcceptFrameForEncoding: (() -> Bool)?
 
     private let captureQueue = DispatchQueue(label: "com.macard.screencapture.sample", qos: .userInteractive)
-    private var encoder: HardwareVideoEncoder?
+    // 遥测队列可直接取快照，不同步等待采集队列或 VideoToolbox。
+    private let encoderLock = NSLock()
+    private var currentEncoder: HardwareVideoEncoder?
+    private var encoder: HardwareVideoEncoder? {
+        get { encoderLock.withLock { currentEncoder } }
+        set { encoderLock.withLock { currentEncoder = newValue } }
+    }
+    public var encodingDiagnostics: VideoEncodingDiagnostics? { encoder?.encodingDiagnostics }
 
     private var stream: SCStream?
     private var source: (filter: SCContentFilter, configuration: SCStreamConfiguration)?
@@ -44,6 +51,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     // 静止精修与空帧健康监测状态（仅在 captureQueue 访问）
     private var lastCompletePixelBuffer: CVPixelBuffer?
     private var lastCompletePTS: CMTime = .zero
+    private var lastSampledAt: DispatchTime?
     private var polishWorkItem: DispatchWorkItem?
     private var deepPolishWorkItem: DispatchWorkItem?
     private var consecutiveBlankFrames: Int = 0
@@ -189,6 +197,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         deepPolishWorkItem = nil
         lastCompletePixelBuffer = nil
         lastCompletePTS = .zero
+        lastSampledAt = nil
         consecutiveBlankFrames = 0
         consecutiveMismatchedSizeFrames = 0
         firstKeyFrameAt = nil
@@ -420,6 +429,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         consecutiveMismatchedSizeFrames = 0
         consecutiveBlankFrames = 0
         lastCompletePixelBuffer = buffer
+        lastSampledAt = .now()
         lastCompletePTS = pts.isNumeric && pts > .zero ? pts : CMClockGetTime(CMClockGetHostTimeClock())
         let refreshing = awaitingRefreshPixel
         if refreshing {
@@ -431,6 +441,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         if isFirst || refreshing || canAcceptFrameForEncoding?() != false {
             trackSubmittedSample()
             encoder?.encode(pixelBuffer: buffer, presentationTime: lastCompletePTS)
+        } else {
+            encoder?.recordSkippedSample()
         }
         if activePlan?.tier != .wallPreview {
             scheduleStillFramePolishPass()
@@ -573,7 +585,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             }
             let pts1 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 1, timescale: 120))
             self.lastCompletePTS = pts1
-            self.encoder?.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1, maxQP: qps.stage1)
+            self.encoder?.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1, maxQP: qps.stage1,
+                                                 sampledAt: self.lastSampledAt)
         }
         polishWorkItem = stage1
         captureQueue.asyncAfter(deadline: .now() + 0.14, execute: stage1)
@@ -585,7 +598,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             }
             let pts2 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 2, timescale: 120))
             self.lastCompletePTS = pts2
-            self.encoder?.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2, maxQP: qps.stage2)
+            self.encoder?.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2, maxQP: qps.stage2,
+                                                 sampledAt: self.lastSampledAt)
         }
         deepPolishWorkItem = stage2
         captureQueue.asyncAfter(deadline: .now() + 0.42, execute: stage2)

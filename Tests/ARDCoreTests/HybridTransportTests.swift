@@ -28,6 +28,9 @@ final class HybridTransportTests: XCTestCase {
                 if packet.isKeyFrame { XCTAssertFalse(link.publisher.canAcceptFrameForEncoding) }
             }
             XCTAssertFalse(link.publisher.canAcceptFrameForEncoding)
+            XCTAssertEqual(link.publisher.diagnostics.queuedFrames, 5)
+            XCTAssertEqual(link.publisher.diagnostics.inFlightFrames, 5)
+            XCTAssertEqual(link.publisher.diagnostics.inFlightBytes, packets.reduce(0) { $0 + $1.serialize().count })
         }
         try await link.wait("发完所有帧后编码前背压解除") {
             $0.ack == 5 && $0.sawFeedback && $0.publisher.canAcceptFrameForEncoding
@@ -40,6 +43,33 @@ final class HybridTransportTests: XCTestCase {
             XCTAssertFalse(link.publisherFallback || link.receiverFallback)
         }
         try await link.wait("累计确认释放所有帧") { $0.publisher.inFlightFrames == 0 }
+        link.queue.sync {
+            let metrics = link.publisher.diagnostics
+            XCTAssertEqual(metrics.queuedFrames, 0)
+            XCTAssertEqual(metrics.inFlightBytes, 0)
+            XCTAssertGreaterThan(metrics.queueMs ?? 0, 0)
+            XCTAssertGreaterThanOrEqual(metrics.ackMs ?? 0, metrics.queueMs ?? 0)
+        }
+    }
+
+    func testFrameAboveFiveMbpsBudgetReportsLocalCauseOnce() async throws {
+        let link = VideoLoopback()
+        defer { link.stop() }
+        link.start()
+        try await link.wait("UDP 已准备") { $0.began && $0.publisher.isActive }
+        link.queue.sync {
+            XCTAssertFalse(link.publisher.send(Data(repeating: 0, count: 269_153), tier: .ultra5M))
+            XCTAssertFalse(link.publisher.isActive)
+            XCTAssertFalse(link.publisher.send(Data([1]), tier: .ultra5M))
+        }
+        try await link.wait("双方完成回退") { $0.publisherFallback && $0.receiverFallback }
+        link.queue.sync {
+            XCTAssertEqual(link.publisher.diagnostics.fallbackCount, 1)
+            XCTAssertEqual(link.publisher.diagnostics.lastFallbackReason, UDPVideoFallbackReason.frameOverBudget.rawValue)
+            XCTAssertEqual(link.publisher.diagnostics.queueRejections, 0)
+            XCTAssertEqual(link.receiver.diagnostics.fallbackCount, 1)
+            XCTAssertEqual(link.receiver.diagnostics.lastFallbackReason, UDPVideoFallbackReason.peerRequested.rawValue)
+        }
     }
 
     func testEarlyAckDoesNotFreeUnfinishedLocalSend() async throws {
@@ -75,6 +105,8 @@ final class HybridTransportTests: XCTestCase {
             XCTAssertFalse(link.publisher.canAcceptFrameForEncoding)
             XCTAssertFalse(link.publisher.send(link.packet.serialize(), tier: .lanReference))
             XCTAssertTrue(link.publisher.isActive)
+            XCTAssertEqual(link.publisher.diagnostics.queueRejections, 1)
+            XCTAssertEqual(link.publisher.diagnostics.fallbackCount, 0)
             link.releaseBoundary()
         }
         try await link.wait("完整窗口按序确认") { $0.ack == UInt64(count) && $0.publisher.inFlightFrames == 0 }
@@ -119,6 +151,13 @@ final class HybridTransportTests: XCTestCase {
             XCTAssertTrue(link.publisher.isActive)
             XCTAssertTrue(link.sawFeedback)
             XCTAssertEqual(link.publisher.inFlightBytes, 0)
+            let metrics = link.receiver.diagnostics
+            XCTAssertTrue(metrics.isActive)
+            XCTAssertEqual(metrics.expectedFragments, 4)
+            XCTAssertEqual(metrics.receivedFragments, 4)
+            XCTAssertNotNil(metrics.udpRTTMs)
+            link.receiver.updateRTT(0.350)
+            XCTAssertEqual(link.receiver.diagnostics.udpRTTMs, metrics.udpRTTMs)
             XCTAssertFalse(link.publisherFallback || link.receiverFallback)
         }
     }
@@ -132,6 +171,9 @@ final class HybridTransportTests: XCTestCase {
             XCTAssertTrue(link.sawLookup)
             XCTAssertFalse(link.began || link.publisher.isActive)
             XCTAssertTrue(link.received.isEmpty)
+            XCTAssertFalse(link.receiver.diagnostics.isActive)
+            XCTAssertEqual(link.receiver.diagnostics.fallbackCount, 1)
+            XCTAssertNotNil(link.receiver.diagnostics.lastFallbackReason)
         }
     }
 
@@ -149,6 +191,8 @@ final class HybridTransportTests: XCTestCase {
             XCTAssertFalse(link.publisher.isActive)
             XCTAssertEqual(link.publisher.inFlightFrames, 0)
             XCTAssertEqual(link.publisher.inFlightBytes, 0)
+            XCTAssertEqual(link.publisher.diagnostics.lastFallbackReason, UDPVideoFallbackReason.ackTimeout.rawValue)
+            XCTAssertEqual(link.publisher.diagnostics.fallbackCount, 1)
         }
     }
 
@@ -205,7 +249,7 @@ private final class VideoLoopback: @unchecked Sendable {
         onFeedback: { [weak self] in self?.sawFeedback = true },
         onFallback: { [weak self] _ in self?.publisherFallback = true }
     )
-    private lazy var receiver: UDPVideoReceiver = UDPVideoReceiver(
+    private(set) lazy var receiver: UDPVideoReceiver = UDPVideoReceiver(
         id: id, codec: codec, queue: queue,
         sendControl: { [weak self] message in self?.forward(message, toReceiver: false) },
         onVideo: { [weak self] packet, count in

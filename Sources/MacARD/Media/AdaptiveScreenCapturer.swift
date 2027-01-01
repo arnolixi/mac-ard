@@ -32,6 +32,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private var consecutiveBlankFrames: Int = 0
     private var deadDisplayCheckTimer: DispatchSourceTimer?
     private var receivedAnyValidFrame: Bool = false
+    private var transientConfigureRetryCount: Int = 0
+    private var retryConfigurationWorkItem: DispatchWorkItem?
 
     public override init() {
         super.init()
@@ -108,6 +110,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         let oldStream = stream
         stream = nil
         activePlan = nil
+        retryConfigurationWorkItem?.cancel()
+        retryConfigurationWorkItem = nil
         polishWorkItem?.cancel()
         polishWorkItem = nil
         deepPolishWorkItem?.cancel()
@@ -125,23 +129,38 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private func performConfiguration(_ request: StreamConfigRequest, restart: Bool,
                                       excludedIDs: Set<CGWindowID>) async {
         guard request.tier != .idle, CGPreflightScreenCaptureAccess() else {
-            let old = captureQueue.sync { detachStream() }
+            let old = captureQueue.sync {
+                transientConfigureRetryCount = 0
+                return detachStream()
+            }
             try? await old?.stopCapture()
             return
         }
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            let activeVirtualID = VirtualDisplayAndPowerManager.shared.virtualDisplayID
+
+            // 多物理屏刚离线隐藏切换至独占虚拟屏的 100~300ms 窗口期内，若 replayd 尚未刷出虚拟屏 ID，自动快速重试而非放弃等待
+            if let vID = activeVirtualID, (request.displayID == nil || request.displayID == vID),
+               !content.displays.contains(where: { $0.displayID == vID }) {
+                scheduleTransientConfigurationRetryIfNeeded()
+                return
+            }
+
             guard !content.displays.isEmpty else {
-                onPhysicalDisplayUnavailable?()
+                if activeVirtualID != nil {
+                    scheduleTransientConfigurationRetryIfNeeded()
+                } else {
+                    onPhysicalDisplayUnavailable?()
+                }
                 return
             }
 
             let targetDisplay: SCDisplay
-            if let vID = VirtualDisplayAndPowerManager.shared.virtualDisplayID,
+            if let vID = activeVirtualID,
                request.displayID == nil,
                let vMatched = content.displays.first(where: { $0.displayID == vID }) {
-                // 若虚拟显示屏已开启且客户端未强行指定其他屏幕，优先抓虚拟显示屏
                 targetDisplay = vMatched
             } else if let targetID = request.displayID,
                       let matched = content.displays.first(where: { $0.displayID == targetID }) {
@@ -198,7 +217,8 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             if plan.tier != .wallPreview {
                 config.captureResolution = .best
             }
-            config.showsCursor = true
+            // 不将远程光标编码进视频流：控制端直接使用本机 0ms 硬件光标，彻底消除「双鼠标拖影」与高延迟视觉感，同时避免移动鼠标触发静态桌面重编码
+            config.showsCursor = false
             // 静止补帧会保留最近一帧，为采集和异步编码各留一个缓冲。
             config.queueDepth = 3
             config.capturesAudio = false
@@ -212,13 +232,34 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                 encoder.configure(plan)
             }
             try await newStream.startCapture()
+            captureQueue.sync {
+                transientConfigureRetryCount = 0
+            }
             scheduleDeadPhysicalDisplayWatchdog(for: newStream, displayID: plan.displayID)
         } catch {
             let old = captureQueue.sync { detachStream() }
             try? await old?.stopCapture()
             if !captureQueue.sync(execute: { pendingConfiguration }) {
-                onPhysicalDisplayUnavailable?()
+                if VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
+                    scheduleTransientConfigurationRetryIfNeeded()
+                } else {
+                    onPhysicalDisplayUnavailable?()
+                }
             }
+        }
+    }
+
+    private func scheduleTransientConfigurationRetryIfNeeded() {
+        captureQueue.async { [weak self] in
+            guard let self, self.latestRequest.tier != .idle, self.transientConfigureRetryCount < 8 else { return }
+            self.transientConfigureRetryCount += 1
+            self.retryConfigurationWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.stream == nil, self.latestRequest.tier != .idle else { return }
+                self.enqueueConfiguration(self.latestRequest, restart: true)
+            }
+            self.retryConfigurationWorkItem = work
+            self.captureQueue.asyncAfter(deadline: .now() + 0.22, execute: work)
         }
     }
 

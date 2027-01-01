@@ -88,7 +88,8 @@ public final class DisplayHiDPIManager {
             return (false, "未找到目标显示模式 (modeID=\(modeID))")
         }
 
-        if let current = CGDisplayCopyDisplayMode(displayID) {
+        if displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID,
+           let current = CGDisplayCopyDisplayMode(displayID) {
             lock.lock()
             if initialModeByDisplay[displayID] == nil {
                 initialModeByDisplay[displayID] = current.ioDisplayModeID

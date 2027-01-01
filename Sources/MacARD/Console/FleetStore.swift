@@ -341,6 +341,59 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         sendControl(.adminAction(AdminActionRequest(action: kind, message: message)))
     }
 
+    // MARK: - Native Remote Desktop System Actions (Screen Sharing Parity)
+
+    public func triggerMissionControl() {
+        sendAdminAction(.missionControl)
+    }
+
+    public func triggerAppLauncher() {
+        sendAdminAction(.openAppLauncher)
+    }
+
+    public func triggerShowDesktop() {
+        sendAdminAction(.showDesktop)
+    }
+
+    public func triggerApplicationWindows() {
+        sendAdminAction(.applicationWindows)
+    }
+
+    public func triggerSwitchSpace(left: Bool) {
+        let keyCode: UInt16 = left ? 123 : 124
+        let arrowFlags: UInt64 = 0x40000 | 0x200000 | 0x800000 // maskControl | maskNumericPad | maskSecondaryFn
+        sendInput(InputPacket(kind: .flagsChanged, keyCode: 59, modifiers: 0x40000))
+        sendInput(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: arrowFlags))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+            self?.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: arrowFlags))
+            self?.sendInput(InputPacket(kind: .flagsChanged, keyCode: 59, modifiers: 0))
+        }
+    }
+
+    public func triggerSwitchRemoteApp() {
+        triggerCommandShortcut(keyCode: 48)
+    }
+
+    public func triggerCycleSameAppWindow() {
+        triggerCommandShortcut(keyCode: 50)
+    }
+
+    public func triggerRemoteSpotlight() {
+        triggerCommandShortcut(keyCode: 49)
+    }
+
+    private func triggerCommandShortcut(keyCode: UInt16) {
+        let cmdMask: UInt64 = 0x100000 // maskCommand
+        sendInput(InputPacket(kind: .flagsChanged, keyCode: 55, modifiers: cmdMask))
+        sendInput(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: cmdMask))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: cmdMask))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                self?.sendInput(InputPacket(kind: .flagsChanged, keyCode: 55, modifiers: 0))
+            }
+        }
+    }
+
     public func executeShellCommand(_ command: String, timeout: Double = 30) async -> ShellCommandResponse {
         guard state.isConnected else {
             return ShellCommandResponse(

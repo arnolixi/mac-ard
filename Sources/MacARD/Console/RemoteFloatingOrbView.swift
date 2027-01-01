@@ -2,9 +2,10 @@ import AppKit
 import ARDCore
 import SwiftUI
 
-/// 远程桌面极简悬浮球与悬停快捷面板（窗口与全屏通用）：
-/// - 闲置时贴边半透明微缩（40×40pt），按住可自由拖拽高度与左/右吸边位置，避开全屏顶部系统菜单栏冲突区
-/// - 鼠标悬停零点击即刻展开：仅保留实时连接仪表盘、6 个系统级切桌面/切窗口热键（含 ⌘ 按住选窗）与核心画质/隐私屏快切
+/// 远程桌面全屏与窗口通用的透明毛玻璃悬浮图层（HUD）：
+/// - 常驻半透明轻量胶囊：随时直观展示实时传输信息（UDP/TCP、网速 Mbps、帧率 fps、延迟 ms、分辨率），无需寻找隐藏入口
+/// - 透明图层快捷按钮：一键直达「调度中心」「App」「桌面」「应用程序窗口」及左右切换桌面，与 macOS 屏幕共享体验一致
+/// - 支持展开透明下拉菜单（画质快切、虚拟屏休眠禁控、⌘按住选窗、传文件、设置）、自由拖拽位置及一键微缩为极简网速胶囊
 public struct RemoteFloatingOrbView: View {
     @ObservedObject public var session: RemotePeerSession
     @ObservedObject private var permissions = PermissionsManager.shared
@@ -16,602 +17,566 @@ public struct RemoteFloatingOrbView: View {
     public let onOpenDeviceConfiguration: () -> Void
     public let onOpenFileImporter: () -> Void
 
-    @AppStorage("macard.floatingOrb.dockedLeft") private var isDockedLeft: Bool = false
-    @AppStorage("macard.floatingOrb.verticalRatio") private var verticalRatio: Double = 0.16
+    @AppStorage("macard.hud.horizontalRatio") private var horizontalRatio: Double = 0.50
+    @AppStorage("macard.hud.verticalRatio") private var verticalRatio: Double = 0.04
+    @AppStorage("macard.hud.compactChipMode") private var isCompactChipMode: Bool = false
 
-    @State private var isExpanded: Bool = false
-    @State private var isPinned: Bool = false
-    @State private var isHoveringPod: Bool = false
-    @State private var isIdleDimmed: Bool = false
-    @State private var dragOffset: CGSize = .zero
+    @State private var isMenuOpen: Bool = false
+    @State private var isHoveringHUD: Bool = false
     @State private var isDragging: Bool = false
-    @State private var collapseWorkItem: DispatchWorkItem?
-    @State private var idleDimWorkItem: DispatchWorkItem?
+    @State private var dragTranslation: CGSize = .zero
     @State private var isCommandHeld: Bool = false
     @State private var lastTriggeredLabel: String?
 
-    private let orbSize: CGFloat = 40
-    private let panelWidth: CGFloat = 304
-    private let edgeMargin: CGFloat = 12
-
-    private var showingPanel: Bool {
-        isExpanded || isPinned || isCommandHeld
+    private var activeOpacity: Double {
+        if isDragging || isHoveringHUD || isMenuOpen || isCommandHeld {
+            return 0.96
+        }
+        return isCompactChipMode ? 0.56 : 0.68
     }
 
     public var body: some View {
         GeometryReader { geo in
-            let containerW = max(360, geo.size.width)
-            let containerH = max(280, geo.size.height)
-            let minTop: CGFloat = isFullScreen ? 28 : 10
-            let maxCollapsedTop = max(minTop, containerH - orbSize - 12)
-            let orbTopY = min(max(minTop, CGFloat(verticalRatio) * containerH), maxCollapsedTop)
-            let maxExpandedTop = max(minTop, containerH - 390)
-            let baseTopY = showingPanel ? min(orbTopY, maxExpandedTop) : orbTopY
+            let containerW = max(520, geo.size.width)
+            let containerH = max(340, geo.size.height)
+            // 全屏时默认避开顶部 0..24pt 系统自动下拉菜单栏触发区，防止与系统菜单栏互相遮挡
+            let minTop: CGFloat = isFullScreen ? 30 : 10
+            let maxTop: CGFloat = max(minTop, containerH - (isMenuOpen ? 330 : 54))
+            let halfSafeWidth: CGFloat = {
+                if isMenuOpen || isCommandHeld { return min(containerW * 0.48, 262) }
+                if isCompactChipMode { return 115 }
+                return min(containerW * 0.48, isFullScreen ? 360 : 250)
+            }()
+            let minCenterX = halfSafeWidth
+            let maxCenterX = max(minCenterX, containerW - halfSafeWidth)
 
-            let rawTop = min(max(6, baseTopY + dragOffset.height), max(6, containerH - (showingPanel ? 200 : orbSize) - 6))
-            let rawSide = max(4, edgeMargin + (isDockedLeft ? dragOffset.width : -dragOffset.width))
+            let baseCenterX = min(max(minCenterX, CGFloat(horizontalRatio) * containerW), maxCenterX)
+            let baseTopY = min(max(minTop, CGFloat(verticalRatio) * containerH), maxTop)
 
-            ZStack(alignment: isDockedLeft ? .topLeading : .topTrailing) {
-                Color.clear
-                    .allowsHitTesting(false)
+            let finalCenterX = min(max(minCenterX, baseCenterX + dragTranslation.width), maxCenterX)
+            let finalTopY = min(max(minTop, baseTopY + dragTranslation.height), maxTop)
 
-                Group {
-                    if showingPanel {
-                        expandedControlPod(in: geo.size)
-                    } else {
-                        collapsedOrb(in: geo.size)
-                    }
+            let horizontalDelta = finalCenterX - containerW * 0.5
+
+            VStack(spacing: 6) {
+                if isCompactChipMode && !isMenuOpen && !isCommandHeld {
+                    compactTelemetryChip(containerSize: geo.size)
+                } else {
+                    translucentActionBar(containerSize: geo.size)
                 }
-                .environment(\.colorScheme, .dark)
-                .padding(.top, rawTop)
-                .padding(isDockedLeft ? .leading : .trailing, min(rawSide, containerW - (showingPanel ? panelWidth : orbSize) - 6))
+
+                if isMenuOpen || isCommandHeld {
+                    translucentDropdownMenu
+                        .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+                }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .animation(.spring(response: 0.22, dampingFraction: 0.86), value: showingPanel)
-            .animation(.spring(response: 0.25, dampingFraction: 0.84), value: isDockedLeft)
-        }
-        .onAppear {
-            scheduleIdleDim()
+            .environment(\.colorScheme, .dark)
+            .opacity(activeOpacity)
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.15)) {
+                    isHoveringHUD = hovering
+                }
+            }
+            .padding(.top, finalTopY)
+            .offset(x: horizontalDelta)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            .animation(.spring(response: 0.22, dampingFraction: 0.86), value: isMenuOpen)
+            .animation(.spring(response: 0.22, dampingFraction: 0.86), value: isCompactChipMode)
         }
         .onDisappear {
-            collapseWorkItem?.cancel()
-            idleDimWorkItem?.cancel()
             releaseHeldCommandIfNeeded()
         }
     }
 
-    // MARK: - Collapsed Translucent Assistive Orb
+    // MARK: - 1. Compact Live Telemetry Micro-Capsule (微缩态仍实时可见网速与延迟)
 
-    private func collapsedOrb(in containerSize: CGSize) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.86)))
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .stroke(Color.white.opacity(0.22), lineWidth: 0.9)
-                )
-                .shadow(color: .black.opacity(0.36), radius: 8, y: 3)
-
-            VStack(spacing: 3) {
-                Image(systemName: controlModeEnabled ? "command" : "eye")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.95))
-
-                Circle()
-                    .fill(session.state.isConnected ? MinimalTheme.onlineGreen : MinimalTheme.warningAmber)
-                    .frame(width: 5, height: 5)
-            }
-        }
-        .frame(width: orbSize, height: orbSize)
-        .opacity(isDragging || isHoveringPod || !isIdleDimmed ? 0.96 : 0.44)
-        .scaleEffect(isDragging ? 1.06 : 1.0)
-        .contentShape(Rectangle().inset(by: -6))
-        .onHover { hovering in
-            handleHoverChange(hovering)
-        }
-        .onTapGesture {
-            cancelCollapse()
-            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                isExpanded = true
-            }
-        }
-        .gesture(orbDragGesture(in: containerSize))
-        .help("悬停展开远程快捷控制与实时网速仪表（按住可拖动位置）")
-    }
-
-    // MARK: - Expanded Hover Control Pod
-
-    private func expandedControlPod(in containerSize: CGSize) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            podHeaderBar(in: containerSize)
-
-            OrbLiveTelemetryStrip(session: session, liveMetrics: session.liveMetrics)
-
-            permissionInlineAlertIfNeeded
-
-            Divider()
-                .overlay(Color.white.opacity(0.10))
-
-            shortcutsSection
-
-            Divider()
-                .overlay(Color.white.opacity(0.10))
-
-            quickQualityAndToolsSection
-        }
-        .padding(11)
-        .frame(width: panelWidth)
-        .background(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(Color(nsColor: NSColor(calibratedRed: 0.08, green: 0.085, blue: 0.10, alpha: 0.90)))
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .stroke(Color.white.opacity(0.18), lineWidth: 0.9)
-        )
-        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
-        // 外扩 10pt 隐形缓冲热区，防止手指微移边缘导致面板收起
-        .padding(10)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            handleHoverChange(hovering)
-        }
-    }
-
-    // MARK: - 1. Header Bar
-
-    private func podHeaderBar(in containerSize: CGSize) -> some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "circle.grid.2x2.fill")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.white.opacity(0.38))
-                MinimalStatusDot(
-                    color: session.state.isConnected ? MinimalTheme.onlineGreen : MinimalTheme.warningAmber,
-                    size: 6.5
-                )
-                Text(session.displayName)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-            }
-            .contentShape(Rectangle())
-            .gesture(orbDragGesture(in: containerSize))
-            .help("按住标题可拖动悬浮球停靠位置")
-
-            Spacer(minLength: 4)
-
-            if let toast = lastTriggeredLabel {
-                Text(toast)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(MinimalTheme.onlineGreen)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(MinimalTheme.onlineGreen.opacity(0.16), in: Capsule())
-                    .transition(.opacity)
-            }
+    private func compactTelemetryChip(containerSize: CGSize) -> some View {
+        HStack(spacing: 7) {
+            MinimalStatusDot(
+                color: session.state.isConnected ? MinimalTheme.onlineGreen : MinimalTheme.warningAmber,
+                size: 6
+            )
+            HUDCompactMetricsLabel(liveMetrics: session.liveMetrics)
 
             Button {
-                controlModeEnabled.toggle()
-                if !controlModeEnabled {
-                    releaseHeldCommandIfNeeded()
-                }
+                isCompactChipMode = false
             } label: {
-                HStack(spacing: 3.5) {
-                    Image(systemName: controlModeEnabled ? "cursorarrow.rays" : "eye")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(controlModeEnabled ? "控制中" : "仅观察")
-                        .font(.system(size: 10.5, weight: .medium))
-                }
-                .foregroundStyle(controlModeEnabled ? .white : .white.opacity(0.72))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    controlModeEnabled ? MinimalTheme.accentBlue.opacity(0.85) : Color.white.opacity(0.10),
-                    in: Capsule()
-                )
+                Image(systemName: "rectangle.expand.vertical")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
             }
             .buttonStyle(.plain)
-            .help("切换键鼠控制 / 仅观察模式 (紧急释放: ⌃⌥⌘Esc)")
-
-            podIconButton(
-                symbol: isPinned ? "pin.fill" : "pin",
-                active: isPinned,
-                help: isPinned ? "取消固定悬浮面板" : "固定展开面板"
-            ) {
-                isPinned.toggle()
-            }
-
-            podIconButton(
-                symbol: isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                active: false,
-                help: isFullScreen ? "退出全屏 (⌃⌘F)" : "进入全屏 (⌃⌘F)"
-            ) {
-                onToggleFullScreen()
-            }
+            .help("展开透明快捷按钮栏（调度中心 / App / 桌面 / 应用窗口）")
         }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(translucentGlassBackground(cornerRadius: 18))
+        .gesture(hudDragGesture(in: containerSize))
+        .onTapGesture(count: 2) {
+            isCompactChipMode = false
+        }
+        .help("实时传输状态胶囊（按住可拖动位置，点击右侧图标展开透明功能按钮）")
     }
 
-    @ViewBuilder
-    private var permissionInlineAlertIfNeeded: some View {
-        if controlModeEnabled && !permissions.hasAccessibility {
+    // MARK: - 2. Main Translucent Layer Bar (实时传输信息 + 透明图层按钮 + 菜单)
+
+    private func translucentActionBar(containerSize: CGSize) -> some View {
+        HStack(spacing: 6) {
+            // 左侧：拖拽把手 + 实时传输指标（网速、帧率、延迟、分辨率随时可见）
             HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(MinimalTheme.warningAmber)
-                Text("本机未开辅助功能，系统热键受限（可直接点下方按钮发送）")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .lineLimit(2)
-                Spacer(minLength: 2)
-                Button("开启") {
-                    permissions.promptAccessibility()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.42))
+
+                MinimalStatusDot(
+                    color: session.state.isConnected ? MinimalTheme.onlineGreen : MinimalTheme.warningAmber,
+                    size: 6
+                )
+
+                HUDInlineTelemetryLabel(session: session, liveMetrics: session.liveMetrics, isFullScreen: isFullScreen)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(MinimalTheme.warningAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        } else if controlModeEnabled && session.telemetry?.accessibilityGranted == false {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(MinimalTheme.warningAmber)
-                Text("远程被控端未开启辅助功能权限，无法接收键鼠控制")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .lineLimit(2)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(MinimalTheme.warningAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-    }
+            .padding(.leading, 4)
+            .padding(.trailing, 2)
+            .contentShape(Rectangle())
+            .gesture(hudDragGesture(in: containerSize))
+            .help("按住此处可自由拖动透明悬浮栏位置")
 
-    // MARK: - 2. Essential Remote System Shortcuts
+            thinVerticalDivider
 
-    private var shortcutsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("远程桌面与窗口快捷键")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.55))
+            // 中部：透明图层核心系统按钮（左桌面 | 调度中心 | App | 桌面 | 应用程序窗口 | 右桌面）
+            HStack(spacing: 3) {
+                transparentIconButton(symbol: "chevron.left", help: "向左切换远程桌面 (⌃←)") {
+                    session.triggerSwitchSpace(left: true)
+                    flashToast("左桌面")
+                }
 
-            // 第一行：左右桌面空间与调度中心
-            HStack(spacing: 6) {
-                shortcutGridButton(badge: "⌃←", title: "左桌面") {
-                    sendRemoteArrowWithControl(keyCode: 123, label: "⌃←")
+                transparentLayerButton(symbol: "rectangle.3.group", title: "调度中心") {
+                    session.triggerMissionControl()
+                    flashToast("调度中心")
                 }
-                shortcutGridButton(badge: "⌃↑", title: "调度中心") {
-                    sendRemoteArrowWithControl(keyCode: 126, label: "⌃↑")
-                }
-                shortcutGridButton(badge: "⌃→", title: "右桌面") {
-                    sendRemoteArrowWithControl(keyCode: 124, label: "⌃→")
-                }
-            }
 
-            // 第二行：跨应用切窗、同应用切窗、当前应用全部窗口
-            HStack(spacing: 6) {
-                shortcutGridButton(badge: "⌘Tab", title: "切应用") {
-                    if isCommandHeld {
-                        tapKeyWhileCommandHeld(keyCode: 48, label: "⌘+Tab")
-                    } else {
-                        sendRemoteCommandKey(keyCode: 48, label: "⌘Tab")
-                    }
+                transparentLayerButton(symbol: "square.grid.3x3.fill", title: "App") {
+                    session.triggerAppLauncher()
+                    flashToast("App")
                 }
-                shortcutGridButton(badge: "⌘`", title: "同应用切窗") {
-                    if isCommandHeld {
-                        tapKeyWhileCommandHeld(keyCode: 50, label: "⌘+`")
-                    } else {
-                        sendRemoteCommandKey(keyCode: 50, label: "⌘`")
-                    }
+
+                transparentLayerButton(symbol: "menubar.dock.rectangle", title: "桌面") {
+                    session.triggerShowDesktop()
+                    flashToast("显示桌面")
                 }
-                shortcutGridButton(badge: "⌃↓", title: "应用窗口") {
-                    sendRemoteArrowWithControl(keyCode: 125, label: "⌃↓")
+
+                transparentLayerButton(symbol: "macwindow.on.rectangle", title: "应用程序窗口") {
+                    session.triggerApplicationWindows()
+                    flashToast("应用窗口")
+                }
+
+                transparentIconButton(symbol: "chevron.right", help: "向右切换远程桌面 (⌃→)") {
+                    session.triggerSwitchSpace(left: false)
+                    flashToast("右桌面")
                 }
             }
 
-            // 第三行：按住 ⌘ 连续选应用 + 聚焦搜索 + 远程锁屏
-            HStack(spacing: 5) {
+            thinVerticalDivider
+
+            // 右侧：动作反馈 + 更多菜单开关 + 全屏退出 + 微缩按钮
+            HStack(spacing: 4) {
+                if let toast = lastTriggeredLabel {
+                    Text(toast)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(MinimalTheme.onlineGreen)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(MinimalTheme.onlineGreen.opacity(0.18), in: Capsule())
+                }
+
                 Button {
-                    toggleHeldCommand()
+                    isMenuOpen.toggle()
                 } label: {
-                    HStack(spacing: 4) {
-                        Text("⌘")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        Text(isCommandHeld ? "松开激活" : "按住选窗")
-                            .font(.system(size: 10, weight: .semibold))
+                    HStack(spacing: 3) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("菜单")
+                            .font(.system(size: 11, weight: .medium))
+                        Image(systemName: isMenuOpen ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
+                    .foregroundStyle(isMenuOpen ? .white : .white.opacity(0.90))
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(
-                        isCommandHeld ? MinimalTheme.accentBlue : Color.white.opacity(0.08),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        isMenuOpen ? MinimalTheme.accentBlue.opacity(0.82) : Color.white.opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
                 }
                 .buttonStyle(.plain)
-                .help("点亮后在远程按住 ⌘，可连续点击「Tab 下一个」挑选应用，再次点击即可松开激活")
+                .help("展开传输详情、画质快切、切应用热键与隐私休眠屏控制")
+
+                if isFullScreen {
+                    transparentIconButton(
+                        symbol: "arrow.down.right.and.arrow.up.left",
+                        help: "退出全屏 (⌃⌘F)"
+                    ) {
+                        onToggleFullScreen()
+                    }
+                }
+
+                transparentIconButton(
+                    symbol: "minus",
+                    help: "收起为微缩网速胶囊"
+                ) {
+                    isMenuOpen = false
+                    releaseHeldCommandIfNeeded()
+                    isCompactChipMode = true
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(translucentGlassBackground(cornerRadius: 14))
+    }
+
+    // MARK: - 3. Attached Translucent Glass Menu Drawer (展开详情与快捷菜单)
+
+    private var translucentDropdownMenu: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HUDDetailedTelemetryCard(session: session, liveMetrics: session.liveMetrics)
+
+            if controlModeEnabled && (!permissions.hasAccessibility || session.telemetry?.accessibilityGranted == false) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MinimalTheme.warningAmber)
+                    Text(!permissions.hasAccessibility
+                         ? "本机未开启辅助功能权限，本地物理热键直通受限"
+                         : "远程主机未开启辅助功能权限，无法注入键鼠操作")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.88))
+                    Spacer()
+                    if !permissions.hasAccessibility {
+                        Button("去开启") { permissions.promptAccessibility() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(MinimalTheme.warningAmber.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            // 窗口与应用切换快捷键行
+            HStack(spacing: 5) {
+                menuActionChip(badge: "⌘Tab", title: "切应用") {
+                    if isCommandHeld {
+                        tapKeyWhileCommandHeld(keyCode: 48, label: "⌘+Tab")
+                    } else {
+                        session.triggerSwitchRemoteApp()
+                        flashToast("切应用")
+                    }
+                }
+                menuActionChip(badge: "⌘`", title: "同应用切窗") {
+                    if isCommandHeld {
+                        tapKeyWhileCommandHeld(keyCode: 50, label: "⌘+`")
+                    } else {
+                        session.triggerCycleSameAppWindow()
+                        flashToast("同应用切窗")
+                    }
+                }
+                menuActionChip(badge: "⌘Space", title: "聚焦搜索") {
+                    releaseHeldCommandIfNeeded()
+                    session.triggerRemoteSpotlight()
+                    flashToast("搜索")
+                }
+
+                Button {
+                    toggleHeldCommand()
+                } label: {
+                    Text(isCommandHeld ? "松开 ⌘ 激活" : "按住 ⌘ 选窗")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(
+                            isCommandHeld ? MinimalTheme.accentBlue : Color.white.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
 
                 if isCommandHeld {
                     Button {
                         tapKeyWhileCommandHeld(keyCode: 48, label: "Tab →")
                     } label: {
-                        Text("Tab 下一个 →")
-                            .font(.system(size: 10, weight: .semibold))
+                        Text("下一个 →")
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.black)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 5)
-                            .background(MinimalTheme.warningAmber, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button {
-                        sendRemoteCommandKey(keyCode: 49, label: "⌘Space")
-                    } label: {
-                        Text("⌘Space 搜索")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.78))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        sendRemoteShortcut(
-                            keyCode: 12,
-                            modifiers: [.maskControl, .maskCommand],
-                            modKeyCodes: [(59, .maskControl), (55, .maskCommand)],
-                            label: "⌃⌘Q"
-                        )
-                    } label: {
-                        Text("⌃⌘Q 锁屏")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.72))
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .padding(.vertical, 6)
+                            .background(MinimalTheme.warningAmber, in: RoundedRectangle(cornerRadius: 7))
                     }
                     .buttonStyle(.plain)
                 }
             }
-        }
-    }
 
-    // MARK: - 3. Streamlined Quality & Core Tools
+            Divider().overlay(Color.white.opacity(0.12))
 
-    private var quickQualityAndToolsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("画质与屏幕")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.55))
-                Spacer()
-                if let displays = session.telemetry?.displays, displays.count > 1 {
-                    Button {
-                        cycleRemoteDisplay(displays)
-                    } label: {
-                        Label("切屏 (\(displays.count))", systemImage: "display.2")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.80))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(Color.white.opacity(0.09), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
+            // 画质与显示比例快切
+            HStack(spacing: 5) {
+                Text("画质")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.58))
+                qualityPill(.ecoLowBW, "1.8M")
+                qualityPill(.balanced5M, "3.8M")
+                qualityPill(.ultra5M, "4.5M")
+                qualityPill(.highSpeed12M, "16M")
+                qualityPill(.lanReference, "原画")
+
+                Spacer(minLength: 4)
+
                 Button {
                     let next: CanvasScalingMode = (currentScalingMode == .fillScreen) ? .aspectFit : .fillScreen
                     session.devicePreferences.scalingMode = next
-                    flashAction(next == .fillScreen ? "无黑边铺满" : "等比适应")
+                    flashToast(next == .fillScreen ? "无黑边铺满" : "等比适应")
                 } label: {
                     Text(currentScalingMode == .fillScreen ? "铺满全屏" : "等比适应")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.82))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(Color.white.opacity(0.09), in: Capsule())
+                        .foregroundStyle(.white.opacity(0.88))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
             }
 
-            HStack(spacing: 4) {
-                qualityQuickPill(tier: .ecoLowBW, shortTitle: "1.8M")
-                qualityQuickPill(tier: .balanced5M, shortTitle: "3.8M")
-                qualityQuickPill(tier: .ultra5M, shortTitle: "4.5M")
-                qualityQuickPill(tier: .highSpeed12M, shortTitle: "16M")
-                qualityQuickPill(tier: .lanReference, shortTitle: "原画")
-            }
+            // 底部控制开关与工具行
+            HStack(spacing: 6) {
+                Button {
+                    controlModeEnabled.toggle()
+                    if !controlModeEnabled { releaseHeldCommandIfNeeded() }
+                } label: {
+                    Label(controlModeEnabled ? "键鼠控制中" : "仅观察模式",
+                          systemImage: controlModeEnabled ? "cursorarrow.rays" : "eye")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            controlModeEnabled ? MinimalTheme.accentBlue.opacity(0.85) : Color.white.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                }
+                .buttonStyle(.plain)
 
-            HStack(spacing: 5) {
-                toolActionButton(symbol: "arrow.clockwise", title: "刷新") {
+                let virtualSleepLocked = session.telemetry?.curtainModeActive == true || session.telemetry?.virtualDisplayActive == true
+                Button {
+                    session.sendAdminAction(virtualSleepLocked ? .wakeDisplay : .sleepDisplay)
+                    flashToast(virtualSleepLocked ? "恢复物理屏" : "虚拟屏休眠禁控")
+                } label: {
+                    Label(virtualSleepLocked ? "恢复物理屏" : "虚拟屏休眠禁控",
+                          systemImage: virtualSleepLocked ? "display" : "moon.zzz.fill")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(virtualSleepLocked ? MinimalTheme.onlineGreen : .white.opacity(0.88))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            virtualSleepLocked ? MinimalTheme.onlineGreen.opacity(0.16) : Color.white.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("使用虚拟屏时自动关闭远程物理屏背光并禁止外部物理键鼠操作")
+
+                if let displays = session.telemetry?.displays, displays.count > 1 {
+                    Button {
+                        cycleRemoteDisplay(displays)
+                    } label: {
+                        Label("切屏(\(displays.count))", systemImage: "display.2")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5.5)
+                            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 2)
+
+                menuIconTool(symbol: "arrow.clockwise", help: "刷新远程关键帧") {
                     session.requestKeyFrame()
-                    flashAction("已刷画面")
+                    flashToast("已刷新")
                 }
-                let privacyOn = session.telemetry?.curtainModeActive == true
-                toolActionButton(
-                    symbol: privacyOn ? "display" : "eye.slash.fill",
-                    title: privacyOn ? "亮物理屏" : "隐私屏",
-                    highlighted: privacyOn
-                ) {
-                    session.sendAdminAction(privacyOn ? .wakeDisplay : .sleepDisplay)
-                    flashAction(privacyOn ? "恢复物理屏" : "隐私虚拟屏")
+                menuIconTool(symbol: "lock.fill", help: "远程系统锁屏") {
+                    session.sendAdminAction(.lockScreen)
+                    flashToast("已锁屏")
                 }
-                toolActionButton(symbol: "arrow.up.doc", title: "传文件") {
+                menuIconTool(symbol: "arrow.up.doc", help: "发送文件到远程 Downloads") {
+                    isMenuOpen = false
                     onOpenFileImporter()
                 }
-                toolActionButton(symbol: "gearshape", title: "设置") {
+                menuIconTool(symbol: "gearshape", help: "打开设备配置") {
+                    isMenuOpen = false
                     onOpenDeviceConfiguration()
                 }
             }
         }
+        .padding(11)
+        .frame(width: 500)
+        .background(translucentGlassBackground(cornerRadius: 14, darker: true))
     }
 
-    // MARK: - Sub-Components
+    // MARK: - Translucent Visual Components
 
-    private func podIconButton(symbol: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func translucentGlassBackground(cornerRadius: CGFloat, darker: Bool = false) -> some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(Color.black.opacity(darker ? 0.62 : 0.36))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(Color.white.opacity(0.20), lineWidth: 0.8)
+            )
+            .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+    }
+
+    private var thinVerticalDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.16))
+            .frame(width: 0.8, height: 18)
+            .padding(.horizontal, 1)
+    }
+
+    private func transparentLayerButton(symbol: String, title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            refocusRemoteCanvasIfNeeded()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(.white.opacity(0.95))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color.white.opacity(0.10), lineWidth: 0.6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func transparentIconButton(symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            refocusRemoteCanvasIfNeeded()
+        } label: {
             Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(active ? MinimalTheme.accentBlue : .white.opacity(0.78))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.86))
                 .frame(width: 24, height: 24)
-                .background(
-                    active ? MinimalTheme.accentBlue.opacity(0.20) : Color.white.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(help)
     }
 
-    private func shortcutGridButton(badge: String, title: String, action: @escaping () -> Void) -> some View {
+    private func refocusRemoteCanvasIfNeeded() {
+        guard controlModeEnabled, !isMenuOpen else { return }
+        DispatchQueue.main.async {
+            guard let win = NSApp.keyWindow else { return }
+            func findCanvas(in view: NSView) -> InteractiveRemoteCanvasNSView? {
+                if let canvas = view as? InteractiveRemoteCanvasNSView { return canvas }
+                for sub in view.subviews {
+                    if let found = findCanvas(in: sub) { return found }
+                }
+                return nil
+            }
+            if let root = win.contentView, let canvas = findCanvas(in: root), win.firstResponder !== canvas {
+                win.makeFirstResponder(canvas)
+            }
+        }
+    }
+
+    private func menuActionChip(badge: String, title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 2) {
+            HStack(spacing: 4) {
                 Text(badge)
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.white)
                 Text(title)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.68))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.75))
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
-            )
-            .contentShape(Rectangle())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5.5)
+            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
     }
 
-    private func qualityQuickPill(tier: StreamQualityTier, shortTitle: String) -> some View {
-        let isSelected = session.videoSettings.tier == tier
+    private func qualityPill(_ tier: StreamQualityTier, _ label: String) -> some View {
+        let selected = session.videoSettings.tier == tier
         return Button {
             session.devicePreferences.qualityTier = tier
-            flashAction(shortTitle)
+            flashToast(label)
         } label: {
-            Text(shortTitle)
-                .font(.system(size: 10, weight: isSelected ? .bold : .medium, design: .monospaced))
-                .foregroundStyle(isSelected ? .white : .white.opacity(0.68))
-                .frame(maxWidth: .infinity)
+            Text(label)
+                .font(.system(size: 10, weight: selected ? .bold : .medium, design: .monospaced))
+                .foregroundStyle(selected ? .white : .white.opacity(0.72))
+                .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(
-                    isSelected ? MinimalTheme.accentBlue.opacity(0.88) : Color.white.opacity(0.07),
+                    selected ? MinimalTheme.accentBlue.opacity(0.88) : Color.white.opacity(0.08),
                     in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                 )
-                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(tier.displayName)
     }
 
-    private func toolActionButton(symbol: String, title: String, highlighted: Bool = false, action: @escaping () -> Void) -> some View {
+    private func menuIconTool(symbol: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 10, weight: .medium))
-            }
-            .foregroundStyle(highlighted ? MinimalTheme.onlineGreen : .white.opacity(0.84))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .background(
-                highlighted ? MinimalTheme.onlineGreen.opacity(0.15) : Color.white.opacity(0.07),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
-            .contentShape(Rectangle())
+            Image(systemName: symbol)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.88))
+                .frame(width: 28, height: 28)
+                .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
+        .help(help)
     }
 
-    // MARK: - Hover, Drag & Remote Shortcut Dispatch
+    // MARK: - Drag & Interaction Helpers
 
-    private func handleHoverChange(_ hovering: Bool) {
-        isHoveringPod = hovering
-        if hovering {
-            isIdleDimmed = false
-            idleDimWorkItem?.cancel()
-            cancelCollapse()
-            if !isExpanded {
-                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                    isExpanded = true
-                }
-            }
-        } else {
-            scheduleCollapseIfNeeded()
-            scheduleIdleDim()
-        }
-    }
-
-    private func cancelCollapse() {
-        collapseWorkItem?.cancel()
-        collapseWorkItem = nil
-    }
-
-    private func scheduleCollapseIfNeeded() {
-        cancelCollapse()
-        guard !isPinned, !isCommandHeld, !isDragging else { return }
-        let work = DispatchWorkItem {
-            guard !isHoveringPod, !isPinned, !isCommandHeld, !isDragging else { return }
-            withAnimation(.easeInOut(duration: 0.18)) {
-                isExpanded = false
-            }
-        }
-        collapseWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
-    }
-
-    private func scheduleIdleDim() {
-        idleDimWorkItem?.cancel()
-        let work = DispatchWorkItem {
-            if !isHoveringPod && !showingPanel && !isDragging {
-                withAnimation(.easeInOut(duration: 0.4)) {
-                    isIdleDimmed = true
-                }
-            }
-        }
-        idleDimWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: work)
-    }
-
-    private func orbDragGesture(in containerSize: CGSize) -> some Gesture {
+    private func hudDragGesture(in containerSize: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named("RemoteSessionSpace"))
             .onChanged { value in
                 isDragging = true
-                isIdleDimmed = false
-                cancelCollapse()
-                dragOffset = value.translation
+                dragTranslation = value.translation
             }
             .onEnded { value in
                 isDragging = false
-                let w = max(360, containerSize.width)
-                let h = max(280, containerSize.height)
-                let activeW = showingPanel ? panelWidth : orbSize
-                let startX = isDockedLeft ? edgeMargin : (w - activeW - edgeMargin)
-                let finalMidX = startX + activeW * 0.5 + value.translation.width
-                isDockedLeft = (finalMidX < w * 0.5)
-
+                let w = max(520, containerSize.width)
+                let h = max(340, containerSize.height)
+                let newX = (CGFloat(horizontalRatio) * w) + value.translation.width
                 let newY = (CGFloat(verticalRatio) * h) + value.translation.height
-                verticalRatio = Double(min(0.86, max(0.06, newY / h)))
-                dragOffset = .zero
-                if !isHoveringPod {
-                    scheduleCollapseIfNeeded()
-                    scheduleIdleDim()
-                }
+                horizontalRatio = Double(min(0.86, max(0.14, newX / w)))
+                verticalRatio = Double(min(0.88, max(0.02, newY / h)))
+                dragTranslation = .zero
             }
     }
 
-    private func flashAction(_ text: String) {
+    private func flashToast(_ text: String) {
         withAnimation(.easeOut(duration: 0.12)) {
             lastTriggeredLabel = text
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             if lastTriggeredLabel == text {
                 withAnimation(.easeIn(duration: 0.15)) {
                     lastTriggeredLabel = nil
@@ -626,10 +591,10 @@ public struct RemoteFloatingOrbView: View {
         if let idx = displays.firstIndex(where: { $0.displayID == currentID }) {
             let next = displays[(idx + 1) % displays.count]
             session.selectDisplay(next.displayID)
-            flashAction(next.name)
+            flashToast(next.name)
         } else if let first = displays.first {
             session.selectDisplay(first.displayID)
-            flashAction(first.name)
+            flashToast(first.name)
         }
     }
 
@@ -651,149 +616,115 @@ public struct RemoteFloatingOrbView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
             session.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: mods))
         }
-        flashAction(label)
-    }
-
-    private func sendRemoteArrowWithControl(keyCode: UInt16, label: String) {
-        releaseHeldCommandIfNeeded()
-        let arrowFlags: CGEventFlags = [.maskControl, .maskNumericPad, .maskSecondaryFn]
-        session.sendInput(InputPacket(kind: .flagsChanged, keyCode: 59, modifiers: CGEventFlags.maskControl.rawValue))
-        session.sendInput(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: arrowFlags.rawValue))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
-            session.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: arrowFlags.rawValue))
-            session.sendInput(InputPacket(kind: .flagsChanged, keyCode: 59, modifiers: 0))
-        }
-        flashAction(label)
-    }
-
-    private func sendRemoteCommandKey(keyCode: UInt16, label: String) {
-        sendRemoteShortcut(keyCode: keyCode, modifiers: .maskCommand, modKeyCodes: [(55, .maskCommand)], label: label)
-    }
-
-    private func sendRemoteShortcut(
-        keyCode: UInt16,
-        modifiers: CGEventFlags,
-        modKeyCodes: [(UInt16, CGEventFlags)],
-        label: String
-    ) {
-        releaseHeldCommandIfNeeded()
-        var current = CGEventFlags()
-        for (code, flag) in modKeyCodes {
-            current.insert(flag)
-            session.sendInput(InputPacket(kind: .flagsChanged, keyCode: code, modifiers: current.rawValue))
-        }
-        session.sendInput(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: modifiers.rawValue))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.055) {
-            session.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: modifiers.rawValue))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
-                var rel = modifiers
-                for (code, flag) in modKeyCodes.reversed() {
-                    rel.remove(flag)
-                    session.sendInput(InputPacket(kind: .flagsChanged, keyCode: code, modifiers: rel.rawValue))
-                }
-            }
-        }
-        flashAction(label)
+        flashToast(label)
     }
 }
 
-/// 悬浮面板内的实时连接仪表盘：独立订阅 1Hz liveMetrics，绝不引起外层快捷键按钮重绘或悬停丢失
-private struct OrbLiveTelemetryStrip: View {
+// MARK: - Decoupled 1Hz Telemetry Subviews (避免每秒网速刷新导致按钮抖动或下拉菜单关闭)
+
+private struct HUDCompactMetricsLabel: View {
+    @ObservedObject var liveMetrics: VideoLiveMetrics
+
+    var body: some View {
+        let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
+        let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs)ms" : "—"
+        Text(String(format: "%@ · %.2fM · %.0ffps · %@",
+                    transport, liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps, rtt))
+            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.92))
+            .lineLimit(1)
+    }
+}
+
+private struct HUDInlineTelemetryLabel: View {
+    @ObservedObject var session: RemotePeerSession
+    @ObservedObject var liveMetrics: VideoLiveMetrics
+    let isFullScreen: Bool
+
+    var body: some View {
+        let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
+        let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs)ms" : "—"
+        let res = liveMetrics.videoFormat.map { "\($0.encodedWidth)×\($0.encodedHeight)" } ?? "连接中"
+        HStack(spacing: 5) {
+            Text(transport)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(liveMetrics.videoUsesUDP ? MinimalTheme.onlineGreen : .white.opacity(0.85))
+            if isFullScreen {
+                Text(String(format: "%.2f Mbps · %.0f fps · %@ · %@",
+                            liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps, rtt, res))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.90))
+                    .lineLimit(1)
+            } else {
+                Text(String(format: "%.1fM · %@", liveMetrics.videoRates.mbps, rtt))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+private struct HUDDetailedTelemetryCard: View {
     @ObservedObject var session: RemotePeerSession
     @ObservedObject var liveMetrics: VideoLiveMetrics
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 5) {
-                let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
-                let codecText: String = {
-                    guard let fmt = liveMetrics.videoFormat else { return "等待视频" }
-                    let base = fmt.codec == .hevc ? "HEVC" : "H.264"
-                    return (fmt.codec == .hevc && session.videoSettings.tier.usesChroma444) ? "\(base) 4:4:4" : base
-                }()
-                metricTag(transport, highlight: liveMetrics.videoUsesUDP)
-                metricTag(codecText, highlight: false)
-                if session.currentDisplay?.isHiDPI == true {
-                    metricTag("HiDPI", highlight: false)
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(session.displayName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                    let transport = liveMetrics.videoUsesUDP ? "UDP 加密直连" : "TCP 可靠通道"
+                    tagBadge(transport, green: liveMetrics.videoUsesUDP)
+                    if let fmt = liveMetrics.videoFormat {
+                        let codec = fmt.codec == .hevc
+                            ? (session.videoSettings.tier.usesChroma444 ? "HEVC 4:4:4" : "HEVC")
+                            : "H.264"
+                        tagBadge(codec, green: false)
+                    }
+                    if session.telemetry?.virtualDisplayActive == true {
+                        tagBadge("虚拟屏 · 物理屏休眠禁控", green: true)
+                    }
                 }
-                if session.telemetry?.virtualDisplayActive == true && session.telemetry?.curtainModeActive == true {
-                    metricTag("隐私虚拟屏", highlight: true)
-                } else if session.telemetry?.virtualDisplayActive == true {
-                    metricTag("虚拟屏", highlight: true)
-                } else if session.telemetry?.curtainModeActive == true {
-                    metricTag("防窥黑屏", highlight: true)
-                }
-                Spacer()
-                if let t = session.telemetry {
-                    Text(String(format: "CPU %.0f%% · %.1fG", t.cpuUsagePercent, t.memoryUsedGB))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.55))
+
+                if let fmt = liveMetrics.videoFormat {
+                    let hiDPI = session.currentDisplay?.isHiDPI == true ? " HiDPI" : ""
+                    let hostStats = session.telemetry.map {
+                        String(format: " · 远程 CPU %.0f%% / 内存 %.1fG", $0.cpuUsagePercent, $0.memoryUsedGB)
+                    } ?? ""
+                    Text("编码 \(fmt.encodedWidth)×\(fmt.encodedHeight) · 远程桌面 \(fmt.logicalWidth)×\(fmt.logicalHeight)\(hiDPI)\(hostStats)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.68))
                 }
             }
 
-            HStack(spacing: 6) {
-                metricCell(
-                    value: String(format: "%.2f", liveMetrics.videoRates.mbps),
-                    unit: "Mbps",
-                    label: "实时网速"
-                )
-                metricCell(
-                    value: String(format: "%.0f", liveMetrics.videoRates.fps),
-                    unit: "fps",
-                    label: "接收帧率"
-                )
-                metricCell(
-                    value: liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs)" : "—",
-                    unit: "ms",
-                    label: "往返延迟"
-                )
-                metricCell(
-                    value: liveMetrics.videoFormat.map { "\($0.encodedWidth)×\($0.encodedHeight)" } ?? "—",
-                    unit: "",
-                    label: liveMetrics.videoFormat.map { "桌面 \($0.logicalWidth)×\($0.logicalHeight)" } ?? "编码尺寸"
-                )
+            Spacer()
+
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(String(format: "%.2f Mbps", liveMetrics.videoRates.mbps))
+                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+                let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs) ms" : "— ms"
+                Text(String(format: "%.0f fps · %@", liveMetrics.videoRates.fps, rtt))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.68))
             }
         }
-        .padding(8)
-        .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.white.opacity(0.08), lineWidth: 0.7)
-        )
+        .padding(9)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
-    private func metricTag(_ text: String, highlight: Bool) -> some View {
+    private func tagBadge(_ text: String, green: Bool) -> some View {
         Text(text)
             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-            .foregroundStyle(highlight ? MinimalTheme.onlineGreen : .white.opacity(0.78))
+            .foregroundStyle(green ? MinimalTheme.onlineGreen : .white.opacity(0.82))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(
-                highlight ? MinimalTheme.onlineGreen.opacity(0.16) : Color.white.opacity(0.09),
+                green ? MinimalTheme.onlineGreen.opacity(0.16) : Color.white.opacity(0.10),
                 in: Capsule()
             )
-    }
-
-    private func metricCell(value: String, unit: String, label: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(value)
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                if !unit.isEmpty {
-                    Text(unit)
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.56))
-                }
-            }
-            Text(label)
-                .font(.system(size: 9))
-                .foregroundStyle(.white.opacity(0.48))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

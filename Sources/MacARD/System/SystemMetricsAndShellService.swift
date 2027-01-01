@@ -7,6 +7,15 @@ import Foundation
 public final class SystemMetricsAndShellService {
     public static let shared = SystemMetricsAndShellService()
 
+    private typealias CoreDockSendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> OSStatus
+    private static let coreDockNotify: CoreDockSendNotificationFn? = {
+        guard let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices", RTLD_LAZY),
+              let sym = dlsym(handle, "CoreDockSendNotification") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CoreDockSendNotificationFn.self)
+    }()
+
     private let cpuLock = NSLock()
     private var prevUserTicks: UInt64 = 0
     private var prevSysTicks: UInt64 = 0
@@ -174,9 +183,9 @@ public final class SystemMetricsAndShellService {
     ) -> (Bool, String) {
         switch req.action {
         case .wakeDisplay:
-            // 用户显式要求切回并点亮远程物理屏幕
-            curtainHandler(false, nil, false)
+            // 用户显式要求切回并重新上线所有物理屏幕
             VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+            curtainHandler(false, nil, false)
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
@@ -187,28 +196,32 @@ public final class SystemMetricsAndShellService {
                 let (ok, _, msg) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
                 return (ok, msg)
             }
-            return (true, "已解除防窥遮罩并切回点亮远程物理显示器")
+            return (true, "已恢复上线并点亮所有远程物理显示器")
 
-        case .sleepDisplay:
-            // 默认隐私远控模式：先盖上零发光纯黑防窥层并释放屏幕唤醒锁，再由 2K HiDPI 虚拟主屏接管桌面
-            curtainHandler(true, nil, true)
+        case .sleepDisplay, .enableVirtualDisplayMain, .enableVirtualDisplayExtended:
+            // 先挂载独占虚拟主屏并将所有物理屏从系统离线隐藏，再激活外部物理键鼠禁控
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
             let (ok, _, _) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
-            return (ok, "已启用隐私虚拟主屏，远程物理屏幕保持纯黑防窥")
-
-        case .enableVirtualDisplayMain, .enableVirtualDisplayExtended:
-            if AppSettings.shared.defaultPrivacyVirtualDisplay {
-                curtainHandler(true, nil, true)
-                VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
-            }
-            let (ok, _, msg) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
-            return (ok, msg)
+            curtainHandler(true, nil, true)
+            return (ok, "已启用独占虚拟主屏，其余物理显示器已从系统隐藏并休眠禁控")
 
         case .disableVirtualDisplay:
-            curtainHandler(false, nil, false)
             VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+            curtainHandler(false, nil, false)
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
-            return (true, "已关闭虚拟显示屏并恢复远程物理显示器")
+            return (true, "已关闭虚拟显示屏并恢复上线所有远程物理显示器")
+
+        case .missionControl:
+            return Self.triggerDockExposeNotification("com.apple.expose.awake", fallbackArgs: [])
+
+        case .openAppLauncher:
+            return Self.openRemoteAppLauncher()
+
+        case .showDesktop:
+            return Self.triggerDockExposeNotification("com.apple.showdesktop.awake", fallbackArgs: ["1"])
+
+        case .applicationWindows:
+            return Self.triggerDockExposeNotification("com.apple.expose.front.awake", fallbackArgs: ["2"])
 
         case .lockScreen:
             // 发送系统锁屏组合键 Ctrl + Cmd + Q (keyCode 12 = Q)
@@ -236,6 +249,38 @@ public final class SystemMetricsAndShellService {
         case .showMessage:
             return (false, "弹窗通知功能已精简移除")
         }
+    }
+
+    // MARK: - Native macOS Dock / Mission Control / App Launcher Triggers
+
+    private static func triggerDockExposeNotification(_ notificationName: String, fallbackArgs: [String]) -> (Bool, String) {
+        if let notify = coreDockNotify, notify(notificationName as CFString, nil) == noErr {
+            return (true, "")
+        }
+        let mcPath = "/System/Applications/Mission Control.app/Contents/MacOS/Mission Control"
+        if FileManager.default.isExecutableFile(atPath: mcPath) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: mcPath)
+            p.arguments = fallbackArgs
+            try? p.run()
+            return (true, "")
+        }
+        return (false, "无法调用远程系统调度中心")
+    }
+
+    private static func openRemoteAppLauncher() -> (Bool, String) {
+        let fm = FileManager.default
+        // 兼容 macOS 26+ (Apps.app) 与 macOS 14/15 (Launchpad.app)
+        for appPath in ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app"] where fm.fileExists(atPath: appPath) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config, completionHandler: nil)
+            return (true, "")
+        }
+        if let notify = coreDockNotify, notify("com.apple.launchpad.toggle" as CFString, nil) == noErr {
+            return (true, "")
+        }
+        return (false, "无法打开远程应用启动器")
     }
 
     // MARK: - Mach Kernel Metrics

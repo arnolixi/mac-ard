@@ -53,8 +53,31 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         CurtainOverlayController.shared.onExcludedWindowsChanged = { [weak self] windowIDs in
             self?.capturer.updateExcludedWindows(windowIDs)
         }
+        CurtainOverlayController.shared.onLocalEmergencyUnlock = { [weak self] in
+            self?.handleLocalEmergencyPhysicalUnlock()
+        }
         inputInjector.onCopyShortcutTriggered = {
             ClipboardSyncEngine.shared.triggerImmediateCheck()
+        }
+    }
+
+    /// 被控机主人在物理键盘按下 ⌃⌥⌘U 紧急解锁时，切换回物理显示器并释放虚拟屏
+    private func handleLocalEmergencyPhysicalUnlock() {
+        serverQueue.async { [weak self] in
+            guard let self else { return }
+            self.manualPhysicalDisplayOverride = true
+            self.privacyShieldVirtualActive = false
+            let hasActiveViewers = self.clients.values.contains(where: { $0.isAuthenticated && $0.streamRequest.tier != .idle })
+            VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync { [weak self] in
+                self?.serverQueue.async {
+                    guard let self else { return }
+                    if hasActiveViewers {
+                        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
+                    }
+                    self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                    self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+                }
+            }
         }
     }
 
@@ -71,58 +94,55 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             }
             guard hasAnyViewers else { return }
 
+            // 使用虚拟显示屏接管时：存在交互式远控会话即同步休眠物理屏并禁止被控机外部物理操作
             let applyPrivacyShield = hasInteractiveViewers
-                && AppSettings.shared.defaultPrivacyVirtualDisplay
-                && !self.manualPhysicalDisplayOverride
             self.activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: applyPrivacyShield, resetClientDisplaySelection: true)
         }
     }
 
-    /// 先确保主线程纯黑防窥遮罩置顶就绪，再在虚拟屏专用队列异步完成 260ms WindowServer 注册，0ms 阻塞 serverQueue
+    /// 在专用虚拟屏队列异步挂载独占 2K HiDPI 虚拟主屏并离线所有物理显示器，随后激活外部物理键鼠禁控，0ms 阻塞 serverQueue
     private func activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: Bool, resetClientDisplaySelection: Bool) {
         guard !isAutoSwitchingVirtualDisplay, !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive else { return }
         isAutoSwitchingVirtualDisplay = true
-        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
-
-        let mountBlock = { [weak self] in
-            VirtualDisplayAndPowerManager.shared.enableVirtualDisplayAsync(role: .primaryTakeover) { [weak self] ok, vID, _ in
-                self?.serverQueue.async {
-                    guard let self else { return }
-                    self.isAutoSwitchingVirtualDisplay = false
-                    let stillHasViewers = self.clients.values.contains { $0.isAuthenticated && $0.streamRequest.tier != .idle }
-                    guard stillHasViewers else {
-                        CurtainOverlayController.shared.setActive(false)
-                        VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
-                        return
-                    }
-                    if ok && vID != 0 {
-                        self.activeCaptureDisplayID = vID
-                        if resetClientDisplaySelection {
-                            for client in self.clients.values where client.isAuthenticated {
-                                client.streamRequest = StreamConfigRequest(
-                                    tier: client.streamRequest.tier,
-                                    displayID: nil,
-                                    viewportPixelWidth: client.streamRequest.viewportPixelWidth,
-                                    viewportPixelHeight: client.streamRequest.viewportPixelHeight,
-                                    preferHEVC: client.streamRequest.preferHEVC,
-                                    forceKeyFrame: true
-                                )
-                            }
-                        }
-                    }
-                    self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
-                    self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
-                }
-            }
-        }
-
         if applyPrivacyShield {
             privacyShieldVirtualActive = true
-            CurtainOverlayController.shared.setActive(true, stealthPureBlack: true) {
-                mountBlock()
+        }
+        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+
+        VirtualDisplayAndPowerManager.shared.enableVirtualDisplayAsync(role: .primaryTakeover) { [weak self] ok, vID, _ in
+            self?.serverQueue.async {
+                guard let self else { return }
+                self.isAutoSwitchingVirtualDisplay = false
+                let stillHasViewers = self.clients.values.contains { $0.isAuthenticated && $0.streamRequest.tier != .idle }
+                guard stillHasViewers else {
+                    VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync {
+                        CurtainOverlayController.shared.setActive(false)
+                    }
+                    return
+                }
+                if ok && vID != 0 {
+                    self.activeCaptureDisplayID = vID
+                    if applyPrivacyShield {
+                        // 物理屏已离线隐藏，立即挂载外部物理键鼠禁控（若有未能离线化的兜底物理屏则同步熄灭其背光）
+                        CurtainOverlayController.shared.setActive(true, stealthPureBlack: true)
+                    }
+                    // 物理屏离线后系统仅剩唯一的虚拟显示器，清理所有客户端旧的物理屏 displayID 绑定
+                    for client in self.clients.values where client.isAuthenticated {
+                        if resetClientDisplaySelection || (client.streamRequest.displayID != nil && client.streamRequest.displayID != vID) {
+                            client.streamRequest = StreamConfigRequest(
+                                tier: client.streamRequest.tier,
+                                displayID: nil,
+                                viewportPixelWidth: client.streamRequest.viewportPixelWidth,
+                                viewportPixelHeight: client.streamRequest.viewportPixelHeight,
+                                preferHEVC: client.streamRequest.preferHEVC,
+                                forceKeyFrame: true
+                            )
+                        }
+                    }
+                }
+                self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
             }
-        } else {
-            mountBlock()
         }
     }
 
@@ -280,8 +300,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         capturer.stopCapture()
         inputInjector.resetAllInputState()
-        CurtainOverlayController.shared.setActive(false)
         VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+        CurtainOverlayController.shared.setActive(false)
         VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
         VirtualDisplayAndPowerManager.shared.setPreventSystemIdleSleep(false)
         DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
@@ -434,6 +454,23 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         case let .adminAction(req):
             guard client.isAuthenticated else { return }
             let clientId = client.id
+
+            // 高频系统桌面导航指令（调度中心 / App / 桌面 / 应用程序窗口）：零延迟直接派发，不弹横幅打扰远控视野
+            switch req.action {
+            case .missionControl, .openAppLauncher, .showDesktop, .applicationWindows:
+                DispatchQueue.main.async { [weak self] in
+                    let (ok, msg) = SystemMetricsAndShellService.shared.performAdminAction(req) { _, _, _ in }
+                    if !ok, !msg.isEmpty {
+                        self?.serverQueue.async {
+                            self?.clients[clientId]?.sendControl(.adminActionResult(success: false, message: msg))
+                        }
+                    }
+                }
+                return
+            default:
+                break
+            }
+
             let previousVirtualID = VirtualDisplayAndPowerManager.shared.virtualDisplayID
             if req.action == .disableVirtualDisplay || req.action == .wakeDisplay {
                 manualPhysicalDisplayOverride = true
@@ -569,10 +606,11 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                 ClipboardSyncEngine.shared.unsubscribe(token)
                 clipboardToken = nil
             }
-            if CurtainOverlayController.shared.isActive {
-                CurtainOverlayController.shared.setActive(false)
+            VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync {
+                if CurtainOverlayController.shared.isActive {
+                    CurtainOverlayController.shared.setActive(false)
+                }
             }
-            VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
         } else {
             ensureTelemetryTimerOnQueue()
@@ -588,49 +626,59 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         let hasAnyViewers = requests.contains { $0.tier != .idle }
 
         if hasInteractiveRemoteViewers {
-            let usePrivacyVirtual = AppSettings.shared.defaultPrivacyVirtualDisplay && !manualPhysicalDisplayOverride
+            let usePrivacyVirtual = (AppSettings.shared.defaultPrivacyVirtualDisplay && !manualPhysicalDisplayOverride)
+                || VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive
             if usePrivacyVirtual {
-                // 正式打开独立远控窗口：默认不唤醒物理屏，先置顶零发光纯黑遮罩，再异步挂载 2K HiDPI 虚拟主屏接管桌面
+                // 使用虚拟显示器期间：物理显示器全程保持硬件黑屏休眠并锁定外部物理键鼠操作
                 privacyShieldVirtualActive = true
                 VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
-                if !CurtainOverlayController.shared.isActive {
-                    CurtainOverlayController.shared.setActive(true, stealthPureBlack: true)
-                }
                 if !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
                     activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: true, resetClientDisplaySelection: false)
                     return
                 }
+                // 虚拟屏已就绪后再确保物理屏背光归零与外部输入锁定生效
+                CurtainOverlayController.shared.setActive(true, stealthPureBlack: true)
             } else {
                 privacyShieldVirtualActive = false
                 if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
-                    activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: false, resetClientDisplaySelection: false)
+                    activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: true, resetClientDisplaySelection: false)
                     return
                 }
             }
         } else if hasAnyViewers {
-            // 仅有主控台「屏幕墙」低帧率被动预览：不主动黑屏干扰被控机本地正在使用的人，仅在物理屏休眠/无头时挂载虚拟屏兜底
+            // 仅有主控台「屏幕墙」低帧率被动预览：异步恢复已离线隐藏的物理屏并解除外部键鼠禁控，仅在无头/合盖时保留虚拟屏兜底
             manualPhysicalDisplayOverride = false
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+            if privacyShieldVirtualActive {
+                privacyShieldVirtualActive = false
+                VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync { [weak self] in
+                    CurtainOverlayController.shared.setActive(false)
+                    self?.serverQueue.async {
+                        guard let self else { return }
+                        self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                        self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+                    }
+                }
+                return
+            }
             if CurtainOverlayController.shared.isActive {
                 CurtainOverlayController.shared.setActive(false)
             }
-            if privacyShieldVirtualActive {
-                privacyShieldVirtualActive = false
-                VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
-                broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
-            }
             if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
-                activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: false, resetClientDisplaySelection: false)
+                activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: false, resetClientDisplaySelection: true)
                 return
             }
         } else {
             privacyShieldVirtualActive = false
             manualPhysicalDisplayOverride = false
-            if CurtainOverlayController.shared.isActive {
-                CurtainOverlayController.shared.setActive(false)
-            }
             if VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
-                VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+                VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync {
+                    if CurtainOverlayController.shared.isActive {
+                        CurtainOverlayController.shared.setActive(false)
+                    }
+                }
+            } else if CurtainOverlayController.shared.isActive {
+                CurtainOverlayController.shared.setActive(false)
             }
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
         }

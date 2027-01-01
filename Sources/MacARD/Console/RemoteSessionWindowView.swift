@@ -108,6 +108,7 @@ public struct RemoteSessionWindowView: View {
             }
         ))
         .navigationTitle(session.displayName)
+        .focusedSceneValue(\.activeRemoteSession, session)
         .toolbar {
             if !isFullScreen {
                 remoteMinimalToolbar
@@ -215,10 +216,10 @@ public struct RemoteSessionWindowView: View {
             Button {
                 showOrbInWindow.toggle()
             } label: {
-                Label("快捷悬浮球", systemImage: showOrbInWindow ? "command.circle.fill" : "command.circle")
+                Label("透明快捷栏", systemImage: showOrbInWindow ? "menubar.rectangle" : "rectangle.dashed")
                     .labelStyle(.iconOnly)
             }
-            .help(showOrbInWindow ? "隐藏窗口内快捷悬浮球（全屏时自动显示）" : "显示窗口内快捷悬浮球")
+            .help(showOrbInWindow ? "隐藏窗口内透明快捷图层（全屏时自动显示）" : "显示窗口内透明快捷图层")
 
             Button {
                 showingDeviceConfiguration = true

@@ -483,7 +483,7 @@ public struct ShellCommandResponse: Codable, Equatable, Sendable {
     }
 }
 
-/// ARD 经典远程管控指令（虚拟显示屏、窗帘隐私模式、管理员弹窗、点亮/关闭屏幕、锁屏）
+/// ARD 经典远程管控与系统桌面导航指令
 public enum AdminActionKind: String, Codable, Sendable {
     case wakeDisplay
     case sleepDisplay
@@ -494,6 +494,10 @@ public enum AdminActionKind: String, Codable, Sendable {
     case enableVirtualDisplayMain
     case enableVirtualDisplayExtended
     case disableVirtualDisplay
+    case missionControl
+    case openAppLauncher
+    case showDesktop
+    case applicationWindows
 }
 
 public struct AdminActionRequest: Codable, Equatable, Sendable {

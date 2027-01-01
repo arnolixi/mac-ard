@@ -100,6 +100,12 @@ final class ARDCoreTests: XCTestCase {
         let status = FileTransferStatus(transferId: id, finished: true, savedPath: "/Users/demo/Downloads/report.pdf")
         let statusEnv = try ControlEnvelope.decode(from: try ControlEnvelope.fileStatus(status).encodeFrame().payload)
         XCTAssertEqual(statusEnv, .fileStatus(status))
+
+        for action in [AdminActionKind.missionControl, .openAppLauncher, .showDesktop, .applicationWindows] {
+            let req = AdminActionRequest(action: action)
+            let decoded = try ControlEnvelope.decode(from: try ControlEnvelope.adminAction(req).encodeFrame().payload)
+            XCTAssertEqual(decoded, .adminAction(req))
+        }
     }
 
     func testBandwidthTiersStrictlyStayUnder5MbpsCeiling() {

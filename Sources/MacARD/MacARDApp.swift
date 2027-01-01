@@ -10,6 +10,8 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         _ = DisplayHiDPIManager.shared
+        VirtualDisplayAndPowerManager.shared.restoreDisconnectedPhysicalDisplaysIfNeeded()
+        CurtainOverlayController.shared.restoreCrashedBrightnessIfNeeded()
         PermissionsManager.shared.refresh()
         AgentHostServer.shared.syncWithSettings()
         activateRegularDockMode()
@@ -25,8 +27,9 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
-        DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
+        // 必须先通过 stopSynchronously 重新启用所有被离线隐藏的物理显示器，再还原物理屏被临时修改过的分辨率
         AgentHostServer.shared.stopSynchronously()
+        DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
         FleetStore.shared.stopDiscovery()
         FleetStore.shared.disconnectAllPeers()
     }
@@ -80,6 +83,7 @@ struct MacARDApp: App {
         .defaultSize(width: 1060, height: 680)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            RemoteDesktopMenuCommands()
         }
 
         WindowGroup("远程桌面", id: "remote-session", for: String.self) { $peerId in
@@ -101,6 +105,108 @@ struct MacARDApp: App {
             AgentMenuBarView()
         } label: {
             MenuBarStatusLabel()
+        }
+    }
+}
+
+// MARK: - Focused Remote Session Menu Bar Commands (全屏下拉菜单栏与窗口通用「远程桌面」菜单)
+
+private struct ActiveRemoteSessionFocusedKey: FocusedValueKey {
+    typealias Value = RemotePeerSession
+}
+
+extension FocusedValues {
+    var activeRemoteSession: RemotePeerSession? {
+        get { self[ActiveRemoteSessionFocusedKey.self] }
+        set { self[ActiveRemoteSessionFocusedKey.self] = newValue }
+    }
+}
+
+private struct RemoteDesktopMenuCommands: Commands {
+    @FocusedValue(\.activeRemoteSession) private var session: RemotePeerSession?
+
+    var body: some Commands {
+        CommandMenu("远程桌面") {
+            if let session, session.state.isConnected {
+                RemoteMenuLiveTelemetrySection(session: session, liveMetrics: session.liveMetrics)
+
+                Divider()
+
+                Button("调度中心") {
+                    session.triggerMissionControl()
+                }
+                Button("App") {
+                    session.triggerAppLauncher()
+                }
+                Button("桌面（显示桌面）") {
+                    session.triggerShowDesktop()
+                }
+                Button("应用程序窗口") {
+                    session.triggerApplicationWindows()
+                }
+
+                Divider()
+
+                Button("向左切换远程桌面") {
+                    session.triggerSwitchSpace(left: true)
+                }
+                Button("向右切换远程桌面") {
+                    session.triggerSwitchSpace(left: false)
+                }
+                Button("切换远程应用 (⌘Tab)") {
+                    session.triggerSwitchRemoteApp()
+                }
+                Button("同应用切换窗口 (⌘`)") {
+                    session.triggerCycleSameAppWindow()
+                }
+
+                Divider()
+
+                Menu("画质档位") {
+                    ForEach(StreamQualityTier.remoteSelectableTiers) { tier in
+                        Button {
+                            session.devicePreferences.qualityTier = tier
+                        } label: {
+                            if session.videoSettings.tier == tier {
+                                Text("✓ \(tier.displayName)")
+                            } else {
+                                Text(tier.displayName)
+                            }
+                        }
+                    }
+                }
+
+                let virtualLocked = session.telemetry?.virtualDisplayActive == true || session.telemetry?.curtainModeActive == true
+                Button(virtualLocked ? "恢复并点亮远程物理显示器" : "启用虚拟屏（远程物理屏休眠禁控）") {
+                    session.sendAdminAction(virtualLocked ? .wakeDisplay : .sleepDisplay)
+                }
+
+                Button("刷新远程画面") {
+                    session.requestKeyFrame()
+                }
+            } else {
+                Text("请先聚焦已连接的远程桌面窗口")
+            }
+        }
+    }
+}
+
+private struct RemoteMenuLiveTelemetrySection: View {
+    @ObservedObject var session: RemotePeerSession
+    @ObservedObject var liveMetrics: VideoLiveMetrics
+
+    var body: some View {
+        let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
+        let codec = liveMetrics.videoFormat.map { $0.codec == .hevc ? "HEVC" : "H.264" } ?? "等待视频"
+        let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs) ms" : "— ms"
+        Text("节点: \(session.displayName)")
+        Text(String(format: "传输: %@ · %@ · %.2f Mbps · %.0f fps · %@",
+                    transport, codec, liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps, rtt))
+        if let fmt = liveMetrics.videoFormat {
+            Text("分辨率: 编码 \(fmt.encodedWidth)×\(fmt.encodedHeight) · 桌面 \(fmt.logicalWidth)×\(fmt.logicalHeight)")
+        }
+        if session.telemetry?.virtualDisplayActive == true {
+            Text("状态: 虚拟显示屏激活（物理屏休眠禁控中）")
         }
     }
 }

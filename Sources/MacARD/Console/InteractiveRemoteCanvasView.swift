@@ -33,7 +33,10 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     public var onDroppedFileURLs: (([URL]) -> Void)?
 
     private var trackingArea: NSTrackingArea?
+    private let minMouseInterval: TimeInterval = 0.006 // ~165Hz 采样上限，兼顾 ProMotion 120Hz 丝滑跟手与带宽控制
     private var lastMoveSentTime: TimeInterval = 0
+    private var pendingTrailingMousePacket: InputPacket?
+    private var trailingMouseWorkItem: DispatchWorkItem?
     private var lastReportedPixels: CGSize = .zero
     private var symbolicHotKeyToken: UnsafeMutableRawPointer?
     private var symbolicHotKeyTrustedWhenPushed = false
@@ -56,6 +59,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     deinit {
+        trailingMouseWorkItem?.cancel()
         teardownEventTap()
         releaseSymbolicHotKeyPassthrough()
         removeWindowObservers()
@@ -385,67 +389,107 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         }
     }
 
-    // MARK: - Mouse Capture
+    // MARK: - Mouse Capture (165Hz + Guaranteed Trailing-Edge Coordinate Flush)
+
+    private func dispatchOrCoalesceMousePacket(_ packet: InputPacket, immediate: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if immediate {
+            trailingMouseWorkItem?.cancel()
+            trailingMouseWorkItem = nil
+            pendingTrailingMousePacket = nil
+            lastMoveSentTime = now
+            onInputPacket?(packet)
+            return
+        }
+
+        let elapsed = now - lastMoveSentTime
+        if elapsed >= minMouseInterval {
+            trailingMouseWorkItem?.cancel()
+            trailingMouseWorkItem = nil
+            pendingTrailingMousePacket = nil
+            lastMoveSentTime = now
+            onInputPacket?(packet)
+        } else {
+            pendingTrailingMousePacket = packet
+            guard trailingMouseWorkItem == nil else { return }
+            let delay = max(0.001, minMouseInterval - elapsed)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.trailingMouseWorkItem = nil
+                guard self.isControlEnabled, let pending = self.pendingTrailingMousePacket else {
+                    self.pendingTrailingMousePacket = nil
+                    return
+                }
+                self.pendingTrailingMousePacket = nil
+                self.lastMoveSentTime = ProcessInfo.processInfo.systemUptime
+                self.onInputPacket?(pending)
+            }
+            trailingMouseWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func flushPendingMouseMoveBeforeAction() {
+        trailingMouseWorkItem?.cancel()
+        trailingMouseWorkItem = nil
+        if let pending = pendingTrailingMousePacket {
+            pendingTrailingMousePacket = nil
+            lastMoveSentTime = ProcessInfo.processInfo.systemUptime
+            onInputPacket?(pending)
+        }
+    }
 
     public override func mouseMoved(with event: NSEvent) {
         guard isControlEnabled else { return }
         let pt = surfaceView.convert(event.locationInWindow, from: nil)
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastMoveSentTime >= 0.012 else { return }
         guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: false) else { return }
-        lastMoveSentTime = now
-        onInputPacket?(InputPacket(
+        dispatchOrCoalesceMousePacket(InputPacket(
             kind: .mouseMove,
             normX: nx,
             normY: ny,
             modifiers: cgModifiers(from: event.modifierFlags)
-        ))
+        ), immediate: false)
     }
 
     public override func mouseDown(with event: NSEvent) {
         restoreFirstResponderIfNeeded()
         updateSystemShortcutInterception()
-        sendMouseEvent(event, kind: .leftMouseDown, clamp: false)
+        sendMouseEvent(event, kind: .leftMouseDown, clamp: false, immediate: true)
     }
 
     public override func mouseUp(with event: NSEvent) {
-        sendMouseEvent(event, kind: .leftMouseUp, clamp: true)
+        sendMouseEvent(event, kind: .leftMouseUp, clamp: true, immediate: true)
     }
 
     public override func mouseDragged(with event: NSEvent) {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastMoveSentTime >= 0.010 else { return }
-        lastMoveSentTime = now
-        sendMouseEvent(event, kind: .leftMouseDrag, clamp: true)
+        sendMouseEvent(event, kind: .leftMouseDrag, clamp: true, immediate: false)
     }
 
     public override func rightMouseDown(with event: NSEvent) {
         restoreFirstResponderIfNeeded()
         updateSystemShortcutInterception()
-        sendMouseEvent(event, kind: .rightMouseDown, clamp: false)
+        sendMouseEvent(event, kind: .rightMouseDown, clamp: false, immediate: true)
     }
 
     public override func rightMouseUp(with event: NSEvent) {
-        sendMouseEvent(event, kind: .rightMouseUp, clamp: true)
+        sendMouseEvent(event, kind: .rightMouseUp, clamp: true, immediate: true)
     }
 
     public override func rightMouseDragged(with event: NSEvent) {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastMoveSentTime >= 0.010 else { return }
-        lastMoveSentTime = now
-        sendMouseEvent(event, kind: .rightMouseDrag, clamp: true)
+        sendMouseEvent(event, kind: .rightMouseDrag, clamp: true, immediate: false)
     }
 
     public override func otherMouseDown(with event: NSEvent) {
-        sendMouseEvent(event, kind: .otherMouseDown, clamp: false)
+        sendMouseEvent(event, kind: .otherMouseDown, clamp: false, immediate: true)
     }
 
     public override func otherMouseUp(with event: NSEvent) {
-        sendMouseEvent(event, kind: .otherMouseUp, clamp: true)
+        sendMouseEvent(event, kind: .otherMouseUp, clamp: true, immediate: true)
     }
 
     public override func scrollWheel(with event: NSEvent) {
         guard isControlEnabled else { return }
+        flushPendingMouseMoveBeforeAction()
         let pt = surfaceView.convert(event.locationInWindow, from: nil)
         guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: false) else { return }
 
@@ -464,17 +508,17 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         ))
     }
 
-    private func sendMouseEvent(_ event: NSEvent, kind: InputEventKind, clamp: Bool) {
+    private func sendMouseEvent(_ event: NSEvent, kind: InputEventKind, clamp: Bool, immediate: Bool) {
         guard isControlEnabled else { return }
         let pt = surfaceView.convert(event.locationInWindow, from: nil)
         guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: clamp) else { return }
-        onInputPacket?(InputPacket(
+        dispatchOrCoalesceMousePacket(InputPacket(
             kind: kind,
             normX: nx,
             normY: ny,
             clickCount: UInt8(clamping: max(1, event.clickCount)),
             modifiers: cgModifiers(from: event.modifierFlags)
-        ))
+        ), immediate: immediate)
     }
 
     // MARK: - AppKit Keyboard Fallback (When EventTap Is Not Installed or Bypassed by Secure Input)

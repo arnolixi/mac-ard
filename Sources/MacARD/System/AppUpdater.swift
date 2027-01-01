@@ -299,10 +299,12 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
 
                 DispatchQueue.main.async {
                     self.isShowingUpdateSheet = false
-                    AgentHostServer.shared.stop()
+                    // 自更新直接调用 Darwin.exit(0) 不会经过 applicationWillTerminate，须在此同步恢复物理显示器与关闭监听端口
+                    AgentHostServer.shared.stopSynchronously()
+                    DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
+                    FleetStore.shared.stopDiscovery()
                     FleetStore.shared.disconnectAllPeers()
-                    // 留出 200ms 完成 TCP 监听套接字关闭后直接由内核级 exit(0) 退出，杜绝 NSApp.terminate 被模态窗口挂起
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                         Darwin.exit(0)
                     }
                 }

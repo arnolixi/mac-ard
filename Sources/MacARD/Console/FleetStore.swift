@@ -313,6 +313,32 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         sendControl(.requestKeyFrame)
     }
 
+    /// 立即重同步视频流配置并请求全量 IDR 关键帧（用于被控端刚授权录屏后或等待视频兜底手动刷新）
+    public func refreshVideoStream() {
+        guard state.isConnected else { return }
+        syncStreamConfig(forceKeyFrame: true)
+        requestKeyFrame()
+    }
+
+    /// 通过已鉴权的控制通道唤醒远程物理屏并直接在远程主机打开对应的「隐私与安全性」授权面板
+    public func openRemotePrivacySettings(pane: String, title: String) {
+        guard state.isConnected else { return }
+        let safePane = pane.filter { $0.isLetter || $0.isNumber || $0 == "_" }
+        guard !safePane.isEmpty else { return }
+        let cmd = "/usr/bin/caffeinate -u -t 2 >/dev/null 2>&1 || true; /usr/bin/open \"x-apple.systempreferences:com.apple.preference.security?\(safePane)\""
+        Task { [weak self] in
+            guard let self else { return }
+            let res = await self.executeShellCommand(cmd, timeout: 10)
+            await MainActor.run {
+                if res.exitCode == 0 {
+                    self.showBanner("已在远程主机打开「\(title)」系统设置，请在远程屏幕完成授权")
+                } else {
+                    self.showBanner("无法打开远程设置: \(res.stderr.isEmpty ? "exit \(res.exitCode)" : res.stderr)")
+                }
+            }
+        }
+    }
+
     // MARK: - Remote Actions (Input, HiDPI, Shell, Admin, File Transfer)
 
     public func sendInput(_ packet: InputPacket) {

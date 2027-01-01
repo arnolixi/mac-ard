@@ -40,6 +40,9 @@ jobs:
 
       # 仅执行 Release 构建打包，跳过测试以最大化缩短流水线耗时（完整测试已在发版前于本地强制执行）
       - name: Build & Package MacARD.app (Release, skip tests)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         run: |
           chmod +x scripts/build-app.sh
           ./scripts/build-app.sh --zip
@@ -104,7 +107,7 @@ jobs:
 
           ### 安装与升级
 
-          - **应用内自更新**：已安装用户点击主窗口右上角版本号胶囊即可一键升级并自动重启。
+          - **应用内自更新**：已安装用户点击主窗口右上角版本号胶囊即可一键升级并自动重启（采用固定发行证书签名，升级后持久保留「屏幕录制」与「辅助功能」系统授权；从旧版 Ad-hoc 签名首次升级时仅需在系统设置中重新开关一次权限）。
           - **首次手动安装**：下载解压 `MacARD-macos-arm64.zip`，将 `MacARD.app` 拖入 `/Applications`（若遇系统拦截可执行 `xattr -cr /Applications/MacARD.app`）。
           """
 

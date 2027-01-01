@@ -258,6 +258,12 @@ public struct RemoteFloatingOrbView: View {
                         Button("去开启") { permissions.promptAccessibility() }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.mini)
+                    } else if session.telemetry?.accessibilityGranted == false {
+                        Button("远程打开") {
+                            session.openRemotePrivacySettings(pane: "Privacy_Accessibility", title: "辅助功能")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
                     }
                 }
                 .padding(.horizontal, 8)

@@ -1,4 +1,5 @@
 import ARDCore
+import CoreGraphics
 import Foundation
 import Network
 
@@ -36,6 +37,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private var privacyShieldVirtualActive = false
     private var manualPhysicalDisplayOverride = false
     private var activeVideoTier: StreamQualityTier = .idle
+    private var lastObservedScreenRecordingGranted: Bool = CGPreflightScreenCaptureAccess()
+    private var didPromptScreenCaptureThisSession: Bool = false
     private let backpressureLock = NSLock()
     private var canEncodeVideoFrame = false
 
@@ -85,6 +88,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private func handlePhysicalDisplayUnavailable() {
         serverQueue.async { [weak self] in
             guard let self, !self.isAutoSwitchingVirtualDisplay else { return }
+            guard CGPreflightScreenCaptureAccess() else { return }
             guard !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive else { return }
             let hasInteractiveViewers = self.clients.values.contains {
                 $0.isAuthenticated && $0.streamRequest.tier != .idle && $0.streamRequest.tier != .wallPreview
@@ -102,6 +106,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
     /// 在专用虚拟屏队列异步挂载独占 2K HiDPI 虚拟主屏并离线所有物理显示器，随后激活外部物理键鼠禁控，0ms 阻塞 serverQueue
     private func activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: Bool, resetClientDisplaySelection: Bool) {
+        guard CGPreflightScreenCaptureAccess() else { return }
         guard !isAutoSwitchingVirtualDisplay, !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive else { return }
         isAutoSwitchingVirtualDisplay = true
         if applyPrivacyShield {
@@ -293,6 +298,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         activeCaptureDisplayID = nil
         privacyShieldVirtualActive = false
         manualPhysicalDisplayOverride = false
+        didPromptScreenCaptureThisSession = false
         activeVideoTier = .idle
         refreshGlobalBackpressureOnQueue()
 
@@ -423,6 +429,17 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         case .requestKeyFrame:
             guard client.isAuthenticated else { return }
+            if !CGPreflightScreenCaptureAccess() {
+                lastObservedScreenRecordingGranted = false
+                client.sendControl(.telemetryUpdate(currentTelemetrySnapshotOnQueue()))
+                return
+            }
+            if !lastObservedScreenRecordingGranted {
+                lastObservedScreenRecordingGranted = true
+                broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
+                reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+                return
+            }
             let alreadyStreamingKeyFrame = client.inFlightVideoFrames > 0 || (client.udp?.inFlightFrames ?? 0) > 0
             client.needsKeyFrame = true
             // 若当前已有视频帧正在向该客户端传输中，不再重复塞入全量关键帧，杜绝窄带/跨网下 500ms 关键帧雪崩积压
@@ -479,6 +496,20 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                     }
                 }
                 return
+            default:
+                break
+            }
+
+            switch req.action {
+            case .sleepDisplay, .enableVirtualDisplayMain, .enableVirtualDisplayExtended, .enableCurtain:
+                guard CGPreflightScreenCaptureAccess() else {
+                    client.sendControl(.adminActionResult(
+                        success: false,
+                        message: "远程主机尚未开启屏幕录制权限，已暂缓黑屏防窥以免锁死物理屏幕"
+                    ))
+                    client.sendControl(.telemetryUpdate(currentTelemetrySnapshotOnQueue()))
+                    return
+                }
             default:
                 break
             }
@@ -611,6 +642,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         if authedClients.isEmpty {
             privacyShieldVirtualActive = false
             manualPhysicalDisplayOverride = false
+            didPromptScreenCaptureThisSession = false
             inputInjector.resetAllInputState()
             telemetryTimer?.cancel()
             telemetryTimer = nil
@@ -636,6 +668,47 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         let requests = clients.values.filter(\.isAuthenticated).map(\.streamRequest)
         let hasInteractiveRemoteViewers = requests.contains { $0.tier != .idle && $0.tier != .wallPreview }
         let hasAnyViewers = requests.contains { $0.tier != .idle }
+        let hasScreenRecording = CGPreflightScreenCaptureAccess()
+        let permissionChanged = (hasScreenRecording != lastObservedScreenRecordingGranted)
+        lastObservedScreenRecordingGranted = hasScreenRecording
+
+        // 安全防锁死保护：未授予屏幕录制权限时，绝不挂载虚拟屏、绝不离线物理显示器或开启黑屏键鼠禁控，
+        // 保持被控机物理屏幕可见以便弹框授权，并立即通过遥测通知控制端展示诊断引导。
+        if !hasScreenRecording {
+            privacyShieldVirtualActive = false
+            activeCaptureDisplayID = nil
+            activeVideoTier = .idle
+            refreshGlobalBackpressureOnQueue()
+            inputInjector.resetAllInputState()
+            capturer.stopCapture()
+
+            if VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
+                VirtualDisplayAndPowerManager.shared.disableVirtualDisplayAsync {
+                    if CurtainOverlayController.shared.isActive {
+                        CurtainOverlayController.shared.setActive(false)
+                    }
+                }
+            } else if CurtainOverlayController.shared.isActive {
+                CurtainOverlayController.shared.setActive(false)
+            }
+            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+
+            if hasInteractiveRemoteViewers && !didPromptScreenCaptureThisSession {
+                didPromptScreenCaptureThisSession = true
+                DispatchQueue.main.async {
+                    _ = CGRequestScreenCaptureAccess()
+                }
+            }
+            if hasAnyViewers || permissionChanged {
+                broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
+            }
+            return
+        }
+
+        if permissionChanged {
+            didPromptScreenCaptureThisSession = false
+            broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
+        }
 
         if hasInteractiveRemoteViewers {
             let usePrivacyVirtual = (AppSettings.shared.defaultPrivacyVirtualDisplay && !manualPhysicalDisplayOverride)
@@ -752,10 +825,20 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private func ensureTelemetryTimerOnQueue() {
         guard telemetryTimer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: serverQueue)
-        t.schedule(deadline: .now() + 3.0, repeating: 3.0, leeway: .milliseconds(400))
+        t.schedule(deadline: .now() + 2.0, repeating: 2.0, leeway: .milliseconds(300))
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+            let snapshot = self.currentTelemetrySnapshotOnQueue()
+            let previouslyGranted = self.lastObservedScreenRecordingGranted
+            self.lastObservedScreenRecordingGranted = snapshot.screenRecordingGranted
+            self.broadcastTelemetryOnQueue(snapshot)
+            // 被控端授予屏幕录制权限后自动恢复虚拟屏挂载与视频采集，无需控制端重连
+            if !previouslyGranted && snapshot.screenRecordingGranted {
+                self.didPromptScreenCaptureThisSession = false
+                self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+            } else if previouslyGranted && !snapshot.screenRecordingGranted {
+                self.reconcileCaptureStreamOnQueue(forceKeyFrame: false, forceRestart: false)
+            }
         }
         t.resume()
         telemetryTimer = t

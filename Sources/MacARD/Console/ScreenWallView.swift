@@ -143,9 +143,31 @@ private struct MinimalScreenTileCard: View {
                             onOpenRemote()
                         }
 
+                    if liveMetrics.videoFormat == nil, peer.telemetry?.screenRecordingGranted == false {
+                        VStack(spacing: 6) {
+                            Image(systemName: "video.slash.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(MinimalTheme.warningAmber)
+                            Text("需在远程主机开启屏幕录制权限")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.88))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .allowsHitTesting(false)
+                    }
+
                     VStack {
                         HStack(spacing: 6) {
-                            if peer.telemetry?.curtainModeActive == true {
+                            if peer.telemetry?.screenRecordingGranted == false {
+                                Text("待授权录屏")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(MinimalTheme.warningAmber.opacity(0.92), in: Capsule())
+                                    .foregroundStyle(.black)
+                            } else if peer.telemetry?.curtainModeActive == true {
                                 Text(peer.telemetry?.virtualDisplayActive == true ? "隐私虚拟屏" : "防窥黑屏")
                                     .font(.system(size: 10, weight: .medium))
                                     .padding(.horizontal, 7)

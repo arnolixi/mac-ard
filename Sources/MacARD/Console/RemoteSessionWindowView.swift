@@ -55,6 +55,12 @@ public struct RemoteSessionWindowView: View {
                 )
                 .ignoresSafeArea(.all)
 
+                WaitingForVideoDiagnosticOverlay(
+                    session: session,
+                    liveMetrics: session.liveMetrics
+                )
+                .zIndex(18)
+
                 // 全屏下始终启用侧边悬浮球；窗口模式下默认启用且可在顶栏一键开关
                 if isFullScreen || showOrbInWindow {
                     RemoteFloatingOrbView(
@@ -73,6 +79,14 @@ public struct RemoteSessionWindowView: View {
                         }
                     )
                     .zIndex(25)
+                }
+
+                if controlModeEnabled {
+                    RemoteAccessibilityHintBanner(
+                        session: session,
+                        liveMetrics: session.liveMetrics
+                    )
+                    .zIndex(22)
                 }
             } else {
                 connectionOverlay
@@ -355,11 +369,211 @@ private struct SessionTelemetryLabelView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .help("视频使用 \(transport)，控制指令使用 TCP。\n视频编码 \(pixels) 像素，远程桌面 \(logical) 逻辑点\(hiDPI)\n悬停右侧快捷悬浮球可查看分区详细连接仪表与远程系统快捷键。")
+                } else if session.telemetry?.screenRecordingGranted == false {
+                    Text("等待远程授予录屏权限")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MinimalTheme.warningAmber)
                 } else {
                     Text("等待视频…")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
+            }
+        }
+    }
+}
+
+/// 远控会话尚未收到首帧视频时的可视化状态与权限诊断卡片：
+/// - 若远程主机缺少「屏幕录制」权限（如首次安装或从旧版 Ad-hoc 升级），明确提示原因并提供一键在远程打开系统设置与授权后刷新按钮
+/// - 若权限正常，展示虚拟屏/编码流初始化进度并在超时后提供一键刷新关键帧入口
+private struct WaitingForVideoDiagnosticOverlay: View {
+    @ObservedObject var session: RemotePeerSession
+    @ObservedObject var liveMetrics: VideoLiveMetrics
+    @State private var showManualRefreshButton = false
+
+    var body: some View {
+        if liveMetrics.videoFormat == nil {
+            ZStack {
+                if session.telemetry?.screenRecordingGranted == false {
+                    permissionRequiredCard
+                } else {
+                    initializingStreamCard
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task {
+                showManualRefreshButton = false
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if !Task.isCancelled {
+                    showManualRefreshButton = true
+                }
+            }
+        }
+    }
+
+    private var permissionRequiredCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "video.slash.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(MinimalTheme.warningAmber)
+                    .frame(width: 36, height: 36)
+                    .background(MinimalTheme.warningAmber.opacity(0.16), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("远程主机未开启「屏幕录制」权限")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("\(session.displayName) 当前无法采集桌面画面（物理屏幕已保持点亮且未锁定）")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.68))
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text("1. 请在远程主机打开「系统设置 → 隐私与安全性 → 屏幕录制」，开启（或先关再开一次）MacARD。")
+                Text("2. 如需远程控制键鼠，请同步确认「辅助功能」中 MacARD 已开启。")
+                Text("3. 本版本已启用固定证书签名，完成本次授权后，后续版本自更新将持久保留权限。")
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(.white.opacity(0.84))
+            .lineSpacing(2)
+
+            HStack(spacing: 8) {
+                remotePermissionPill(
+                    title: "远程屏幕录制",
+                    granted: false
+                )
+                if let axGranted = session.telemetry?.accessibilityGranted {
+                    remotePermissionPill(
+                        title: "远程辅助功能",
+                        granted: axGranted
+                    )
+                }
+            }
+
+            HStack(spacing: 9) {
+                Button {
+                    session.openRemotePrivacySettings(pane: "Privacy_ScreenCapture", title: "屏幕录制")
+                } label: {
+                    Label("在远程打开录屏设置", systemImage: "gearshape.arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+
+                if session.telemetry?.accessibilityGranted == false {
+                    Button {
+                        session.openRemotePrivacySettings(pane: "Privacy_Accessibility", title: "辅助功能")
+                    } label: {
+                        Text("打开辅助功能设置")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                }
+
+                Spacer()
+
+                Button {
+                    session.refreshVideoStream()
+                } label: {
+                    Label("已授权，刷新画面", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: 500)
+        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(MinimalTheme.warningAmber.opacity(0.38), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 22, y: 10)
+        .padding(24)
+    }
+
+    private var initializingStreamCard: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+                .controlSize(.regular)
+            Text("正在初始化远程虚拟显示屏与高清视频流…")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.82))
+            if showManualRefreshButton {
+                Button {
+                    session.refreshVideoStream()
+                } label: {
+                    Label("立即刷新画面", systemImage: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 18)
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(.white.opacity(0.12), lineWidth: 0.8)
+        )
+    }
+
+    private func remotePermissionPill(title: String, granted: Bool) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(granted ? MinimalTheme.onlineGreen : MinimalTheme.warningAmber)
+                .frame(width: 6, height: 6)
+            Text("\(title)：\(granted ? "已授权" : "未授权")")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.88))
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(.white.opacity(0.08), in: Capsule())
+    }
+}
+
+/// 当视频画面已正常出流但远程主机缺少「辅助功能」权限时，底部显示可关闭的提示胶囊并提供一键远程打开入口
+private struct RemoteAccessibilityHintBanner: View {
+    @ObservedObject var session: RemotePeerSession
+    @ObservedObject var liveMetrics: VideoLiveMetrics
+    @State private var dismissed = false
+
+    var body: some View {
+        if !dismissed,
+           liveMetrics.videoFormat != nil,
+           session.telemetry?.accessibilityGranted == false {
+            VStack {
+                Spacer()
+                HStack(spacing: 10) {
+                    Image(systemName: "hand.tap.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MinimalTheme.warningAmber)
+                    Text("远程主机未授予「辅助功能」权限，当前仅可观看画面，无法操控远程键鼠")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Button("在远程打开设置") {
+                        session.openRemotePrivacySettings(pane: "Privacy_Accessibility", title: "辅助功能")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    Button {
+                        dismissed = true
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.76), in: Capsule())
+                .overlay(Capsule().stroke(MinimalTheme.warningAmber.opacity(0.45), lineWidth: 0.9))
+                .padding(.bottom, 18)
             }
         }
     }

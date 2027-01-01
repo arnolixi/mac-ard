@@ -251,6 +251,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             captureQueue.sync {
                 transientConfigureRetryCount = 0
             }
+            scheduleInitialStaticFrameFallback(for: newStream, filter: filter, configuration: config, plan: plan)
             scheduleDeadPhysicalDisplayWatchdog(for: newStream, displayID: plan.displayID)
         } catch {
             let old = captureQueue.sync { detachStream() }
@@ -344,7 +345,64 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         }
     }
 
-    // MARK: - Still-Frame Polish & Dead Display Watchdog
+    // MARK: - Initial Static-Frame Guarantee, Still-Frame Polish & Dead Display Watchdog
+
+    /// 当远程虚拟显示屏或桌面 100% 静止（且 showsCursor = false）时，事件驱动的 SCStream 可能因无像素变化而不主动吐出第 0 帧。
+    /// 若开流 120ms 后仍未收到首帧，立即通过 SCScreenshotManager 主动抓取一张完整静态帧送入硬编与渐进锐化，确保首帧秒出。
+    private func scheduleInitialStaticFrameFallback(
+        for watchedStream: SCStream,
+        filter: SCContentFilter,
+        configuration: SCStreamConfiguration,
+        plan: CapturePlan
+    ) {
+        Task.detached(priority: .userInitiated) { [weak self, weak watchedStream] in
+            for delayNs: UInt64 in [120_000_000, 280_000_000] {
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard let self, let watchedStream else { return }
+                let stillWaiting = self.captureQueue.sync {
+                    self.stream === watchedStream && !self.receivedAnyValidFrame && self.activePlan == plan
+                }
+                guard stillWaiting else { return }
+
+                guard let sampleBuffer = try? await SCScreenshotManager.captureSampleBuffer(
+                    contentFilter: filter,
+                    configuration: configuration
+                ) else {
+                    continue
+                }
+
+                let delivered = self.captureQueue.sync { () -> Bool in
+                    guard self.stream === watchedStream,
+                          !self.receivedAnyValidFrame,
+                          let currentPlan = self.activePlan,
+                          currentPlan == plan,
+                          CMSampleBufferIsValid(sampleBuffer),
+                          let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+                          CVPixelBufferGetWidth(pixelBuffer) == currentPlan.width,
+                          CVPixelBufferGetHeight(pixelBuffer) == currentPlan.height else {
+                        return false
+                    }
+                    let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                    let pts = (rawPTS.isNumeric && rawPTS.seconds > 0)
+                        ? rawPTS
+                        : CMClockGetTime(CMClockGetHostTimeClock())
+                    self.receivedAnyValidFrame = true
+                    self.consecutiveBlankFrames = 0
+                    self.consecutiveMismatchedSizeFrames = 0
+                    self.lastCompletePixelBuffer = pixelBuffer
+                    self.lastCompletePTS = pts
+                    self.encoder.encode(pixelBuffer: pixelBuffer, presentationTime: pts)
+                    if currentPlan.tier != .wallPreview {
+                        self.scheduleStillFramePolishPass()
+                    }
+                    return true
+                }
+                if delivered {
+                    return
+                }
+            }
+        }
+    }
 
     /// 停止变化后分两次压低硬件 MaxAllowedFrameQP 补发超清残差帧，拥塞时等待编码前的背压解除。
     private func scheduleStillFramePolishPass() {

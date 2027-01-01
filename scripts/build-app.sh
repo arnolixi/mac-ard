@@ -90,26 +90,97 @@ EOF
 plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
 
 echo "==> [3/4] 执行代码签名..."
-SIGN_IDENTITY="-"
-DETECTED_CERT="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/ {print $2; exit}')"
-if [[ -z "${DETECTED_CERT}" ]]; then
-    DETECTED_CERT="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/"/ {print $2; exit}')"
+TMP_SIGN_DIR=""
+TMP_KEYCHAIN=""
+ORIG_KEYCHAINS=()
+KEYCHAIN_LIST_MODIFIED=false
+cleanup_signing_keychain() {
+    if [[ "${KEYCHAIN_LIST_MODIFIED}" == "true" && ${#ORIG_KEYCHAINS[@]} -gt 0 ]]; then
+        security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${TMP_KEYCHAIN}" ]]; then
+        security delete-keychain "${TMP_KEYCHAIN}" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${TMP_SIGN_DIR}" && -d "${TMP_SIGN_DIR}" ]]; then
+        rm -rf "${TMP_SIGN_DIR}" || true
+    fi
+}
+trap cleanup_signing_keychain EXIT
+
+P12_INPUT=""
+P12_PASS=""
+LOCAL_P12="${HOME}/.config/macard/release-signing.p12"
+LOCAL_PASS_FILE="${HOME}/.config/macard/release-signing.pass"
+
+if [[ -n "${MACOS_CERT_P12_BASE64:-}" && -n "${MACOS_CERT_PASSWORD:-}" ]]; then
+    TMP_SIGN_DIR="$(mktemp -d)"
+    P12_INPUT="${TMP_SIGN_DIR}/release-cert.p12"
+    if printf "%s" "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${P12_INPUT}" 2>/dev/null; then
+        :
+    else
+        printf "%s" "${MACOS_CERT_P12_BASE64}" | base64 -D > "${P12_INPUT}"
+    fi
+    P12_PASS="${MACOS_CERT_PASSWORD}"
+elif [[ -f "${LOCAL_P12}" && -f "${LOCAL_PASS_FILE}" ]]; then
+    TMP_SIGN_DIR="$(mktemp -d)"
+    P12_INPUT="${LOCAL_P12}"
+    P12_PASS="$(tr -d '\r\n' < "${LOCAL_PASS_FILE}")"
 fi
 
-if [[ -n "${DETECTED_CERT}" ]]; then
-    SIGN_IDENTITY="${DETECTED_CERT}"
-    echo "    使用固定证书签名: \"${SIGN_IDENTITY}\""
-else
-    echo "    使用 Ad-hoc 签名 (-)"
+SIGNED_OK=false
+if [[ -n "${P12_INPUT}" && -n "${P12_PASS}" ]]; then
+    TMP_KEYCHAIN="${TMP_SIGN_DIR}/macard-signing.keychain-db"
+    KC_PASS="$(openssl rand -hex 16)"
+    security create-keychain -p "${KC_PASS}" "${TMP_KEYCHAIN}"
+    security set-keychain-settings -lut 21600 "${TMP_KEYCHAIN}"
+    security unlock-keychain -p "${KC_PASS}" "${TMP_KEYCHAIN}"
+    security import "${P12_INPUT}" -k "${TMP_KEYCHAIN}" -P "${P12_PASS}" -T /usr/bin/codesign >/dev/null
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PASS}" "${TMP_KEYCHAIN}" >/dev/null
+    if [[ "${CI:-}" == "true" ]]; then
+        while IFS= read -r kc_line; do
+            kc_clean="$(echo "${kc_line}" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            [[ -n "${kc_clean}" ]] && ORIG_KEYCHAINS+=("${kc_clean}")
+        done < <(security list-keychains -d user)
+        security list-keychains -d user -s "${TMP_KEYCHAIN}" "${ORIG_KEYCHAINS[@]}"
+        KEYCHAIN_LIST_MODIFIED=true
+    fi
+    # 自签名固定发行证书无需写入系统根信任库，因此不加 -v 过滤，直接按指纹与 --keychain 签名
+    CERT_HASH="$(security find-identity -p codesigning "${TMP_KEYCHAIN}" 2>/dev/null | awk '/"/ {print $2; exit}')"
+    CERT_LABEL="$(security find-identity -p codesigning "${TMP_KEYCHAIN}" 2>/dev/null | awk -F'"' '/"/ {print $2; exit}')"
+    if [[ -n "${CERT_HASH}" ]]; then
+        echo "    使用固定发行证书签名: \"${CERT_LABEL}\" (${CERT_HASH})"
+        if codesign --force --deep --keychain "${TMP_KEYCHAIN}" --sign "${CERT_HASH}" --identifier "${BUNDLE_ID}" "${APP_BUNDLE}"; then
+            SIGNED_OK=true
+        fi
+    fi
 fi
 
-if ! codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "${BUNDLE_ID}" "${APP_BUNDLE}" 2>/dev/null; then
-    codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${APP_BUNDLE}"
+if [[ "${SIGNED_OK}" != "true" ]]; then
+    SIGN_IDENTITY="-"
+    DETECTED_CERT="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/MacARD Release Signing/ {print $2; exit}')"
+    if [[ -z "${DETECTED_CERT}" ]]; then
+        DETECTED_CERT="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/ {print $2; exit}')"
+    fi
+    if [[ -z "${DETECTED_CERT}" ]]; then
+        DETECTED_CERT="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/"/ {print $2; exit}')"
+    fi
+
+    if [[ -n "${DETECTED_CERT}" ]]; then
+        SIGN_IDENTITY="${DETECTED_CERT}"
+        echo "    使用钥匙串证书签名: \"${SIGN_IDENTITY}\""
+    else
+        echo "    使用 Ad-hoc 签名 (-)"
+    fi
+
+    if ! codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "${BUNDLE_ID}" "${APP_BUNDLE}" 2>/dev/null; then
+        codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${APP_BUNDLE}"
+    fi
 fi
 
 echo "==> [4/4] 校验签名与归档..."
 touch "${APP_BUNDLE}"
 codesign --verify --deep --strict "${APP_BUNDLE}"
+codesign -d -r- "${APP_BUNDLE}" 2>&1 | grep "designated =>" || true
 APP_SIZE="$(du -sh "${APP_BUNDLE}" | awk '{print $1}')"
 echo "✅ 构建完成: ${APP_BUNDLE} (v${APP_VERSION}, 大小: ${APP_SIZE})"
 

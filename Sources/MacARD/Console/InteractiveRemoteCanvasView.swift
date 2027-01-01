@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import ARDCore
 import Carbon
 import Foundation
@@ -6,16 +7,20 @@ import SwiftUI
 
 /// 交互式高精度远程桌面画布：
 /// - 零拷贝 GPU 硬件渲染 (支持等比适应与全屏零空地铺满模式)
-/// - 基于 Carbon PushSymbolicHotKeyMode 自动在远控窗口聚焦时挂起本地系统热键拦截，让 Control + 方向键 100% 透传切换远程桌面
-/// - 全屏顶部边缘鼠标移动感应，驱动自动隐藏悬浮工具栏
+/// - 聚焦态会话级 CGEventTap + Carbon PushSymbolicHotKeyMode 双层热键接管：
+///   在 WindowServer / Dock / 本地菜单栏之前截获 ⌘Tab、⌘`、⌃方向键、⌘Space、⌘W/M/H 等跨窗口与切桌面快捷键并 100% 透传至远程桌面
+/// - 自动维护 firstResponder 焦点与窗口失焦时的远端修饰键防粘连归零
 public final class InteractiveRemoteCanvasNSView: NSView {
     public let surfaceView = HardwareVideoSurfaceView()
 
     public var isControlEnabled: Bool = false {
-        didSet { updateSymbolicHotKeyPassthrough() }
-    }
-    public var isLocalLoopback: Bool = false {
-        didSet { updateSymbolicHotKeyPassthrough() }
+        didSet {
+            guard oldValue != isControlEnabled else { return }
+            if isControlEnabled {
+                restoreFirstResponderIfNeeded()
+            }
+            updateSystemShortcutInterception()
+        }
     }
     public var scalingMode: CanvasScalingMode = .aspectFit {
         didSet { surfaceView.scalingMode = scalingMode }
@@ -26,13 +31,16 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     public var onRemoteLogicalSizeChanged: ((CGSize) -> Void)?
     public var onEscapeReleaseShortcut: (() -> Void)?
     public var onDroppedFileURLs: (([URL]) -> Void)?
-    public var onTopEdgeHoverChanged: ((Bool) -> Void)?
 
     private var trackingArea: NSTrackingArea?
     private var lastMoveSentTime: TimeInterval = 0
     private var lastReportedPixels: CGSize = .zero
-    private var isNearTopEdge = false
     private var symbolicHotKeyToken: UnsafeMutableRawPointer?
+    private var symbolicHotKeyTrustedWhenPushed = false
+    private var eventTapPort: CFMachPort?
+    private var eventTapRunLoopSource: CFRunLoopSource?
+    private var activeForwardedModifiers: CGEventFlags = []
+    private var activeForwardedKeyCodes: Set<UInt16> = []
     private var windowObservers: [NSObjectProtocol] = []
 
     public override var acceptsFirstResponder: Bool { true }
@@ -48,6 +56,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     deinit {
+        teardownEventTap()
         releaseSymbolicHotKeyPassthrough()
         removeWindowObservers()
     }
@@ -74,7 +83,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if newWindow == nil {
-            releaseSymbolicHotKeyPassthrough()
+            releaseSystemShortcutInterception()
             removeWindowObservers()
         }
     }
@@ -84,11 +93,11 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         removeWindowObservers()
         if let win = window {
             win.acceptsMouseMovedEvents = true
-            win.makeFirstResponder(self)
+            restoreFirstResponderIfNeeded()
             installWindowObservers(for: win)
         }
         reportViewportPixelsIfNeeded()
-        updateSymbolicHotKeyPassthrough()
+        updateSystemShortcutInterception()
     }
 
     public override func viewDidChangeBackingProperties() {
@@ -111,21 +120,27 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         trackingArea = area
     }
 
-    // MARK: - Carbon Symbolic HotKey Passthrough (Control + Arrow Keys)
+    // MARK: - System Shortcut Interception (CGEventTap + Carbon SymbolicHotKey)
 
     private func installWindowObservers(for win: NSWindow) {
         let nc = NotificationCenter.default
         windowObservers.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main) { [weak self] _ in
-            self?.updateSymbolicHotKeyPassthrough()
+            self?.restoreFirstResponderIfNeeded()
+            self?.updateSystemShortcutInterception()
         })
         windowObservers.append(nc.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) { [weak self] _ in
-            self?.releaseSymbolicHotKeyPassthrough()
+            self?.releaseSystemShortcutInterception()
+        })
+        windowObservers.append(nc.addObserver(forName: NSWindow.didEndSheetNotification, object: win, queue: .main) { [weak self] _ in
+            self?.restoreFirstResponderIfNeeded()
+            self?.updateSystemShortcutInterception()
         })
         windowObservers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.updateSymbolicHotKeyPassthrough()
+            self?.restoreFirstResponderIfNeeded()
+            self?.updateSystemShortcutInterception()
         })
         windowObservers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.releaseSymbolicHotKeyPassthrough()
+            self?.releaseSystemShortcutInterception()
         })
     }
 
@@ -137,25 +152,224 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         windowObservers.removeAll()
     }
 
-    private func updateSymbolicHotKeyPassthrough() {
-        let shouldCaptureSystemHotKeys = isControlEnabled
-            && !isLocalLoopback
-            && (window?.isKeyWindow == true)
-            && NSApp.isActive
-
-        if shouldCaptureSystemHotKeys {
-            if symbolicHotKeyToken == nil {
-                symbolicHotKeyToken = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
-            }
-        } else {
-            releaseSymbolicHotKeyPassthrough()
+    private func restoreFirstResponderIfNeeded() {
+        guard isControlEnabled,
+              let win = window,
+              win.attachedSheet == nil,
+              !(win.firstResponder is NSTextView) else {
+            return
         }
+        if win.firstResponder !== self {
+            win.makeFirstResponder(self)
+        }
+    }
+
+    private var shouldInterceptSystemHotKeys: Bool {
+        isControlEnabled
+            && (window?.isKeyWindow == true)
+            && (window?.attachedSheet == nil)
+            && NSApp.isActive
+    }
+
+    fileprivate func updateSystemShortcutInterception() {
+        guard shouldInterceptSystemHotKeys else {
+            releaseSystemShortcutInterception()
+            return
+        }
+
+        restoreFirstResponderIfNeeded()
+        let axTrusted = AXIsProcessTrusted()
+
+        // 若用户在系统设置中刚授予辅助功能权限切回应用，重推一次 SymbolicHotKeyMode 以确保内核立即生效
+        if let token = symbolicHotKeyToken, axTrusted && !symbolicHotKeyTrustedWhenPushed {
+            PopSymbolicHotKeyMode(token)
+            symbolicHotKeyToken = nil
+        }
+        if symbolicHotKeyToken == nil {
+            symbolicHotKeyToken = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
+            symbolicHotKeyTrustedWhenPushed = axTrusted
+        }
+
+        if axTrusted {
+            ensureEventTapActive()
+        } else {
+            teardownEventTap()
+        }
+    }
+
+    private func releaseSystemShortcutInterception() {
+        if let port = eventTapPort {
+            CGEvent.tapEnable(tap: port, enable: false)
+        }
+        releaseSymbolicHotKeyPassthrough()
+        releaseForwardedModifiersIfNeeded()
     }
 
     private func releaseSymbolicHotKeyPassthrough() {
         if let token = symbolicHotKeyToken {
             PopSymbolicHotKeyMode(token)
             symbolicHotKeyToken = nil
+            symbolicHotKeyTrustedWhenPushed = false
+        }
+    }
+
+    private func ensureEventTapActive() {
+        if let port = eventTapPort {
+            if !CGEvent.tapIsEnabled(tap: port) {
+                CGEvent.tapEnable(tap: port, enable: true)
+            }
+            return
+        }
+
+        // CGEvent.h: 若未获键盘监控授权，包含 flagsChanged 的掩码会被内核静默剥离 keyDown/keyUp 后返回非空端口。
+        // 先用纯 keyDown|keyUp 掩码探测内核是否真正放行按键过滤，优先挂载最底层 cgHIDEventTap，不支持时回退 cgSessionEventTap。
+        let keyOnlyMask: CGEventMask = (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
+        let fullMask: CGEventMask = keyOnlyMask | (1 << CGEventType.flagsChanged.rawValue)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+
+        var resolvedLocation: CGEventTapLocation?
+        for candidate in [CGEventTapLocation.cghidEventTap, .cgSessionEventTap] {
+            if let probe = CGEvent.tapCreate(
+                tap: candidate,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: keyOnlyMask,
+                callback: Self.eventTapCallback,
+                userInfo: refcon
+            ) {
+                CFMachPortInvalidate(probe)
+                resolvedLocation = candidate
+                break
+            }
+        }
+
+        guard let tapLocation = resolvedLocation,
+              let port = CGEvent.tapCreate(
+                  tap: tapLocation,
+                  place: .headInsertEventTap,
+                  options: .defaultTap,
+                  eventsOfInterest: fullMask,
+                  callback: Self.eventTapCallback,
+                  userInfo: refcon
+              ) else {
+            return
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+        eventTapPort = port
+        eventTapRunLoopSource = source
+    }
+
+    private func teardownEventTap() {
+        if let source = eventTapRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            eventTapRunLoopSource = nil
+        }
+        if let port = eventTapPort {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
+            eventTapPort = nil
+        }
+    }
+
+    private static let eventTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
+        guard let userInfo else { return Unmanaged.passUnretained(event) }
+        let view = Unmanaged<InteractiveRemoteCanvasNSView>.fromOpaque(userInfo).takeUnretainedValue()
+
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if view.shouldInterceptSystemHotKeys, let port = view.eventTapPort {
+                CGEvent.tapEnable(tap: port, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // 跳过本机被控端 InputInjector 合成注入的事件，杜绝任何重入可能
+        if event.getIntegerValueField(.eventSourceUserData) == ARDConstants.injectedEventUserData {
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard view.shouldInterceptSystemHotKeys,
+              let win = view.window,
+              !(win.firstResponder is NSTextView),
+              RunLoop.current.currentMode != .eventTracking else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        return view.handleTappedKeyboardEvent(type: type, event: event)
+    }
+
+    private func handleTappedKeyboardEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let keyCode = UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode))
+        let rawFlags = event.flags
+
+        if type == .flagsChanged {
+            let forwardedFlags = RemoteShortcutRouter.sanitizedModifiers(from: rawFlags)
+            recordForwardedModifiers(forwardedFlags)
+            onInputPacket?(InputPacket(kind: .flagsChanged, keyCode: keyCode, modifiers: forwardedFlags.rawValue))
+            return nil
+        }
+
+        switch RemoteShortcutRouter.route(keyCode: keyCode, rawFlags: rawFlags) {
+        case .releaseControl:
+            if type == .keyDown {
+                releaseSystemShortcutInterception()
+                onEscapeReleaseShortcut?()
+            }
+            return nil
+
+        case .passToLocalSystem:
+            releaseForwardedModifiersIfNeeded()
+            return Unmanaged.passUnretained(event)
+
+        case let .forwardToRemote(modifiers, triggersPasteboardCheck):
+            if type == .keyDown {
+                if triggersPasteboardCheck {
+                    ClipboardSyncEngine.shared.triggerImmediateCheck()
+                }
+                activeForwardedKeyCodes.insert(keyCode)
+                onInputPacket?(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: modifiers))
+                return nil
+            } else if type == .keyUp {
+                activeForwardedKeyCodes.remove(keyCode)
+                onInputPacket?(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: modifiers))
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    private func recordForwardedModifiers(_ flags: CGEventFlags) {
+        activeForwardedModifiers = flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand])
+    }
+
+    /// 窗口失焦或退出控制时，主动通知远端释放所有仍处于按下态的普通键与修饰键，彻底防止远端按键粘连
+    private func releaseForwardedModifiersIfNeeded() {
+        if !activeForwardedKeyCodes.isEmpty {
+            let heldKeys = activeForwardedKeyCodes
+            activeForwardedKeyCodes.removeAll()
+            let currentMods = activeForwardedModifiers.rawValue
+            for code in heldKeys {
+                onInputPacket?(InputPacket(kind: .keyUp, keyCode: code, modifiers: currentMods))
+            }
+        }
+
+        guard !activeForwardedModifiers.isEmpty else { return }
+        let held = activeForwardedModifiers
+        activeForwardedModifiers = []
+
+        var remaining = held
+        let pairs: [(CGEventFlags, UInt16)] = [
+            (.maskCommand, 55),
+            (.maskControl, 59),
+            (.maskAlternate, 58),
+            (.maskShift, 56)
+        ]
+        for (flag, code) in pairs where held.contains(flag) {
+            remaining.remove(flag)
+            onInputPacket?(InputPacket(kind: .flagsChanged, keyCode: code, modifiers: remaining.rawValue))
         }
     }
 
@@ -171,22 +385,11 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         }
     }
 
-    // MARK: - Mouse Capture & Fullscreen Top-Edge HUD Detection
+    // MARK: - Mouse Capture
 
     public override func mouseMoved(with event: NSEvent) {
-        let pt = surfaceView.convert(event.locationInWindow, from: nil)
-
-        // 全屏顶部自动隐藏悬浮控制条检测（NSView 左下角为 0,0，顶部为 bounds.height）
-        let distanceFromTop = bounds.height - pt.y
-        if !isNearTopEdge && distanceFromTop >= -4 && distanceFromTop <= 8 {
-            isNearTopEdge = true
-            onTopEdgeHoverChanged?(true)
-        } else if isNearTopEdge && distanceFromTop > 68 {
-            isNearTopEdge = false
-            onTopEdgeHoverChanged?(false)
-        }
-
         guard isControlEnabled else { return }
+        let pt = surfaceView.convert(event.locationInWindow, from: nil)
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastMoveSentTime >= 0.012 else { return }
         guard let (nx, ny) = surfaceView.normalizedRemotePoint(from: pt, clampToEdge: false) else { return }
@@ -200,8 +403,8 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     public override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        updateSymbolicHotKeyPassthrough()
+        restoreFirstResponderIfNeeded()
+        updateSystemShortcutInterception()
         sendMouseEvent(event, kind: .leftMouseDown, clamp: false)
     }
 
@@ -217,8 +420,8 @@ public final class InteractiveRemoteCanvasNSView: NSView {
     }
 
     public override func rightMouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        updateSymbolicHotKeyPassthrough()
+        restoreFirstResponderIfNeeded()
+        updateSystemShortcutInterception()
         sendMouseEvent(event, kind: .rightMouseDown, clamp: false)
     }
 
@@ -274,86 +477,75 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         ))
     }
 
-    // MARK: - Keyboard Capture (Full System Shortcut Forwarding)
+    // MARK: - AppKit Keyboard Fallback (When EventTap Is Not Installed or Bypassed by Secure Input)
 
     public override func keyDown(with event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        // 紧急释放控制热键：Ctrl + Option + Cmd + Esc (keyCode 53)
-        if flags.contains([.control, .option, .command]) && event.keyCode == 53 {
-            releaseSymbolicHotKeyPassthrough()
+        // 注：当 CGEventTap 生效并返回 nil 时，WindowServer 已在上游丢弃该事件，不会重复进入此处；
+        // 若因第三方开启了 Secure Input 导致系统绕过 CGEventTap，此处会自动无缝接管，确保键盘永不失灵。
+        switch RemoteShortcutRouter.route(keyCode: event.keyCode, rawFlags: cgFlags(from: event.modifierFlags, keyCode: event.keyCode)) {
+        case .releaseControl:
+            releaseSystemShortcutInterception()
             onEscapeReleaseShortcut?()
-            return
+        case .passToLocalSystem:
+            releaseForwardedModifiersIfNeeded()
+        case let .forwardToRemote(modifiers, triggersPasteboardCheck):
+            guard isControlEnabled else { return }
+            if triggersPasteboardCheck {
+                ClipboardSyncEngine.shared.triggerImmediateCheck()
+            }
+            activeForwardedKeyCodes.insert(event.keyCode)
+            onInputPacket?(InputPacket(kind: .keyDown, keyCode: event.keyCode, modifiers: modifiers))
         }
-
-        guard isControlEnabled else { return }
-
-        if flags.contains(.command) && event.keyCode == 9 {
-            ClipboardSyncEngine.shared.triggerImmediateCheck()
-        }
-
-        onInputPacket?(InputPacket(
-            kind: .keyDown,
-            keyCode: event.keyCode,
-            modifiers: cgModifiers(from: event.modifierFlags)
-        ))
     }
 
     public override func keyUp(with event: NSEvent) {
         guard isControlEnabled else { return }
-        onInputPacket?(InputPacket(
-            kind: .keyUp,
-            keyCode: event.keyCode,
-            modifiers: cgModifiers(from: event.modifierFlags)
-        ))
+        activeForwardedKeyCodes.remove(event.keyCode)
+        let mods = cgFlags(from: event.modifierFlags, keyCode: event.keyCode).rawValue
+        onInputPacket?(InputPacket(kind: .keyUp, keyCode: event.keyCode, modifiers: mods))
     }
 
     public override func flagsChanged(with event: NSEvent) {
         guard isControlEnabled else { return }
-        onInputPacket?(InputPacket(
-            kind: .flagsChanged,
-            keyCode: event.keyCode,
-            modifiers: cgModifiers(from: event.modifierFlags)
-        ))
+        let flags = cgFlags(from: event.modifierFlags)
+        recordForwardedModifiers(flags)
+        onInputPacket?(InputPacket(kind: .flagsChanged, keyCode: event.keyCode, modifiers: flags.rawValue))
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let cleanFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-        // 优先保留本地紧急释放热键 Ctrl + Option + Cmd + Esc
-        if cleanFlags.contains([.control, .option, .command]) && event.keyCode == 53 {
-            releaseSymbolicHotKeyPassthrough()
+        let raw = cgFlags(from: event.modifierFlags, keyCode: event.keyCode)
+        switch RemoteShortcutRouter.route(keyCode: event.keyCode, rawFlags: raw) {
+        case .releaseControl:
+            releaseSystemShortcutInterception()
             onEscapeReleaseShortcut?()
             return true
-        }
 
-        // 保留本地退出 MacARD (Cmd+Q, keyCode 12) 与本地窗口全屏切换 (Ctrl+Cmd+F, keyCode 3)
-        if cleanFlags == .command && event.keyCode == 12 {
+        case .passToLocalSystem:
+            releaseForwardedModifiersIfNeeded()
             return super.performKeyEquivalent(with: event)
-        }
-        if cleanFlags == [.control, .command] && event.keyCode == 3 {
-            return super.performKeyEquivalent(with: event)
-        }
 
-        guard isControlEnabled, window?.firstResponder === self else {
-            return super.performKeyEquivalent(with: event)
-        }
-
-        // 透传所有带 Control / Option / Command 的组合键（包括 Control + 左右上下方向键切换远程桌面空间！）
-        if !cleanFlags.intersection([.control, .option, .command]).isEmpty {
-            if cleanFlags.contains(.command) && event.keyCode == 9 {
+        case let .forwardToRemote(modifiers, triggersPasteboardCheck):
+            guard isControlEnabled,
+                  window?.isKeyWindow == true,
+                  window?.attachedSheet == nil,
+                  !(window?.firstResponder is NSTextView) else {
+                return super.performKeyEquivalent(with: event)
+            }
+            restoreFirstResponderIfNeeded()
+            let cleanFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard !cleanFlags.intersection([.control, .option, .command]).isEmpty else {
+                return super.performKeyEquivalent(with: event)
+            }
+            if triggersPasteboardCheck {
                 ClipboardSyncEngine.shared.triggerImmediateCheck()
             }
-            let mods = cgModifiers(from: event.modifierFlags)
-            onInputPacket?(InputPacket(kind: .keyDown, keyCode: event.keyCode, modifiers: mods))
-            // 对于被 performKeyEquivalent 拦截的系统等效键，确保若 AppKit 未配对派发 keyUp 时在 35ms 后安全释放按键防粘连
+            onInputPacket?(InputPacket(kind: .keyDown, keyCode: event.keyCode, modifiers: modifiers))
             let code = event.keyCode
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
-                self?.onInputPacket?(InputPacket(kind: .keyUp, keyCode: code, modifiers: mods))
+                self?.onInputPacket?(InputPacket(kind: .keyUp, keyCode: code, modifiers: modifiers))
             }
             return true
         }
-
-        return super.performKeyEquivalent(with: event)
     }
 
     // MARK: - Drag & Drop File Upload
@@ -372,17 +564,20 @@ public final class InteractiveRemoteCanvasNSView: NSView {
         return true
     }
 
-    private func cgModifiers(from flags: NSEvent.ModifierFlags) -> UInt64 {
+    private func cgFlags(from flags: NSEvent.ModifierFlags, keyCode: UInt16? = nil) -> CGEventFlags {
         var cg = CGEventFlags()
         if flags.contains(.capsLock) { cg.insert(.maskAlphaShift) }
         if flags.contains(.shift) { cg.insert(.maskShift) }
         if flags.contains(.control) { cg.insert(.maskControl) }
         if flags.contains(.option) { cg.insert(.maskAlternate) }
         if flags.contains(.command) { cg.insert(.maskCommand) }
-        // 关键：保留方向键与功能键的底层硬件位，使被控端 macOS Dock 能准确识别 Control+方向键切换桌面
         if flags.contains(.numericPad) { cg.insert(.maskNumericPad) }
         if flags.contains(.function) { cg.insert(.maskSecondaryFn) }
-        return cg.rawValue
+        return RemoteShortcutRouter.sanitizedModifiers(from: cg, keyCode: keyCode)
+    }
+
+    private func cgModifiers(from flags: NSEvent.ModifierFlags, keyCode: UInt16? = nil) -> UInt64 {
+        cgFlags(from: flags, keyCode: keyCode).rawValue
     }
 }
 
@@ -393,7 +588,6 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
     public let onRemoteLogicalSizeChanged: (CGSize) -> Void
     public let onEscapeReleaseShortcut: () -> Void
     public let onDroppedFiles: ([URL]) -> Void
-    public let onTopEdgeHoverChanged: (Bool) -> Void
 
     public func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -416,7 +610,6 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
     }
 
     private func updateCallbacks(_ view: InteractiveRemoteCanvasNSView) {
-        view.isLocalLoopback = session.isLocalMachine
         view.isControlEnabled = isControlEnabled
         view.scalingMode = scalingMode
         view.onInputPacket = { [weak session] pkt in
@@ -428,7 +621,6 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
         view.onRemoteLogicalSizeChanged = onRemoteLogicalSizeChanged
         view.onEscapeReleaseShortcut = onEscapeReleaseShortcut
         view.onDroppedFileURLs = onDroppedFiles
-        view.onTopEdgeHoverChanged = onTopEdgeHoverChanged
     }
 
     public final class Coordinator {

@@ -3,7 +3,17 @@ import Combine
 import Foundation
 import Network
 
-/// 单台远程（或本机回环）Mac 会话模型
+/// 高频实时视频流指标（1Hz 刷新）：独立于 RemotePeerSession 订阅，避免每秒触发远控窗口 Toolbar 与弹出菜单重建关闭
+public final class VideoLiveMetrics: ObservableObject, @unchecked Sendable {
+    @Published public fileprivate(set) var videoRates: VideoReceptionStats.Rates = .zero
+    @Published public fileprivate(set) var videoUsesUDP: Bool = false
+    @Published public fileprivate(set) var videoFormat: VideoReceptionStats.Format?
+    @Published public fileprivate(set) var pingRTTMs: Int = 0
+
+    public init() {}
+}
+
+/// 单台远程 Mac 会话模型
 public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked Sendable {
     public enum ConnectionState: Equatable {
         case disconnected
@@ -21,16 +31,16 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     public let id: String
     @Published public var displayName: String
     @Published public var subtitle: String
-    @Published public var isLocalMachine: Bool
     @Published public var isBonjourDiscovered: Bool
     @Published public var manualHostPort: (String, UInt16)?
 
     @Published public private(set) var state: ConnectionState = .disconnected
     @Published public private(set) var telemetry: SystemTelemetry?
-    @Published public private(set) var videoRates: VideoReceptionStats.Rates = .zero
-    @Published public private(set) var videoUsesUDP = false
-    @Published public private(set) var videoFormat: VideoReceptionStats.Format?
-    @Published public private(set) var pingRTTMs: Int = 0
+    public let liveMetrics = VideoLiveMetrics()
+    public var videoRates: VideoReceptionStats.Rates { liveMetrics.videoRates }
+    public var videoUsesUDP: Bool { liveMetrics.videoUsesUDP }
+    public var videoFormat: VideoReceptionStats.Format? { liveMetrics.videoFormat }
+    public var pingRTTMs: Int { liveMetrics.pingRTTMs }
     @Published public private(set) var statusBannerMessage: String?
     @Published public private(set) var fileTransferProgress: Double?
 
@@ -111,7 +121,6 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         displayName: String,
         subtitle: String,
         endpoint: NWEndpoint,
-        isLocalMachine: Bool,
         isBonjourDiscovered: Bool,
         manualHostPort: (String, UInt16)? = nil
     ) {
@@ -119,16 +128,11 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         self.displayName = displayName
         self.subtitle = subtitle
         self.endpoint = endpoint
-        self.isLocalMachine = isLocalMachine
         self.isBonjourDiscovered = isBonjourDiscovered
         self.manualHostPort = manualHostPort
 
         let savedKey = "macard.passcode.\(id)"
-        if isLocalMachine {
-            self.passcodeInput = AppSettings.shared.accessPasscode
-        } else {
-            self.passcodeInput = UserDefaults.standard.string(forKey: savedKey) ?? ""
-        }
+        self.passcodeInput = UserDefaults.standard.string(forKey: savedKey) ?? ""
         let settings = AppSettings.shared
         self.preferredResolution = settings.preferredResolution(for: id)
         let preferences = settings.devicePreferences(for: id)
@@ -170,8 +174,6 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     public func connect(passcodeOverride: String? = nil) {
         if let override = passcodeOverride, !override.isEmpty {
             passcodeInput = override
-        } else if isLocalMachine {
-            passcodeInput = AppSettings.shared.accessPasscode
         }
 
         guard !passcodeInput.trimmingCharacters(in: .whitespaces).isEmpty else {
@@ -257,12 +259,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         monitorPreviewUpgrade(reset: true)
     }
 
-    /// 计算该主机实际生效的默认连接分辨率（单机绑定优先；若未单独指定，则远程主机回退至全局默认）
+    /// 计算该主机实际生效的默认连接分辨率（单机绑定优先；若未单独指定则回退至全局默认）
     public var effectivePreferredResolution: PreferredResolutionSpec? {
-        if let hostSpecific = preferredResolution {
-            return hostSpecific
-        }
-        return isLocalMachine ? nil : AppSettings.shared.globalDefaultResolution
+        preferredResolution ?? AppSettings.shared.globalDefaultResolution
     }
 
     /// 打开远控窗口建立会话后，自动将远程显示器切换至用户设定的默认分辨率/HiDPI 档位（同一次会话仅自动触发一次，不干扰用户后续临时手动调整）
@@ -336,7 +335,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     public func sendAdminAction(_ kind: AdminActionKind, message: String? = nil) {
-        if kind == .enableVirtualDisplayMain || kind == .disableVirtualDisplay || kind == .sleepDisplay {
+        if kind == .enableVirtualDisplayMain || kind == .disableVirtualDisplay || kind == .sleepDisplay || kind == .wakeDisplay {
             selectedDisplayID = nil
         }
         sendControl(.adminAction(AdminActionRequest(action: kind, message: message)))
@@ -420,23 +419,29 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
         let chunkSize = 32 * 1024 // 32 KB 分块
         var sentBytes: Int64 = 0
-        while true {
+        var abortedMessage: String?
+
+        while !Task.isCancelled {
             let chunkData = (try? handle.read(upToCount: chunkSize)) ?? Data()
             if chunkData.isEmpty { break }
 
             let pkt = FileChunkPacket(transferId: offer.transferId, data: chunkData)
             let frameData = WireFrame(channel: .fileChunk, payload: pkt.serialize()).encode()
 
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let sendOK = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
                 self.ioQueue.async { [weak self] in
-                    guard let conn = self?.connection else {
-                        cont.resume()
+                    guard let self, self.authenticated, let conn = self.connection else {
+                        cont.resume(returning: false)
                         return
                     }
-                    conn.send(content: frameData, completion: .contentProcessed { _ in
-                        cont.resume()
+                    conn.send(content: frameData, completion: .contentProcessed { sendErr in
+                        cont.resume(returning: sendErr == nil)
                     })
                 }
+            }
+            guard sendOK else {
+                abortedMessage = "连接已断开，文件传输中止"
+                break
             }
 
             sentBytes += Int64(chunkData.count)
@@ -449,8 +454,22 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             try? await Task.sleep(nanoseconds: 130_000_000)
         }
 
-        sendControl(.fileFinish(transferId: offer.transferId))
-        let finalStatus = await statusTask.value
+        if Task.isCancelled && abortedMessage == nil {
+            abortedMessage = "文件传输已取消"
+        }
+
+        let finalStatus: FileTransferStatus
+        if let abortedMessage {
+            self.ioQueue.async { [weak self] in
+                if let cb = self?.pendingFileCallbacks.removeValue(forKey: offer.transferId) {
+                    cb(FileTransferStatus(transferId: offer.transferId, finished: true, savedPath: nil, errorMessage: abortedMessage))
+                }
+            }
+            finalStatus = await statusTask.value
+        } else {
+            sendControl(.fileFinish(transferId: offer.transferId))
+            finalStatus = await statusTask.value
+        }
 
         await MainActor.run {
             self.fileTransferProgress = nil
@@ -536,7 +555,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     public func pushClipboardNow() {
-        guard state.isConnected, remoteWindowSubscribed, isClipboardSyncEnabled, !isLocalMachine else { return }
+        guard state.isConnected, remoteWindowSubscribed, isClipboardSyncEnabled else { return }
         guard let message = ClipboardSyncEngine.shared.currentMessage() else {
             showBanner("剪贴板为空或内容不支持同步")
             return
@@ -545,7 +564,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func updateClipboardBinding(remoteWindowActive: Bool) {
-        if remoteWindowActive && state.isConnected && isClipboardSyncEnabled && !isLocalMachine {
+        if remoteWindowActive && state.isConnected && isClipboardSyncEnabled {
             guard clipboardSubId == nil else { return }
             clipboardSubId = ClipboardSyncEngine.shared.subscribe { [weak self] msg in
                 guard let self, self.isClipboardSyncEnabled, self.remoteWindowSubscribed, self.state.isConnected else { return }
@@ -650,7 +669,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         videoFeed.broadcast(packet)
         if let format = videoStats.record(packet, payloadBytes: bytes) {
             DispatchQueue.main.async {
-                self.videoFormat = format
+                self.liveMetrics.videoFormat = format
                 self.monitorPreviewUpgrade()
             }
         }
@@ -659,7 +678,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private func setVideoPath(udp: Bool) {
         guard receivingUDP != udp else { return }
         receivingUDP = udp
-        DispatchQueue.main.async { [weak self] in self?.videoUsesUDP = udp }
+        DispatchQueue.main.async { [weak self] in self?.liveMetrics.videoUsesUDP = udp }
     }
 
     private func handleVideoTransport(_ message: VideoTransportMessage, passcode: String) {
@@ -718,7 +737,6 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
             let challengedEndpoint = connection?.endpoint
             DispatchQueue.main.async {
-                self.isLocalMachine = false
                 if !serverHostName.isEmpty && self.manualHostPort != nil && self.endpoint == challengedEndpoint {
                     self.originalDisplayName = serverHostName
                     if self.connectionAlias.isEmpty { self.displayName = serverHostName }
@@ -759,7 +777,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             let rtt = max(1, Int(nowMs - sentMs))
             udpReceiver?.updateRTT(Double(rtt) / 1000.0)
             DispatchQueue.main.async {
-                self.pingRTTMs = rtt
+                if self.liveMetrics.pingRTTMs != rtt {
+                    self.liveMetrics.pingRTTMs = rtt
+                }
             }
 
         case let .telemetryUpdate(t):
@@ -779,7 +799,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         case let .clipboardSync(clip):
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isClipboardSyncEnabled, self.remoteWindowSubscribed,
-                      self.state.isConnected, !self.isLocalMachine else { return }
+                      self.state.isConnected else { return }
                 ClipboardSyncEngine.shared.applyRemoteClipboard(clip)
             }
 
@@ -817,7 +837,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
             if let rates {
                 DispatchQueue.main.async {
-                    if self.videoRates != rates { self.videoRates = rates }
+                    if self.liveMetrics.videoRates != rates { self.liveMetrics.videoRates = rates }
                 }
             }
         }
@@ -865,9 +885,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.updateClipboardBinding(remoteWindowActive: false)
-            self.videoRates = .zero
-            self.videoFormat = nil
-            self.pingRTTMs = 0
+            self.liveMetrics.videoRates = .zero
+            self.liveMetrics.videoFormat = nil
+            self.liveMetrics.pingRTTMs = 0
             self.viewportDebounceWorkItem?.cancel()
             self.monitorPreviewUpgrade(reset: true)
             self.fileTransferProgress = nil
@@ -903,7 +923,6 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func savePasscodeToDefaults() {
-        guard !isLocalMachine else { return }
         UserDefaults.standard.set(passcodeInput, forKey: "macard.passcode.\(id)")
     }
 }
@@ -993,7 +1012,7 @@ public final class FleetStore: ObservableObject {
         port: UInt16,
         passcode: String
     ) throws {
-        guard peers.contains(where: { $0 === peer }), !peer.isLocalMachine else {
+        guard peers.contains(where: { $0 === peer }) else {
             throw ConnectionEditError.missingPeer
         }
         if peer.manualHostPort != nil {
@@ -1065,7 +1084,6 @@ public final class FleetStore: ObservableObject {
 
             if let existing = peers.first(where: { $0.id == peerId }) {
                 existing.isBonjourDiscovered = true
-                existing.isLocalMachine = false
                 existing.updateEndpoint(result.endpoint, name: nameLabel, sub: subtitle)
             } else {
                 let session = RemotePeerSession(
@@ -1073,7 +1091,6 @@ public final class FleetStore: ObservableObject {
                     displayName: nameLabel,
                     subtitle: subtitle,
                     endpoint: result.endpoint,
-                    isLocalMachine: false,
                     isBonjourDiscovered: true
                 )
                 session.setConnectionAlias(UserDefaults.standard.string(forKey: bonjourAliasPrefix + peerId) ?? "")
@@ -1081,13 +1098,8 @@ public final class FleetStore: ObservableObject {
             }
         }
 
-        // 移除已下线的纯 Bonjour 节点及任何历史本机节点
+        // 移除已下线的纯 Bonjour 节点
         peers.removeAll { peer in
-            if peer.isLocalMachine {
-                peer.disconnect()
-                selectedPeerIDs.remove(peer.id)
-                return true
-            }
             if peer.isBonjourDiscovered && peer.manualHostPort == nil && !activeBonjourIds.contains(peer.id) {
                 peer.disconnect()
                 selectedPeerIDs.remove(peer.id)
@@ -1121,7 +1133,6 @@ public final class FleetStore: ObservableObject {
             displayName: address.host,
             subtitle: address.subtitle,
             endpoint: address.endpoint,
-            isLocalMachine: false,
             isBonjourDiscovered: false,
             manualHostPort: (address.host, address.port)
         )

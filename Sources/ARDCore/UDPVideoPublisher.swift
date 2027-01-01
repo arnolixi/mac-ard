@@ -139,8 +139,8 @@ public final class UDPVideoPublisher {
         let unsentBytes = unsent.reduce(0) { $0 + $1.payload.count }
         let unsentSeconds = unsent.reduce(0.0) { $0 + $1.wireSeconds }
         guard let budget = PacedUDPVideoSender.transferBudget(payloadBytes: payload.count, tier: tier),
-              outstanding.count < 8,
-              inFlightBytes + payload.count <= 2 * VideoDatagramCodec.maxFrameBytes,
+              outstanding.count < 12,
+              inFlightBytes + payload.count <= 3 * VideoDatagramCodec.maxFrameBytes,
               unsent.count < 4,
               unsentBytes + payload.count <= VideoDatagramCodec.maxFrameBytes,
               unsentSeconds + budget.seconds <= budget.maxQueuedSeconds else {

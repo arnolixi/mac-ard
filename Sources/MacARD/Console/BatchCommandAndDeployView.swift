@@ -1,9 +1,8 @@
 import AppKit
 import ARDCore
 import SwiftUI
-import UniformTypeIdentifiers
 
-/// 现代化工具极简风批量 UNIX 命令与分发工作台
+/// 现代化工具极简风并发 Zsh 命令工作台
 public struct BatchCommandAndDeployView: View {
     @ObservedObject public var fleet: FleetStore
 
@@ -26,7 +25,6 @@ public struct BatchCommandAndDeployView: View {
         CommandTemplate(title: "磁盘空间使用率", script: "df -h /"),
         CommandTemplate(title: "CPU/内存 Top 10 进程", script: "ps -Ao user,pid,%cpu,%mem,comm -r | head -n 11"),
         CommandTemplate(title: "局域网 IP 与网卡", script: "ifconfig | grep -E '^[a-z0-9]+:|inet '"),
-        CommandTemplate(title: "登录会话记录", script: "who && last -5"),
         CommandTemplate(title: "刷新 DNS 缓存", script: "dscacheutil -flushcache && echo 'OK'")
     ]
 
@@ -35,10 +33,6 @@ public struct BatchCommandAndDeployView: View {
     @State private var timeoutSeconds: Double = 30
     @State private var isExecutingBatch = false
     @State private var results: [HostExecutionRecord] = []
-    @State private var showingBatchFilePicker = false
-    @State private var showingBroadcastMessageAlert = false
-    @State private var broadcastMessageText = ""
-    @State private var batchNotice: String?
 
     public init(fleet: FleetStore) {
         self.fleet = fleet
@@ -47,7 +41,7 @@ public struct BatchCommandAndDeployView: View {
     public var body: some View {
         HSplitView {
             targetHostSelectorPane
-                .frame(minWidth: 210, idealWidth: 235, maxWidth: 290)
+                .frame(minWidth: 205, idealWidth: 228, maxWidth: 280)
 
             VStack(spacing: 0) {
                 commandComposerPane
@@ -58,23 +52,6 @@ public struct BatchCommandAndDeployView: View {
         }
         .onAppear {
             syncDefaultTargets()
-        }
-        .fileImporter(
-            isPresented: $showingBatchFilePicker,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { res in
-            if case let .success(urls) = res {
-                distributeFilesToSelectedHosts(urls)
-            }
-        }
-        .alert("群发管理员通知", isPresented: $showingBroadcastMessageAlert) {
-            TextField("通知内容", text: $broadcastMessageText)
-            Button("发送") {
-                runBatchAdminAction(.showMessage, message: broadcastMessageText, label: "已群发消息")
-                broadcastMessageText = ""
-            }
-            Button("取消", role: .cancel) {}
         }
     }
 
@@ -130,58 +107,6 @@ public struct BatchCommandAndDeployView: View {
                 }
             }
             .listStyle(.plain)
-
-            Divider()
-                .opacity(0.45)
-
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
-                    Button {
-                        showingBatchFilePicker = true
-                    } label: {
-                        Text("分发文件")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.small)
-                    .disabled(selectedConnectedPeers.isEmpty)
-
-                    Button {
-                        showingBroadcastMessageAlert = true
-                    } label: {
-                        Text("群发消息")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.small)
-                    .disabled(selectedConnectedPeers.isEmpty)
-                }
-
-                HStack(spacing: 6) {
-                    Button("窗帘锁") {
-                        runBatchAdminAction(.enableCurtain, message: nil, label: "已开启窗帘")
-                    }
-                    .controlSize(.mini)
-                    .disabled(selectedConnectedPeers.isEmpty)
-
-                    Button("解窗帘") {
-                        runBatchAdminAction(.disableCurtain, message: nil, label: "已解除窗帘")
-                    }
-                    .controlSize(.mini)
-                    .disabled(selectedConnectedPeers.isEmpty)
-
-                    Button("亮屏") {
-                        runBatchAdminAction(.wakeDisplay, message: nil, label: "已唤醒屏幕")
-                    }
-                    .controlSize(.mini)
-                    .disabled(selectedConnectedPeers.isEmpty)
-                }
-
-                if let notice = batchNotice {
-                    Text(notice)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(MinimalTheme.onlineGreen)
-                }
-            }
-            .padding(10)
         }
     }
 
@@ -197,13 +122,13 @@ public struct BatchCommandAndDeployView: View {
 
                 Spacer()
 
-                Menu("预设模板") {
+                Menu("常用命令") {
                     ForEach(templates) { tpl in
                         Button(tpl.title) { commandText = tpl.script }
                     }
                 }
                 .controlSize(.small)
-                .frame(width: 100)
+                .frame(width: 96)
 
                 Picker("", selection: $timeoutSeconds) {
                     Text("15s").tag(15.0)
@@ -227,7 +152,7 @@ public struct BatchCommandAndDeployView: View {
                 )
 
             HStack {
-                Text("\(selectedConnectedPeers.count) 台就绪")
+                Text("\(selectedConnectedPeers.count) 台在线就绪")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
 
@@ -263,7 +188,7 @@ public struct BatchCommandAndDeployView: View {
                     Text("终端输出汇总区")
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(.secondary)
-                    Text("并发在所选节点执行命令后实时回显")
+                    Text("并发在所选在线节点执行 Zsh 命令后实时回显")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.tertiary)
                     Spacer()
@@ -361,28 +286,6 @@ public struct BatchCommandAndDeployView: View {
                 }
             }
             await MainActor.run { isExecutingBatch = false }
-        }
-    }
-
-    private func runBatchAdminAction(_ kind: AdminActionKind, message: String?, label: String) {
-        let targets = selectedConnectedPeers
-        for peer in targets { peer.sendAdminAction(kind, message: message) }
-        batchNotice = "\(label) (\(targets.count))"
-    }
-
-    private func distributeFilesToSelectedHosts(_ urls: [URL]) {
-        let targets = selectedConnectedPeers
-        guard !targets.isEmpty, !urls.isEmpty else { return }
-        batchNotice = "正在分发 \(urls.count) 个文件…"
-        Task {
-            for url in urls {
-                await withTaskGroup(of: Void.self) { group in
-                    for peer in targets {
-                        group.addTask { _ = await peer.sendFileToRemote(fileURL: url) }
-                    }
-                }
-            }
-            await MainActor.run { batchNotice = "已送达 \(targets.count) 台 Downloads" }
         }
     }
 

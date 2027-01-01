@@ -15,11 +15,9 @@ ZIP_NAME="${APP_NAME}-macos-arm64.zip"
 ZIP_PATH="${DIST_DIR}/${ZIP_NAME}"
 
 BUILD_ZIP=false
-RUN_APP=false
 for arg in "$@"; do
     case "$arg" in
         --zip) BUILD_ZIP=true ;;
-        --run) RUN_APP=true ;;
     esac
 done
 
@@ -122,8 +120,4 @@ if [[ "${BUILD_ZIP}" == "true" ]]; then
     ZIP_SIZE="$(du -sh "${ZIP_PATH}" | awk '{print $1}')"
     echo "✅ 发行归档已生成: ${ZIP_PATH} (${ZIP_SIZE})"
     cat "${ZIP_PATH}.sha256"
-fi
-
-if [[ "${RUN_APP}" == "true" ]]; then
-    open "${APP_BUNDLE}"
 fi

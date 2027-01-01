@@ -48,8 +48,8 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
             rate = min(fiveMbpsWireCeiling, max(peak, 180_000, min(payloadBytes * 3, peak * 6 / 5)))
             maxQueuedSeconds = 0.48
         } else {
-            rate = max(peak * 3 / 2, min(payloadBytes * 8, peak * 3))
-            maxQueuedSeconds = 0.40
+            rate = max(peak * 2, min(payloadBytes * 10, peak * 4))
+            maxQueuedSeconds = 0.48
         }
         let count = (payloadBytes - 1) / fragmentBytes + 1
         let seconds = Double(count * wireBytes) / Double(rate)

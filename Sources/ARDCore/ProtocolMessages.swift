@@ -5,6 +5,7 @@ public enum ARDConstants {
     public static let defaultPort: UInt16 = 32890
     public static let protocolVersion = 1
     public static let maxAutoClipboardBytes = 1_500_000 // 1.5 MB 上限，保护 5Mbps 带宽
+    public static let injectedEventUserData: Int64 = 0x4D41_5244 // "MARD" 标记，防止本机事件钩子重入已注入的合成事件
 }
 
 /// 画面在本地窗口/全屏下的比例铺满策略
@@ -60,8 +61,8 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
         case .ecoLowBW:     return "5M 省流顺滑 (1.8 Mbps / 60fps)"
         case .balanced5M:   return "5M 高清精修 (3.8 Mbps / 60fps · 双级锐化)"
         case .ultra5M:      return "5M 极限超清 (4.5 Mbps / 60fps)"
-        case .highSpeed12M: return "高速超清 (12 Mbps / 60fps · 最高 4K)"
-        case .lanReference: return "原画优先 (35 Mbps / 60fps · 最高 5K)"
+        case .highSpeed12M: return "高速超清 4:4:4 (16 Mbps / 60fps · 最高 4K 极锐)"
+        case .lanReference: return "原画优先 4:4:4 (35 Mbps / 60fps · 最高 5K 原画)"
         }
     }
 
@@ -71,13 +72,13 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
         case .wallPreview:  return 300_000
         case .ecoLowBW:     return 1_800_000
         case .balanced5M:   return 3_800_000
-        case .ultra5M:      return 4_500_000
-        case .highSpeed12M: return 12_000_000
+        case .ultra5M:      return 4_550_000
+        case .highSpeed12M: return 16_000_000
         case .lanReference: return 35_000_000
         }
     }
 
-    /// 每秒速率硬上限（内部采用 1.5s 弹性平滑窗口）
+    /// 每秒速率硬上限（内部采用弹性平滑窗口）
     public var peakBytesPerSecond: Int {
         switch self {
         case .idle:         return 0
@@ -85,21 +86,82 @@ public enum StreamQualityTier: String, Codable, CaseIterable, Identifiable, Send
         case .ecoLowBW:     return 2_400_000 / 8
         case .balanced5M:   return 4_650_000 / 8
         case .ultra5M:      return 4_950_000 / 8
-        case .highSpeed12M: return 18_000_000 / 8
-        case .lanReference: return 55_000_000 / 8
+        case .highSpeed12M: return 28_000_000 / 8
+        case .lanReference: return 75_000_000 / 8
         }
     }
 
-    /// 动态在途字节水位上限（约 110ms 带宽延迟积，允许小增量帧 60fps 满速并发流水线传输，大帧精准节流不积压）
+    /// 动态在途字节水位上限（覆盖跨网 RTT 带宽延迟积，确保高码率大帧与 60fps 增量帧满速并发不饥饿）
     public var maxInFlightBytesWatermark: Int {
         switch self {
         case .idle:         return 32 * 1024
         case .wallPreview:  return 32 * 1024
-        case .ecoLowBW:     return 48 * 1024
-        case .balanced5M:   return 72 * 1024
-        case .ultra5M:      return 88 * 1024
-        case .highSpeed12M: return 240 * 1024
-        case .lanReference: return 680 * 1024
+        case .ecoLowBW:     return 64 * 1024
+        case .balanced5M:   return 96 * 1024
+        case .ultra5M:      return 120 * 1024
+        case .highSpeed12M: return 960 * 1024
+        case .lanReference: return 2_400 * 1024
+        }
+    }
+
+    /// 允许同时在途（含等待跨网 UDP ACK）的最大帧数上限
+    public var maxInFlightFramesWatermark: Int {
+        switch self {
+        case .idle:         return 1
+        case .wallPreview:  return 3
+        case .ecoLowBW, .balanced5M:
+            return 5
+        case .ultra5M:      return 6
+        case .highSpeed12M: return 10
+        case .lanReference: return 12
+        }
+    }
+
+    /// 动态帧允许的最差量化参数上限（数值越小越清晰，51 为不额外限制仅受码率上限约束；高码率档强制低 QP 充分释放基础带宽）
+    public var motionMaxQP: Int {
+        switch self {
+        case .idle, .wallPreview, .ecoLowBW, .balanced5M, .ultra5M:
+            return 51
+        case .highSpeed12M:
+            return 18
+        case .lanReference:
+            return 13
+        }
+    }
+
+    /// 动态帧最佳量化参数下限
+    public var motionMinQP: Int {
+        switch self {
+        case .idle, .wallPreview:
+            return 22
+        case .ecoLowBW:
+            return 14
+        case .balanced5M:
+            return 10
+        case .ultra5M:
+            return 9
+        case .highSpeed12M:
+            return 6
+        case .lanReference:
+            return 4
+        }
+    }
+
+    /// 画面停止运动后两级超清精修的硬件 MaxAllowedFrameQP（实测在 Apple Silicon HEVC 硬编上真实生效）
+    public var stillPolishQPs: (stage1: Int, stage2: Int) {
+        switch self {
+        case .idle, .wallPreview:
+            return (26, 24)
+        case .ecoLowBW:
+            return (18, 14)
+        case .balanced5M:
+            return (15, 11)
+        case .ultra5M:
+            return (14, 10)
+        case .highSpeed12M:
+            return (11, 8)
+        case .lanReference:
+            return (9, 6)
         }
     }
 

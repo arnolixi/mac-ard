@@ -6,8 +6,10 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
     public static let shared = AppLifecycleCoordinator()
 
     private var consoleVisible = false
+    private var activeRemoteWindowCount = 0
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = DisplayHiDPIManager.shared
         PermissionsManager.shared.refresh()
         AgentHostServer.shared.syncWithSettings()
         activateRegularDockMode()
@@ -24,7 +26,7 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
-        AgentHostServer.shared.stop()
+        AgentHostServer.shared.stopSynchronously()
         FleetStore.shared.stopDiscovery()
         FleetStore.shared.disconnectAllPeers()
     }
@@ -43,16 +45,25 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
 
     public func consoleWindowDidDisappear() {
         consoleVisible = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, !self.consoleVisible else { return }
-            let hasOtherVisibleWindows = NSApp.windows.contains { win in
-                win.isVisible && win.level == .normal && !win.title.isEmpty
-            }
-            if !hasOtherVisibleWindows {
-                FleetStore.shared.stopDiscovery()
-                FleetStore.shared.disconnectAllPeers()
-                NSApp.setActivationPolicy(.accessory)
-            }
+        enterBackgroundAgentModeIfIdle()
+    }
+
+    public func remoteWindowDidAppear() {
+        activeRemoteWindowCount += 1
+        activateRegularDockMode()
+    }
+
+    public func remoteWindowDidDisappear() {
+        activeRemoteWindowCount = max(0, activeRemoteWindowCount - 1)
+        enterBackgroundAgentModeIfIdle()
+    }
+
+    private func enterBackgroundAgentModeIfIdle() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, !self.consoleVisible, self.activeRemoteWindowCount == 0 else { return }
+            FleetStore.shared.stopDiscovery()
+            FleetStore.shared.disconnectAllPeers()
+            NSApp.setActivationPolicy(.accessory)
         }
     }
 }
@@ -66,7 +77,10 @@ struct MacARDApp: App {
             MainConsoleWorkspaceView()
         }
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
-        .defaultSize(width: 1080, height: 690)
+        .defaultSize(width: 1060, height: 680)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
 
         WindowGroup("远程桌面", id: "remote-session", for: String.self) { $peerId in
             if let id = peerId, let session = FleetStore.shared.peer(for: id) {

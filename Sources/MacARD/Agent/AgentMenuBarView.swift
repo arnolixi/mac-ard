@@ -14,7 +14,7 @@ public struct AgentMenuBarView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button("打开 MacARD 主控台") {
+            Button("打开主控台") {
                 AppLifecycleCoordinator.shared.activateRegularDockMode()
                 openWindow(id: "main-console")
                 NSApp.activate(ignoringOtherApps: true)
@@ -25,11 +25,9 @@ public struct AgentMenuBarView: View {
 
             Text(agentServer.isListening
                  ? "被控就绪 · :\(agentServer.activePort)"
-                 : "被控服务已暂停")
+                 : "被控已暂停")
 
-            Text("配对码: \(settings.accessPasscode)")
-
-            Button("复制配对码") {
+            Button("复制配对码 (\(settings.accessPasscode))") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(settings.accessPasscode, forType: .string)
             }
@@ -50,12 +48,6 @@ public struct AgentMenuBarView: View {
                 }
             }
 
-            if CurtainOverlayController.shared.isActive {
-                Button("解除窗帘遮罩") {
-                    CurtainOverlayController.shared.setActive(false)
-                }
-            }
-
             if !permissions.hasScreenRecording || !permissions.hasAccessibility {
                 Divider()
                 if !permissions.hasScreenRecording {
@@ -69,7 +61,7 @@ public struct AgentMenuBarView: View {
             Divider()
 
             Button(updater.hasUpdateAvailable
-                   ? "↑ 更新至新版本 v\(updater.latestAvailableRelease?.cleanVersionString ?? "")…"
+                   ? "↑ 更新至 v\(updater.latestAvailableRelease?.cleanVersionString ?? "")…"
                    : "检查更新 (v\(ARDVersion.current))…") {
                 AppLifecycleCoordinator.shared.activateRegularDockMode()
                 openWindow(id: "main-console")
@@ -79,7 +71,7 @@ public struct AgentMenuBarView: View {
             }
 
             Button("退出 MacARD") {
-                AgentHostServer.shared.stop()
+                AgentHostServer.shared.stopSynchronously()
                 FleetStore.shared.disconnectAllPeers()
                 NSApplication.shared.terminate(nil)
             }

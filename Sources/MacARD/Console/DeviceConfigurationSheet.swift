@@ -31,7 +31,6 @@ struct DeviceConfigurationSheet: View {
     @State private var original: ConnectionDraft
     @State private var draft: ConnectionDraft
     @State private var validationError: String?
-    @State private var offerVirtualDisplay = false
 
     init(session: RemotePeerSession) {
         self.session = session
@@ -106,15 +105,9 @@ struct DeviceConfigurationSheet: View {
             .padding(.horizontal, 20)
             .frame(height: 56)
         }
-        .frame(width: 536, height: 546)
+        .frame(width: 520, height: 520)
         .interactiveDismissDisabled(connectionEdited)
         .onChange(of: draft) { validationError = nil }
-        .alert("远程屏幕没有匹配的比例", isPresented: $offerVirtualDisplay) {
-            Button("取消", role: .cancel) {}
-            Button("启用虚拟主屏") { session.sendAdminAction(.enableVirtualDisplayMain) }
-        } message: {
-            Text("启用虚拟主屏会改变远程桌面的显示布局。")
-        }
     }
 
     private var connectionStatus: String {
@@ -219,25 +212,27 @@ struct DeviceConfigurationSheet: View {
                             }
                             .help("将当前分辨率设为连接默认值")
                         }
-                        HStack(spacing: 12) {
-                            Button("切换到 2K HiDPI") { session.switchToRecommended2KHiDPI(displayID: display.displayID) }
-                            Button("匹配本机屏幕比例") { matchLocalScreen(display) }
+                        Button("一键切换到 2K HiDPI") {
+                            session.switchToRecommended2KHiDPI(displayID: display.displayID)
                         }
                     }
                 }
             }
-            Section("虚拟显示器") {
-                HStack(spacing: 12) {
-                    Button("设为主屏") { session.sendAdminAction(.enableVirtualDisplayMain) }
-                    Button("设为扩展屏") { session.sendAdminAction(.enableVirtualDisplayExtended) }
-                    if info.virtualDisplayActive {
+            Section("隐私虚拟屏与物理显示器") {
+                HStack(spacing: 10) {
+                    Button("启用隐私虚拟主屏（物理屏黑屏）") {
+                        session.sendAdminAction(.sleepDisplay)
+                    }
+                    if info.virtualDisplayActive || info.curtainModeActive {
                         Spacer()
-                        Button("关闭虚拟屏") { session.sendAdminAction(.disableVirtualDisplay) }
+                        Button("恢复并点亮物理屏") {
+                            session.sendAdminAction(.wakeDisplay)
+                        }
                     }
                 }
             }
         } else {
-            Text("连接后可切换显示器、调整当前分辨率或启用虚拟屏。")
+            Text("连接后可切换远程显示器、调整分辨率或切换隐私虚拟屏。")
                 .foregroundStyle(.secondary)
         }
     }
@@ -258,21 +253,6 @@ struct DeviceConfigurationSheet: View {
             ForEach(display.availableModes) { mode in
                 Text(mode.label).tag(mode.modeID as Int32?)
             }
-        }
-    }
-
-    private func matchLocalScreen(_ display: RemoteDisplayDescriptor) {
-        guard let size = (NSApp.keyWindow?.screen ?? NSScreen.main)?.frame.size else { return }
-        let aspect = size.width / max(1, size.height)
-        func distance(_ mode: DisplayModeOption) -> CGFloat {
-            abs(CGFloat(mode.width) / CGFloat(max(1, mode.height)) - aspect) + (mode.isHiDPI ? 0 : 0.015)
-        }
-        let modes = display.availableModes.filter { $0.width >= 1440 }
-        if let best = modes.min(by: { distance($0) < distance($1) }),
-           distance(best) <= 0.05 || session.telemetry?.virtualDisplayActive == true {
-            session.switchDisplayHiDPIMode(displayID: display.displayID, modeID: best.modeID)
-        } else {
-            offerVirtualDisplay = true
         }
     }
 

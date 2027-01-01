@@ -14,7 +14,7 @@ public final class HardwareVideoEncoder {
     private var configuredPlan: CapturePlan?
     private var sessionGeneration: UInt64 = 0
     private var forceNextKeyFrame: Bool = true
-    private var hasCustomQuality = false
+    private var hasPolishQPOverride = false
     private var pendingFrames = 0
     private var lastSubmittedPTS: CMTime?
 
@@ -58,20 +58,20 @@ public final class HardwareVideoEncoder {
             guard let self else { return }
             // 网络在途量看不到硬编内部的排队。只丢尚未送编的过时采样，保留首帧和静止补帧。
             guard self.forceNextKeyFrame || (self.pendingFrames < 3 && .now() < queued + .milliseconds(50)) else { return }
-            self.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, polishQuality: nil)
+            self.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, polishMaxQP: nil)
         }
     }
 
-    /// 静止桌面渐进式超清锐化帧（Stage 1 = 0.85 快速消除运动毛刺；Stage 2 = 0.95 深度锐化静态文字边缘）
-    public func encodeStillPolishFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, quality: Float = 0.86) {
+    /// 静止桌面渐进式超清锐化帧：直接通过硬件 MaxAllowedFrameQP 压低量化步长（取代在 ABR 模式下被硬编忽略的 Quality 属性）
+    public func encodeStillPolishFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, maxQP: Int) {
         queue.async { [weak self] in
-            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, polishQuality: quality)
+            self?.encodeOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime, polishMaxQP: maxQP)
         }
     }
 
     // MARK: - Private Session Setup
 
-    private func encodeOnQueue(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, polishQuality: Float?) {
+    private func encodeOnQueue(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, polishMaxQP: Int?) {
         guard let session, let plan = configuredPlan,
               CVPixelBufferGetWidth(pixelBuffer) == plan.width,
               CVPixelBufferGetHeight(pixelBuffer) == plan.height else { return }
@@ -82,14 +82,16 @@ public final class HardwareVideoEncoder {
             pts = CMTimeAdd(lastSubmittedPTS, CMTime(value: 1, timescale: 1_000_000))
         }
 
-        if let q = polishQuality {
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
-            hasCustomQuality = true
-        } else if hasCustomQuality {
-            // VTSession.h: 传入 NULL (nil) 恢复默认行为，解除静止精修设定的固定 QP 约束。
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: nil)
+        if let targetQP = polishMaxQP {
+            let clampedMax = max(4, min(51, targetQP))
+            let clampedMin = min(clampedMax, max(4, plan.tier.motionMinQP - 2))
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: clampedMin as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: clampedMax as CFNumber)
+            hasPolishQPOverride = true
+        } else if hasPolishQPOverride {
+            // 恢复当前画质档位的动态帧 QP 上下界（传入显式数值 0..51，避免传 nil 报 -12902 参数错误）
             applyRateControlProperties(plan.tier)
-            hasCustomQuality = false
+            hasPolishQPOverride = false
         }
 
         var frameProps: CFDictionary?
@@ -171,10 +173,9 @@ public final class HardwareVideoEncoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-        // 高码率 4K/5K 实时桌面优先避免积压，保留全尺寸和色度请求。
-        let highResolution = plan.tier.usesChroma444 && max(plan.width, plan.height) >= 3840
+        // Apple Silicon Media Engine 硬编 4K/5K 60fps 余量充裕，始终启用精细 RDO 画质优先模式以最大化文字与暗部清晰度。
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                             value: highResolution ? kCFBooleanTrue : kCFBooleanFalse)
+                             value: kCFBooleanFalse)
 
         // 显式写入 sRGB / Rec.709 色彩空间，消除远程桌面偏灰偏暗问题
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCMFormatDescriptionColorPrimaries_ITU_R_709_2)
@@ -189,14 +190,24 @@ public final class HardwareVideoEncoder {
             key: kVTCompressionPropertyKey_AverageBitRate,
             value: tier.targetAverageBitrate as CFNumber
         )
-        // 采用 1.5 秒弹性平滑窗口：允许桌面整屏切换那几帧平滑借用余量，避免单帧被压爆到 QP 51 马赛克
-        let windowSeconds: Double = 1.5
+        let windowSeconds: Double = tier.is5MCappedTier ? 1.5 : 2.0
         let windowBytes = Int(Double(tier.peakBytesPerSecond) * windowSeconds)
         let limits: [CFNumber] = [windowBytes as CFNumber, windowSeconds as CFNumber]
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_DataRateLimits,
             value: limits as CFArray
+        )
+        // 写入硬件量化上下界：高码率档强制低 MaxAllowedFrameQP，促使编码器主动投入基础带宽提升动态与局部文字锐度
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_MinAllowedFrameQP,
+            value: tier.motionMinQP as CFNumber
+        )
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_MaxAllowedFrameQP,
+            value: tier.motionMaxQP as CFNumber
         )
         VTSessionSetProperty(
             session,
@@ -221,7 +232,7 @@ public final class HardwareVideoEncoder {
             session = nil
         }
         configuredPlan = nil
-        hasCustomQuality = false
+        hasPolishQPOverride = false
         pendingFrames = 0
         lastSubmittedPTS = nil
         sessionGeneration &+= 1

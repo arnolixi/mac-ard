@@ -8,8 +8,6 @@ public struct ScreenWallView: View {
     public let onConfigurePeer: (RemotePeerSession) -> Void
     public let onShowAddManualHost: () -> Void
 
-    @State private var cardMinWidth: Double = 340
-
     public init(
         fleet: FleetStore,
         onOpenRemoteWindow: @escaping (RemotePeerSession) -> Void,
@@ -33,7 +31,7 @@ public struct ScreenWallView: View {
             } else {
                 ScrollView {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: cardMinWidth, maximum: cardMinWidth * 1.5), spacing: 14)],
+                        columns: [GridItem(.adaptive(minimum: 320, maximum: 480), spacing: 14)],
                         spacing: 14
                     ) {
                         ForEach(displayedPeers) { peer in
@@ -60,35 +58,25 @@ public struct ScreenWallView: View {
     }
 
     private var minimalSubheader: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 10) {
             Text("节点 · \(displayedPeers.count)")
                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)
 
             Spacer()
 
-            HStack(spacing: 6) {
-                Image(systemName: "square.grid.3x3")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-                Slider(value: $cardMinWidth, in: 240...540)
-                    .controlSize(.mini)
-                    .frame(width: 105)
-                Image(systemName: "rectangle")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-            }
-
-            Button {
-                for peer in displayedPeers where !peer.state.isConnected && !peer.passcodeInput.isEmpty {
-                    peer.connect()
+            if displayedPeers.contains(where: { !$0.state.isConnected && !$0.passcodeInput.isEmpty }) {
+                Button {
+                    for peer in displayedPeers where !peer.state.isConnected && !peer.passcodeInput.isEmpty {
+                        peer.connect()
+                    }
+                } label: {
+                    Text("全部连接")
+                        .font(.system(size: 11.5, weight: .medium))
                 }
-            } label: {
-                Text("全部连接")
-                    .font(.system(size: 11.5, weight: .medium))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
 
             Button {
                 onShowAddManualHost()
@@ -96,7 +84,7 @@ public struct ScreenWallView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "plus")
                         .font(.system(size: 10, weight: .semibold))
-                    Text("远程 IP")
+                    Text("添加节点")
                         .font(.system(size: 11.5, weight: .medium))
                 }
             }
@@ -131,9 +119,17 @@ public struct ScreenWallView: View {
 
 private struct MinimalScreenTileCard: View {
     @ObservedObject var peer: RemotePeerSession
+    @ObservedObject private var liveMetrics: VideoLiveMetrics
     let onOpenRemote: () -> Void
     let onConfigure: () -> Void
     @State private var isHovered = false
+
+    init(peer: RemotePeerSession, onOpenRemote: @escaping () -> Void, onConfigure: @escaping () -> Void) {
+        self.peer = peer
+        self.liveMetrics = peer.liveMetrics
+        self.onOpenRemote = onOpenRemote
+        self.onConfigure = onConfigure
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -150,18 +146,18 @@ private struct MinimalScreenTileCard: View {
                     VStack {
                         HStack(spacing: 6) {
                             if peer.telemetry?.curtainModeActive == true {
-                                Text("窗帘锁屏")
+                                Text(peer.telemetry?.virtualDisplayActive == true ? "隐私虚拟屏" : "防窥黑屏")
                                     .font(.system(size: 10, weight: .medium))
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2.5)
-                                    .background(MinimalTheme.warningAmber.opacity(0.88), in: Capsule())
+                                    .background(MinimalTheme.onlineGreen.opacity(0.88), in: Capsule())
                                     .foregroundStyle(.black)
                             }
                             Spacer()
-                            Text(String(format: "%.2f Mbps · %.0f fps", peer.videoRates.mbps, peer.videoRates.fps))
+                            Text(String(format: "%.2f Mbps · %.0f fps", liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps))
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                                 .lineLimit(1)
-                                .help("视频使用 \(peer.videoUsesUDP ? "UDP" : "TCP")，近期实收视频码率和接收帧率在桌面静止时可降至零")
+                                .help("视频使用 \(liveMetrics.videoUsesUDP ? "UDP" : "TCP")，近期实收视频码率和接收帧率在桌面静止时可降至零")
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2.5)
                                 .background(.black.opacity(0.55), in: Capsule())
@@ -188,12 +184,12 @@ private struct MinimalScreenTileCard: View {
                 Spacer()
 
                 if let t = peer.telemetry {
-                    let res = peer.videoFormat.map { "\($0.encodedWidth)×\($0.encodedHeight)" } ?? ""
+                    let res = liveMetrics.videoFormat.map { "\($0.encodedWidth)×\($0.encodedHeight)" } ?? ""
                     Text(String(format: "%.0f%% · %.1fG%@", t.cpuUsagePercent, t.memoryUsedGB, res.isEmpty ? "" : " · \(res)"))
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .help(peer.videoFormat.map { "视频编码 \(res) 像素，远程桌面 \($0.logicalWidth)×\($0.logicalHeight) 逻辑点" } ?? "")
+                        .help(liveMetrics.videoFormat.map { "视频编码 \(res) 像素，远程桌面 \($0.logicalWidth)×\($0.logicalHeight) 逻辑点" } ?? "")
                 }
 
                 DeviceConfigurationButton(action: onConfigure)
@@ -227,9 +223,6 @@ private struct MinimalScreenTileCard: View {
         }
         .onAppear {
             peer.setWallPreviewSubscribed(true)
-            if peer.isLocalMachine && peer.state == .disconnected {
-                peer.connect()
-            }
         }
         .onDisappear {
             peer.setWallPreviewSubscribed(false)

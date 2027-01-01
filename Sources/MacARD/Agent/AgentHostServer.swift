@@ -15,7 +15,12 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     @Published public private(set) var connectedClientNames: [String] = []
     @Published public private(set) var lastError: String?
 
-    private let serverQueue = DispatchQueue(label: "com.macard.agent.server", qos: .userInteractive)
+    private static let serverQueueKey = DispatchSpecificKey<UInt8>()
+    private let serverQueue: DispatchQueue = {
+        let q = DispatchQueue(label: "com.macard.agent.server", qos: .userInteractive)
+        q.setSpecific(key: serverQueueKey, value: 1)
+        return q
+    }()
     private var listener: NWListener?
     private var clients: [UUID: ClientSession] = [:]
     private lazy var videoListener = UDPVideoListener(queue: serverQueue) { [weak self] id in
@@ -28,6 +33,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private let inputInjector = InputInjector()
     private var activeCaptureDisplayID: UInt32?
     private var isAutoSwitchingVirtualDisplay = false
+    private var privacyShieldVirtualActive = false
+    private var manualPhysicalDisplayOverride = false
     private var activeVideoTier: StreamQualityTier = .idle
     private let backpressureLock = NSLock()
     private var canEncodeVideoFrame = false
@@ -51,39 +58,71 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 当检测到远程物理屏幕关闭电源、合盖或休眠无帧时，自动创建原生 2K HiDPI 虚拟显示屏接管主桌面
+    /// 当检测到远程物理屏幕关闭电源、合盖或休眠无帧时，不主动点亮物理屏幕，异步挂载原生 2K HiDPI 虚拟显示屏接管主桌面
     private func handlePhysicalDisplayUnavailable() {
         serverQueue.async { [weak self] in
             guard let self, !self.isAutoSwitchingVirtualDisplay else { return }
             guard !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive else { return }
-            let hasActiveViewers = self.clients.values.contains { $0.isAuthenticated && $0.streamRequest.tier != .idle }
-            guard hasActiveViewers else { return }
+            let hasInteractiveViewers = self.clients.values.contains {
+                $0.isAuthenticated && $0.streamRequest.tier != .idle && $0.streamRequest.tier != .wallPreview
+            }
+            let hasAnyViewers = self.clients.values.contains {
+                $0.isAuthenticated && $0.streamRequest.tier != .idle
+            }
+            guard hasAnyViewers else { return }
 
-            self.isAutoSwitchingVirtualDisplay = true
-            // 先尝试一次瞬间硬件唤醒；若 350ms 后仍无可用亮屏，立即挂载虚拟显示屏
-            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
-            self.serverQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self else { return }
-                defer { self.isAutoSwitchingVirtualDisplay = false }
-                if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
-                    let (ok, vID, _) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
+            let applyPrivacyShield = hasInteractiveViewers
+                && AppSettings.shared.defaultPrivacyVirtualDisplay
+                && !self.manualPhysicalDisplayOverride
+            self.activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: applyPrivacyShield, resetClientDisplaySelection: true)
+        }
+    }
+
+    /// 先确保主线程纯黑防窥遮罩置顶就绪，再在虚拟屏专用队列异步完成 260ms WindowServer 注册，0ms 阻塞 serverQueue
+    private func activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: Bool, resetClientDisplaySelection: Bool) {
+        guard !isAutoSwitchingVirtualDisplay, !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive else { return }
+        isAutoSwitchingVirtualDisplay = true
+        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+
+        let mountBlock = { [weak self] in
+            VirtualDisplayAndPowerManager.shared.enableVirtualDisplayAsync(role: .primaryTakeover) { [weak self] ok, vID, _ in
+                self?.serverQueue.async {
+                    guard let self else { return }
+                    self.isAutoSwitchingVirtualDisplay = false
+                    let stillHasViewers = self.clients.values.contains { $0.isAuthenticated && $0.streamRequest.tier != .idle }
+                    guard stillHasViewers else {
+                        CurtainOverlayController.shared.setActive(false)
+                        VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+                        return
+                    }
                     if ok && vID != 0 {
                         self.activeCaptureDisplayID = vID
-                        for client in self.clients.values where client.isAuthenticated {
-                            client.streamRequest = StreamConfigRequest(
-                                tier: client.streamRequest.tier,
-                                displayID: nil,
-                                viewportPixelWidth: client.streamRequest.viewportPixelWidth,
-                                viewportPixelHeight: client.streamRequest.viewportPixelHeight,
-                                preferHEVC: client.streamRequest.preferHEVC,
-                                forceKeyFrame: true
-                            )
+                        if resetClientDisplaySelection {
+                            for client in self.clients.values where client.isAuthenticated {
+                                client.streamRequest = StreamConfigRequest(
+                                    tier: client.streamRequest.tier,
+                                    displayID: nil,
+                                    viewportPixelWidth: client.streamRequest.viewportPixelWidth,
+                                    viewportPixelHeight: client.streamRequest.viewportPixelHeight,
+                                    preferHEVC: client.streamRequest.preferHEVC,
+                                    forceKeyFrame: true
+                                )
+                            }
                         }
                     }
+                    self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                    self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
                 }
-                self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
-                self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
             }
+        }
+
+        if applyPrivacyShield {
+            privacyShieldVirtualActive = true
+            CurtainOverlayController.shared.setActive(true, stealthPureBlack: true) {
+                mountBlock()
+            }
+        } else {
+            mountBlock()
         }
     }
 
@@ -104,6 +143,17 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     public func stop() {
         serverQueue.async { [weak self] in
             self?.stopOnQueue()
+        }
+    }
+
+    /// 进程退出时同步停止被控服务并恢复物理显示器拓扑，确保虚拟屏镜像无残留
+    public func stopSynchronously() {
+        if DispatchQueue.getSpecific(key: Self.serverQueueKey) != nil {
+            stopOnQueue()
+        } else {
+            serverQueue.sync {
+                self.stopOnQueue()
+            }
         }
     }
 
@@ -219,6 +269,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
         clients.removeAll()
         activeCaptureDisplayID = nil
+        privacyShieldVirtualActive = false
+        manualPhysicalDisplayOverride = false
         activeVideoTier = .idle
         refreshGlobalBackpressureOnQueue()
 
@@ -227,6 +279,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         listener = nil
 
         capturer.stopCapture()
+        inputInjector.resetAllInputState()
         CurtainOverlayController.shared.setActive(false)
         VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
         VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
@@ -380,50 +433,63 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         case let .adminAction(req):
             guard client.isAuthenticated else { return }
+            let clientId = client.id
             let previousVirtualID = VirtualDisplayAndPowerManager.shared.virtualDisplayID
-            let (ok, msg) = SystemMetricsAndShellService.shared.performAdminAction(req) { [weak self] enabled, text in
-                CurtainOverlayController.shared.setActive(enabled, message: text)
-                self?.serverQueue.asyncAfter(deadline: .now() + 0.15) {
-                    guard let self else { return }
-                    self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
-                }
+            if req.action == .disableVirtualDisplay || req.action == .wakeDisplay {
+                manualPhysicalDisplayOverride = true
+                privacyShieldVirtualActive = false
+            } else if req.action == .sleepDisplay || req.action == .enableVirtualDisplayMain || req.action == .enableVirtualDisplayExtended {
+                manualPhysicalDisplayOverride = false
+                privacyShieldVirtualActive = true
             }
-            client.sendControl(.adminActionResult(success: ok, message: msg))
-            // 若切换了虚拟显示屏或唤醒状态，自动刷新抓屏流与显示器列表遥测
-            switch req.action {
-            case .enableVirtualDisplayMain, .enableVirtualDisplayExtended, .disableVirtualDisplay, .wakeDisplay, .sleepDisplay:
-                if req.action == .enableVirtualDisplayMain || req.action == .sleepDisplay {
-                    for session in clients.values where session.isAuthenticated {
-                        session.streamRequest = StreamConfigRequest(
-                            tier: session.streamRequest.tier,
-                            displayID: nil,
-                            viewportPixelWidth: session.streamRequest.viewportPixelWidth,
-                            viewportPixelHeight: session.streamRequest.viewportPixelHeight,
-                            preferHEVC: session.streamRequest.preferHEVC,
-                            forceKeyFrame: true
-                        )
-                    }
-                } else if req.action == .disableVirtualDisplay {
-                    for session in clients.values where session.isAuthenticated {
-                        if session.id == client.id || (previousVirtualID != nil && session.streamRequest.displayID == previousVirtualID) {
-                            session.streamRequest = StreamConfigRequest(
-                                tier: session.streamRequest.tier,
-                                displayID: nil,
-                                viewportPixelWidth: session.streamRequest.viewportPixelWidth,
-                                viewportPixelHeight: session.streamRequest.viewportPixelHeight,
-                                preferHEVC: session.streamRequest.preferHEVC,
-                                forceKeyFrame: true
-                            )
-                        }
+            // 在后台线程执行可能涉及虚拟显示器注册等待的管控指令，避免阻塞 serverQueue
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let (ok, msg) = SystemMetricsAndShellService.shared.performAdminAction(req) { [weak self] enabled, text, stealthBlack in
+                    CurtainOverlayController.shared.setActive(enabled, message: text, stealthPureBlack: stealthBlack)
+                    self?.serverQueue.asyncAfter(deadline: .now() + 0.12) {
+                        guard let self else { return }
+                        self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
                     }
                 }
-                serverQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                self?.serverQueue.async { [weak self] in
                     guard let self else { return }
-                    self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
-                    self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+                    self.clients[clientId]?.sendControl(.adminActionResult(success: ok, message: msg))
+                    switch req.action {
+                    case .enableVirtualDisplayMain, .enableVirtualDisplayExtended, .disableVirtualDisplay, .wakeDisplay, .sleepDisplay:
+                        if req.action == .enableVirtualDisplayMain || req.action == .enableVirtualDisplayExtended || req.action == .sleepDisplay {
+                            for session in self.clients.values where session.isAuthenticated {
+                                session.streamRequest = StreamConfigRequest(
+                                    tier: session.streamRequest.tier,
+                                    displayID: nil,
+                                    viewportPixelWidth: session.streamRequest.viewportPixelWidth,
+                                    viewportPixelHeight: session.streamRequest.viewportPixelHeight,
+                                    preferHEVC: session.streamRequest.preferHEVC,
+                                    forceKeyFrame: true
+                                )
+                            }
+                        } else if req.action == .disableVirtualDisplay || req.action == .wakeDisplay {
+                            for session in self.clients.values where session.isAuthenticated {
+                                if session.id == clientId || (previousVirtualID != nil && session.streamRequest.displayID == previousVirtualID) {
+                                    session.streamRequest = StreamConfigRequest(
+                                        tier: session.streamRequest.tier,
+                                        displayID: nil,
+                                        viewportPixelWidth: session.streamRequest.viewportPixelWidth,
+                                        viewportPixelHeight: session.streamRequest.viewportPixelHeight,
+                                        preferHEVC: session.streamRequest.preferHEVC,
+                                        forceKeyFrame: true
+                                    )
+                                }
+                            }
+                        }
+                        self.serverQueue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                            guard let self else { return }
+                            self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
+                            self.reconcileCaptureStreamOnQueue(forceKeyFrame: true, forceRestart: true)
+                        }
+                    default:
+                        break
+                    }
                 }
-            default:
-                break
             }
 
         case let .fileOffer(offer):
@@ -494,6 +560,9 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
 
         if authedClients.isEmpty {
+            privacyShieldVirtualActive = false
+            manualPhysicalDisplayOverride = false
+            inputInjector.resetAllInputState()
             telemetryTimer?.cancel()
             telemetryTimer = nil
             if let token = clipboardToken {
@@ -515,12 +584,59 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
     private func reconcileCaptureStreamOnQueue(forceKeyFrame: Bool, forceRestart: Bool = false) {
         let requests = clients.values.filter(\.isAuthenticated).map(\.streamRequest)
-        let hasViewers = requests.contains { $0.tier != .idle }
-        // 先通过 IOKit 唤醒休眠的显示管线；若机器无物理屏或物理屏关闭无法点亮，立即自动挂载原生虚拟显示屏
-        VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(hasViewers)
-        if hasViewers && VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
-            _ = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
-            broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
+        let hasInteractiveRemoteViewers = requests.contains { $0.tier != .idle && $0.tier != .wallPreview }
+        let hasAnyViewers = requests.contains { $0.tier != .idle }
+
+        if hasInteractiveRemoteViewers {
+            let usePrivacyVirtual = AppSettings.shared.defaultPrivacyVirtualDisplay && !manualPhysicalDisplayOverride
+            if usePrivacyVirtual {
+                // 正式打开独立远控窗口：默认不唤醒物理屏，先置顶零发光纯黑遮罩，再异步挂载 2K HiDPI 虚拟主屏接管桌面
+                privacyShieldVirtualActive = true
+                VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+                if !CurtainOverlayController.shared.isActive {
+                    CurtainOverlayController.shared.setActive(true, stealthPureBlack: true)
+                }
+                if !VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
+                    activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: true, resetClientDisplaySelection: false)
+                    return
+                }
+            } else {
+                privacyShieldVirtualActive = false
+                if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
+                    activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: false, resetClientDisplaySelection: false)
+                    return
+                }
+            }
+        } else if hasAnyViewers {
+            // 仅有主控台「屏幕墙」低帧率被动预览：不主动黑屏干扰被控机本地正在使用的人，仅在物理屏休眠/无头时挂载虚拟屏兜底
+            manualPhysicalDisplayOverride = false
+            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+            if CurtainOverlayController.shared.isActive {
+                CurtainOverlayController.shared.setActive(false)
+            }
+            if privacyShieldVirtualActive {
+                privacyShieldVirtualActive = false
+                VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+                broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())
+            }
+            if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
+                activateVirtualDisplayNonBlockingOnQueue(applyPrivacyShield: false, resetClientDisplaySelection: false)
+                return
+            }
+        } else {
+            privacyShieldVirtualActive = false
+            manualPhysicalDisplayOverride = false
+            if CurtainOverlayController.shared.isActive {
+                CurtainOverlayController.shared.setActive(false)
+            }
+            if VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive {
+                VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+            }
+            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+        }
+
+        if isAutoSwitchingVirtualDisplay && hasAnyViewers {
+            return
         }
 
         let merged = StreamConfigRequest.merged(
@@ -535,6 +651,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         if let merged {
             capturer.applyConfiguration(merged, forceRestartStream: forceRestart)
         } else {
+            inputInjector.resetAllInputState()
             capturer.stopCapture()
         }
     }
@@ -562,11 +679,12 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
     private func refreshGlobalBackpressureOnQueue() {
         let byteLimit = activeVideoTier.maxInFlightBytesWatermark
+        let frameLimit = activeVideoTier.maxInFlightFramesWatermark
         let canEncode = activeVideoTier != .idle && clients.values.allSatisfy { client in
             guard client.isAuthenticated, client.streamRequest.tier != .idle else { return true }
             let frames = client.inFlightVideoFrames + (client.udp?.inFlightFrames ?? 0)
             let bytes = client.inFlightVideoBytes + (client.udp?.inFlightBytes ?? 0)
-            return frames < 4 && bytes < byteLimit
+            return frames < frameLimit && bytes < byteLimit
         }
         backpressureLock.withLock { canEncodeVideoFrame = canEncode }
     }
@@ -636,11 +754,15 @@ private final class ClientSession {
     private var isClosed = false
     private(set) var inFlightVideoFrames = 0
     private(set) var inFlightVideoBytes = 0
+    private static let maxAllowedFileBytes: Int64 = 16 * 1024 * 1024 * 1024 // 16 GB 单文件保护上限
     private var incomingFiles: [UUID: IncomingFileContext] = [:]
 
     private struct IncomingFileContext {
         let fileURL: URL
         let handle: FileHandle
+        let expectedBytes: Int64
+        var receivedBytes: Int64 = 0
+        var writeError: String?
     }
 
     init(id: UUID, connection: NWConnection, challengeNonce: String, queue: DispatchQueue) {
@@ -716,6 +838,9 @@ private final class ClientSession {
     // MARK: - Streaming File Receiver
 
     func beginIncomingFile(_ offer: FileTransferOffer) -> String? {
+        guard offer.totalBytes >= 0, offer.totalBytes <= Self.maxAllowedFileBytes else {
+            return "文件大小非法或超过上限"
+        }
         guard let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
             return "无法定位被控端 Downloads 目录"
         }
@@ -735,29 +860,69 @@ private final class ClientSession {
 
         FileManager.default.createFile(atPath: destURL.path, contents: nil)
         guard let handle = try? FileHandle(forWritingTo: destURL) else {
+            try? FileManager.default.removeItem(at: destURL)
             return "无法创建接收文件: \(destURL.lastPathComponent)"
         }
-        incomingFiles[offer.transferId] = IncomingFileContext(fileURL: destURL, handle: handle)
+        incomingFiles[offer.transferId] = IncomingFileContext(
+            fileURL: destURL,
+            handle: handle,
+            expectedBytes: offer.totalBytes
+        )
         return nil
     }
 
     func writeIncomingFileChunk(_ chunk: FileChunkPacket) {
-        guard let ctx = incomingFiles[chunk.transferId] else { return }
-        try? ctx.handle.write(contentsOf: chunk.data)
+        guard var ctx = incomingFiles[chunk.transferId], ctx.writeError == nil else { return }
+        let nextTotal = ctx.receivedBytes + Int64(chunk.data.count)
+        if ctx.expectedBytes > 0 && nextTotal > ctx.expectedBytes {
+            ctx.writeError = "接收字节数超出文件声明大小"
+            incomingFiles[chunk.transferId] = ctx
+            return
+        }
+        do {
+            try ctx.handle.write(contentsOf: chunk.data)
+            ctx.receivedBytes = nextTotal
+        } catch {
+            ctx.writeError = "写入磁盘失败: \(error.localizedDescription)"
+        }
+        incomingFiles[chunk.transferId] = ctx
     }
 
     func finishIncomingFile(transferId: UUID) -> FileTransferStatus {
         guard let ctx = incomingFiles.removeValue(forKey: transferId) else {
             return FileTransferStatus(transferId: transferId, finished: true, savedPath: nil, errorMessage: "未找到传输上下文")
         }
-        try? ctx.handle.synchronize()
-        try? ctx.handle.close()
-        return FileTransferStatus(transferId: transferId, finished: true, savedPath: ctx.fileURL.path, errorMessage: nil)
+        if let err = ctx.writeError {
+            try? ctx.handle.close()
+            try? FileManager.default.removeItem(at: ctx.fileURL)
+            return FileTransferStatus(transferId: transferId, finished: true, savedPath: nil, errorMessage: err)
+        }
+        if ctx.expectedBytes > 0 && ctx.receivedBytes != ctx.expectedBytes {
+            try? ctx.handle.close()
+            try? FileManager.default.removeItem(at: ctx.fileURL)
+            return FileTransferStatus(
+                transferId: transferId,
+                finished: true,
+                savedPath: nil,
+                errorMessage: "文件校验不完整 (\(ctx.receivedBytes)/\(ctx.expectedBytes) 字节)"
+            )
+        }
+        do {
+            try ctx.handle.synchronize()
+            try ctx.handle.close()
+            return FileTransferStatus(transferId: transferId, finished: true, savedPath: ctx.fileURL.path, errorMessage: nil)
+        } catch {
+            try? ctx.handle.close()
+            try? FileManager.default.removeItem(at: ctx.fileURL)
+            return FileTransferStatus(transferId: transferId, finished: true, savedPath: nil, errorMessage: error.localizedDescription)
+        }
     }
 
     private func closeAllFileHandles() {
         for ctx in incomingFiles.values {
             try? ctx.handle.close()
+            // 会话中途异常断开未完成 fileFinish 的半截残损文件自动清理，避免污染 Downloads
+            try? FileManager.default.removeItem(at: ctx.fileURL)
         }
         incomingFiles.removeAll()
     }

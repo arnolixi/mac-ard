@@ -520,6 +520,8 @@ private struct PreferencesDetailPane: View {
                     }
                 ))
 
+                Toggle("远控接入时默认使用隐私虚拟屏（不点亮物理屏、纯黑防窥保护隐私）", isOn: $settings.defaultPrivacyVirtualDisplay)
+
                 HStack {
                     TextField("访问配对码", text: $settings.accessPasscode)
                         .font(.system(.body, design: .monospaced))

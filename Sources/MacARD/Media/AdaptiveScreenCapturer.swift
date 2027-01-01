@@ -195,7 +195,9 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(plan.tier.maxFPS))
             config.pixelFormat = plan.tier.usesChroma444 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             config.colorSpaceName = CGColorSpace.sRGB
-            if plan.tier.usesChroma444 { config.captureResolution = .best }
+            if plan.tier != .wallPreview {
+                config.captureResolution = .best
+            }
             config.showsCursor = true
             // 静止补帧会保留最近一帧，为采集和异步编码各留一个缓冲。
             config.queueDepth = 3
@@ -277,10 +279,12 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
 
     // MARK: - Still-Frame Polish & Dead Display Watchdog
 
-    /// 停止变化后分两次补发，拥塞时等待编码前的背压解除。
+    /// 停止变化后分两次压低硬件 MaxAllowedFrameQP 补发超清残差帧，拥塞时等待编码前的背压解除。
     private func scheduleStillFramePolishPass() {
         polishWorkItem?.cancel()
         deepPolishWorkItem?.cancel()
+        guard let tier = activePlan?.tier, tier != .idle, tier != .wallPreview else { return }
+        let qps = tier.stillPolishQPs
 
         let stage1 = DispatchWorkItem { [weak self] in
             guard let self, let buf = self.lastCompletePixelBuffer else { return }
@@ -290,10 +294,10 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             }
             let pts1 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 1, timescale: 120))
             self.lastCompletePTS = pts1
-            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1, quality: 0.85)
+            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts1, maxQP: qps.stage1)
         }
         polishWorkItem = stage1
-        captureQueue.asyncAfter(deadline: .now() + 0.20, execute: stage1)
+        captureQueue.asyncAfter(deadline: .now() + 0.14, execute: stage1)
 
         let stage2 = DispatchWorkItem { [weak self] in
             guard let self, let buf = self.lastCompletePixelBuffer else { return }
@@ -302,10 +306,10 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
             }
             let pts2 = CMTimeAdd(self.lastCompletePTS, CMTime(value: 2, timescale: 120))
             self.lastCompletePTS = pts2
-            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2, quality: 0.95)
+            self.encoder.encodeStillPolishFrame(pixelBuffer: buf, presentationTime: pts2, maxQP: qps.stage2)
         }
         deepPolishWorkItem = stage2
-        captureQueue.asyncAfter(deadline: .now() + 0.62, execute: stage2)
+        captureQueue.asyncAfter(deadline: .now() + 0.42, execute: stage2)
     }
 
     private func scheduleDeadPhysicalDisplayWatchdog(for watchedStream: SCStream, displayID: UInt32) {

@@ -3,34 +3,28 @@ import ARDCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 窗口与全屏共用会话操作，显示和传输偏好统一在设备配置中管理。
+/// 远程桌面主会话视图：
+/// - 全屏彻底零黑边铺满，废除与 macOS 系统顶栏打架的顶部隐藏条，统一由侧边可拖拽「极简悬浮球 (RemoteFloatingOrbView)」承载实时连接仪表、远程系统快捷键与画质快切
+/// - 窗口模式保留清爽极简顶栏，并支持随时显示/隐藏侧边快捷悬浮球
 public struct RemoteSessionWindowView: View {
     @ObservedObject public var session: RemotePeerSession
+    @ObservedObject private var permissions = PermissionsManager.shared
 
-    @State private var controlModeEnabled: Bool
+    @AppStorage("macard.floatingOrb.visibleInWindow") private var showOrbInWindow: Bool = true
+    @State private var controlModeEnabled: Bool = true
     @State private var showingDeviceConfiguration = false
     @State private var remoteLogicalSize: CGSize = .zero
     @State private var isFullScreen: Bool = false
-    @State private var showFullScreenHUD: Bool = false
-    @State private var isHoveringHUD: Bool = false
     @State private var hasAutoSizedWindow = false
     @State private var hostNSWindow: NSWindow?
-    @State private var showingMessagePrompt = false
-    @State private var adminMessageText = ""
     @State private var showingFileImporter = false
 
     public init(session: RemotePeerSession) {
         self.session = session
-        _controlModeEnabled = State(initialValue: !session.isLocalMachine)
     }
 
     private var scalingMode: CanvasScalingMode {
         session.devicePreferences.scalingMode ?? (isFullScreen ? .fillScreen : .aspectFit)
-    }
-
-    private var fullScreenHUDVisible: Bool {
-        // 断线后画布无法响应顶部悬停，保留配置与退出全屏入口。
-        isFullScreen && (showFullScreenHUD || !session.state.isConnected)
     }
 
     public var body: some View {
@@ -57,34 +51,51 @@ public struct RemoteSessionWindowView: View {
                     },
                     onDroppedFiles: { urls in
                         uploadFiles(urls)
-                    },
-                    onTopEdgeHoverChanged: { nearTop in
-                        guard isFullScreen else { return }
-                        if nearTop {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                showFullScreenHUD = true
-                            }
-                        } else if !isHoveringHUD {
-                            scheduleHideFullScreenHUD(delay: 0.35)
-                        }
                     }
                 )
                 .ignoresSafeArea(.all)
+
+                // 全屏下始终启用侧边悬浮球；窗口模式下默认启用且可在顶栏一键开关
+                if isFullScreen || showOrbInWindow {
+                    RemoteFloatingOrbView(
+                        session: session,
+                        controlModeEnabled: $controlModeEnabled,
+                        isFullScreen: isFullScreen,
+                        currentScalingMode: scalingMode,
+                        onToggleFullScreen: {
+                            hostNSWindow?.toggleFullScreen(nil)
+                        },
+                        onOpenDeviceConfiguration: {
+                            showingDeviceConfiguration = true
+                        },
+                        onOpenFileImporter: {
+                            showingFileImporter = true
+                        }
+                    )
+                    .zIndex(25)
+                }
             } else {
                 connectionOverlay
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
 
-            if fullScreenHUDVisible {
-                fullScreenFloatingHUD
-                    .padding(.top, 10)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(20)
+                if isFullScreen {
+                    HStack {
+                        Spacer()
+                        Button("退出全屏") {
+                            hostNSWindow?.toggleFullScreen(nil)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .padding(18)
+                    }
+                }
             }
 
             floatingStatusToasts
-                .padding(.top, fullScreenHUDVisible ? 54 : 10)
+                .padding(.top, 14)
+                .allowsHitTesting(false)
         }
+        .coordinateSpace(name: "RemoteSessionSpace")
         .ignoresSafeArea(.all)
         .background(FullScreenWindowObserver(
             onWindowResolved: { win in
@@ -103,16 +114,22 @@ public struct RemoteSessionWindowView: View {
             }
         }
         .onAppear {
+            AppLifecycleCoordinator.shared.remoteWindowDidAppear()
+            permissions.refresh()
             if !session.state.isConnected {
                 session.connect()
             }
             session.setRemoteWindowActive(true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            permissions.refresh()
         }
         .onDisappear {
             if let win = hostNSWindow {
                 win.toolbar?.isVisible = true
             }
             session.setRemoteWindowActive(false)
+            AppLifecycleCoordinator.shared.remoteWindowDidDisappear()
         }
         .sheet(isPresented: $showingDeviceConfiguration) {
             DeviceConfigurationSheet(session: session)
@@ -126,17 +143,9 @@ public struct RemoteSessionWindowView: View {
                 uploadFiles(urls)
             }
         }
-        .alert("发送消息到 \(session.displayName)", isPresented: $showingMessagePrompt) {
-            TextField("通知内容", text: $adminMessageText)
-            Button("发送") {
-                session.sendAdminAction(.showMessage, message: adminMessageText)
-                adminMessageText = ""
-            }
-            Button("取消", role: .cancel) {}
-        }
     }
 
-    // MARK: - True Zero-Margin Fullscreen Transition & Floating HUD
+    // MARK: - Fullscreen Transition
 
     private func handleFullScreenTransition(entering: Bool, window: NSWindow?) {
         isFullScreen = entering
@@ -144,13 +153,7 @@ public struct RemoteSessionWindowView: View {
             window?.toolbar?.isVisible = false
             window?.titleVisibility = .hidden
             window?.titlebarAppearsTransparent = true
-            withAnimation(.easeOut(duration: 0.18)) {
-                showFullScreenHUD = true
-            }
-            scheduleHideFullScreenHUD(delay: 1.8)
         } else {
-            showFullScreenHUD = false
-            isHoveringHUD = false
             window?.toolbar?.isVisible = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 fitWindowToRemoteAspectRatio(remoteLogicalSize)
@@ -158,68 +161,10 @@ public struct RemoteSessionWindowView: View {
         }
     }
 
-    private func scheduleHideFullScreenHUD(delay: TimeInterval) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            if isFullScreen && !isHoveringHUD {
-                withAnimation(.easeIn(duration: 0.18)) {
-                    showFullScreenHUD = false
-                }
-            }
-        }
-    }
-
-    private var fullScreenFloatingHUD: some View {
-        HStack(spacing: 10) {
-            telemetryLabelContent
-
-            Divider()
-                .frame(height: 14)
-
-            sessionControls
-
-            Button {
-                hostNSWindow?.toggleFullScreen(nil)
-            } label: {
-                Image(systemName: "arrow.down.right.and.arrow.up.left")
-                    .font(.system(size: 11, weight: .semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("退出全屏 (⌃⌘F)")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
-        .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
-        .onHover { hovering in
-            isHoveringHUD = hovering
-            if !hovering {
-                scheduleHideFullScreenHUD(delay: 0.45)
-            }
-        }
-    }
-
-    // MARK: - Floating Minimal Toasts
+    // MARK: - Non-Intrusive Transient Toasts (File Progress & Status Banners)
 
     private var floatingStatusToasts: some View {
         VStack(spacing: 6) {
-            if session.isLocalMachine && controlModeEnabled {
-                HStack(spacing: 8) {
-                    MinimalStatusDot(color: MinimalTheme.warningAmber, size: 6)
-                    Text("本机控制已开启 · 按 ⌃⌥⌘Esc 释放")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Button("仅观察") {
-                        controlModeEnabled = false
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(.ultraThinMaterial, in: Capsule())
-            }
-
             if let progress = session.fileTransferProgress {
                 HStack(spacing: 8) {
                     ProgressView(value: progress)
@@ -244,47 +189,12 @@ public struct RemoteSessionWindowView: View {
         }
     }
 
-    private var telemetryLabelContent: some View {
-        HStack(spacing: 7) {
-            MinimalStatusDot(
-                color: session.state.isConnected ? MinimalTheme.onlineGreen : MinimalTheme.warningAmber,
-                size: 6
-            )
-            Text(session.displayName)
-                .font(.system(size: 12, weight: .semibold))
-                .lineLimit(1)
-
-            if session.state.isConnected {
-                Text("·")
-                    .foregroundStyle(.tertiary)
-                if let format = session.videoFormat {
-                    let codec = format.codec == .hevc ? "HEVC" : "H.264"
-                    let pixels = "\(format.encodedWidth)×\(format.encodedHeight)"
-                    let logical = "\(format.logicalWidth)×\(format.logicalHeight)"
-                    let hiDPI = session.currentDisplay?.isHiDPI == true ? " HiDPI" : ""
-                    let rtt = session.pingRTTMs > 0 ? "\(session.pingRTTMs) ms" : "— ms"
-                    let rates = String(format: "%.2f Mbps · %.0f fps", session.videoRates.mbps, session.videoRates.fps)
-                    let transport = session.videoUsesUDP ? "UDP" : "TCP"
-                    Text("\(transport) · \(codec) · \(pixels) · \(rates) · \(rtt)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .help("视频使用 \(transport)，控制指令使用 TCP。\n视频编码 \(pixels) 像素，远程桌面 \(logical) 逻辑点\(hiDPI)\n显示近期实收视频码率、接收帧率和往返延迟。静止时码率和帧率可降至零。")
-                } else {
-                    Text("等待视频…")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
     // MARK: - Window Mode Unified Minimal Toolbar
 
     @ToolbarContentBuilder
     private var remoteMinimalToolbar: some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            telemetryLabelContent
+            SessionTelemetryLabelView(session: session, liveMetrics: session.liveMetrics)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 4)
                 .background(MinimalTheme.cardFill, in: Capsule())
@@ -292,104 +202,39 @@ public struct RemoteSessionWindowView: View {
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
-            sessionControls
-        }
-    }
+            Picker("远程模式", selection: $controlModeEnabled) {
+                Image(systemName: "eye").accessibilityLabel("仅观察").tag(false)
+                Image(systemName: "cursorarrow").accessibilityLabel("控制").tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 68)
+            .help(controlModeEnabled ? "键鼠控制中，按 ⌃⌥⌘Esc 切换为仅观察" : "仅观察")
+            .disabled(!session.state.isConnected)
 
-    @ViewBuilder
-    private var sessionControls: some View {
-        Picker("远程模式", selection: $controlModeEnabled) {
-            Image(systemName: "eye").accessibilityLabel("仅观察").tag(false)
-            Image(systemName: "cursorarrow").accessibilityLabel("控制").tag(true)
-        }
-        .labelsHidden()
-        .pickerStyle(.segmented)
-        .frame(width: 68)
-        .help(controlModeEnabled ? "键鼠控制中，按 ⌃⌥⌘Esc 切换为仅观察" : "仅观察")
-        .disabled(!session.state.isConnected)
-
-        Button {
-            showingDeviceConfiguration = true
-        } label: {
-            Label("设备配置", systemImage: "gearshape")
-                .labelStyle(.iconOnly)
-        }
-        .help("设备配置")
-
-        Menu {
-            sessionActions
-        } label: {
-            Label("更多操作", systemImage: "ellipsis.circle")
-                .labelStyle(.iconOnly)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .frame(width: 26)
-        .help("更多操作")
-        .disabled(!session.state.isConnected)
-    }
-
-    @ViewBuilder
-    private var sessionActions: some View {
-        if !isFullScreen {
             Button {
-                fitWindowToRemoteAspectRatio(remoteLogicalSize)
+                showOrbInWindow.toggle()
             } label: {
-                Label("本地窗口贴合画面比例", systemImage: "aspectratio")
+                Label("快捷悬浮球", systemImage: showOrbInWindow ? "command.circle.fill" : "command.circle")
+                    .labelStyle(.iconOnly)
             }
-            .disabled(remoteLogicalSize == .zero)
-        }
+            .help(showOrbInWindow ? "隐藏窗口内快捷悬浮球（全屏时自动显示）" : "显示窗口内快捷悬浮球")
 
-        Button {
-            session.requestKeyFrame()
-        } label: {
-            Label("请求关键帧刷新", systemImage: "arrow.clockwise")
-        }
-
-        Menu {
-            Button("切换到左侧桌面 (⌃←)") { switchRemoteDesktopSpace(directionLeft: true) }
-            Button("切换到右侧桌面 (⌃→)") { switchRemoteDesktopSpace(directionLeft: false) }
-            Divider()
-            Button("调度中心 (⌃↑)") { sendRemoteArrowWithControl(keyCode: 126) }
-            Button("聚焦搜索 (⌘Space)") { sendRemoteShortcut(keyCode: 49, modifiers: .maskCommand) }
-            Button("切换应用 (⌘Tab)") { sendRemoteShortcut(keyCode: 48, modifiers: .maskCommand) }
-        } label: {
-            Label("桌面与快捷键", systemImage: "keyboard")
-        }
-
-        Divider()
-
-        Button {
-            showingFileImporter = true
-        } label: {
-            Label("发送文件到 Downloads…", systemImage: "arrow.up.doc")
-        }
-        Button {
-            session.pushClipboardNow()
-        } label: {
-            Label("推送本地剪贴板", systemImage: "clipboard")
-        }
-        .disabled(!session.isClipboardSyncEnabled)
-
-        Button {
-            showingMessagePrompt = true
-        } label: {
-            Label("发送弹窗消息…", systemImage: "message")
-        }
-
-        Divider()
-
-        Menu {
-            let curtainOn = session.telemetry?.curtainModeActive == true
-            Button(curtainOn ? "解除窗帘遮罩" : "开启窗帘遮罩") {
-                session.sendAdminAction(curtainOn ? .disableCurtain : .enableCurtain)
+            Button {
+                showingDeviceConfiguration = true
+            } label: {
+                Label("设备配置", systemImage: "gearshape")
+                    .labelStyle(.iconOnly)
             }
-            Button("唤醒远程显示器") { session.sendAdminAction(.wakeDisplay) }
-            Button("黑屏远控（遮蔽物理屏并切换到虚拟屏）") { session.sendAdminAction(.sleepDisplay) }
-            Divider()
-            Button("锁定远程屏幕 (⌃⌘Q)") { session.sendAdminAction(.lockScreen) }
-        } label: {
-            Label("系统操作", systemImage: "desktopcomputer")
+            .help("设备配置")
+
+            Button {
+                hostNSWindow?.toggleFullScreen(nil)
+            } label: {
+                Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                    .labelStyle(.iconOnly)
+            }
+            .help("进入全屏 (⌃⌘F)")
         }
     }
 
@@ -435,20 +280,6 @@ public struct RemoteSessionWindowView: View {
 
     // MARK: - Helpers
 
-    private func switchRemoteDesktopSpace(directionLeft: Bool) {
-        sendRemoteArrowWithControl(keyCode: directionLeft ? 123 : 124)
-    }
-
-    private func sendRemoteArrowWithControl(keyCode: UInt16) {
-        let arrowFlags: CGEventFlags = [.maskControl, .maskNumericPad, .maskSecondaryFn]
-        session.sendInput(InputPacket(kind: .flagsChanged, keyCode: 59, modifiers: CGEventFlags.maskControl.rawValue))
-        session.sendInput(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: arrowFlags.rawValue))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-            session.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: arrowFlags.rawValue))
-            session.sendInput(InputPacket(kind: .flagsChanged, keyCode: 59, modifiers: 0))
-        }
-    }
-
     private func fitWindowToRemoteAspectRatio(_ remoteSize: CGSize) {
         guard !isFullScreen, remoteSize.width > 100, remoteSize.height > 100 else { return }
         guard let window = hostNSWindow, !window.styleMask.contains(.fullScreen) else { return }
@@ -483,17 +314,51 @@ public struct RemoteSessionWindowView: View {
         window.setFrame(targetFrame, display: true, animate: true)
     }
 
-    private func sendRemoteShortcut(keyCode: UInt16, modifiers: CGEventFlags) {
-        session.sendInput(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: modifiers.rawValue))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-            session.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: modifiers.rawValue))
-        }
-    }
-
     private func uploadFiles(_ urls: [URL]) {
         Task {
             for url in urls {
                 _ = await session.sendFileToRemote(fileURL: url)
+            }
+        }
+    }
+}
+
+/// 窗口顶栏胶囊：独立观察 1Hz 实时码率/帧率/RTT，不影响工具栏按钮稳定性
+private struct SessionTelemetryLabelView: View {
+    @ObservedObject var session: RemotePeerSession
+    @ObservedObject var liveMetrics: VideoLiveMetrics
+
+    var body: some View {
+        HStack(spacing: 7) {
+            MinimalStatusDot(
+                color: session.state.isConnected ? MinimalTheme.onlineGreen : MinimalTheme.warningAmber,
+                size: 6
+            )
+            Text(session.displayName)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+
+            if session.state.isConnected {
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                if let format = liveMetrics.videoFormat {
+                    let codec = format.codec == .hevc ? "HEVC" : "H.264"
+                    let pixels = "\(format.encodedWidth)×\(format.encodedHeight)"
+                    let logical = "\(format.logicalWidth)×\(format.logicalHeight)"
+                    let hiDPI = session.currentDisplay?.isHiDPI == true ? " HiDPI" : ""
+                    let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs) ms" : "— ms"
+                    let rates = String(format: "%.2f Mbps · %.0f fps", liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps)
+                    let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
+                    Text("\(transport) · \(codec) · \(pixels) · \(rates) · \(rtt)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help("视频使用 \(transport)，控制指令使用 TCP。\n视频编码 \(pixels) 像素，远程桌面 \(logical) 逻辑点\(hiDPI)\n悬停右侧快捷悬浮球可查看分区详细连接仪表与远程系统快捷键。")
+                } else {
+                    Text("等待视频…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }

@@ -71,8 +71,10 @@ public final class SystemMetricsAndShellService {
                 process.standardError = errPipe
 
                 let maxCaptureBytes = 512 * 1024
+                let stateLock = NSLock()
                 var outData = Data()
                 var errData = Data()
+                var timedOut = false
                 let group = DispatchGroup()
 
                 do {
@@ -89,40 +91,55 @@ public final class SystemMetricsAndShellService {
                     return
                 }
 
+                let outReadHandle = outPipe.fileHandleForReading
+                let errReadHandle = errPipe.fileHandleForReading
+
                 group.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    let handle = outPipe.fileHandleForReading
-                    while true {
-                        let chunk = handle.availableData
-                        if chunk.isEmpty { break }
-                        if outData.count < maxCaptureBytes {
-                            outData.append(chunk.prefix(maxCaptureBytes - outData.count))
+                    var localOut = Data()
+                    do {
+                        while let chunk = try outReadHandle.read(upToCount: 32 * 1024), !chunk.isEmpty {
+                            if localOut.count < maxCaptureBytes {
+                                localOut.append(chunk.prefix(maxCaptureBytes - localOut.count))
+                            }
                         }
-                    }
+                    } catch {}
+                    stateLock.withLock { outData = localOut }
                     group.leave()
                 }
 
                 group.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    let handle = errPipe.fileHandleForReading
-                    while true {
-                        let chunk = handle.availableData
-                        if chunk.isEmpty { break }
-                        if errData.count < maxCaptureBytes {
-                            errData.append(chunk.prefix(maxCaptureBytes - errData.count))
+                    var localErr = Data()
+                    do {
+                        while let chunk = try errReadHandle.read(upToCount: 32 * 1024), !chunk.isEmpty {
+                            if localErr.count < maxCaptureBytes {
+                                localErr.append(chunk.prefix(maxCaptureBytes - localErr.count))
+                            }
                         }
-                    }
+                    } catch {}
+                    stateLock.withLock { errData = localErr }
                     group.leave()
                 }
 
                 let timeout = max(1.0, min(request.timeoutSeconds, 300.0))
-                var timedOut = false
                 let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
                 timer.schedule(deadline: .now() + timeout)
                 timer.setEventHandler {
+                    stateLock.withLock { timedOut = true }
                     if process.isRunning {
-                        timedOut = true
                         process.terminate()
+                        let pid = process.processIdentifier
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) {
+                            if process.isRunning, pid > 0 {
+                                _ = kill(pid, SIGKILL)
+                            }
+                            try? outReadHandle.close()
+                            try? errReadHandle.close()
+                        }
+                    } else {
+                        try? outReadHandle.close()
+                        try? errReadHandle.close()
                     }
                 }
                 timer.resume()
@@ -131,16 +148,17 @@ public final class SystemMetricsAndShellService {
                 timer.cancel()
                 group.wait()
 
+                let (finalOut, finalErr, didTimeout) = stateLock.withLock { (outData, errData, timedOut) }
                 let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
-                let stdoutStr = String(data: outData, encoding: .utf8) ?? String(decoding: outData, as: UTF8.self)
-                var stderrStr = String(data: errData, encoding: .utf8) ?? String(decoding: errData, as: UTF8.self)
-                if timedOut {
+                let stdoutStr = String(data: finalOut, encoding: .utf8) ?? String(decoding: finalOut, as: UTF8.self)
+                var stderrStr = String(data: finalErr, encoding: .utf8) ?? String(decoding: finalErr, as: UTF8.self)
+                if didTimeout {
                     stderrStr += (stderrStr.isEmpty ? "" : "\n") + "[MacARD] 命令执行超时 (\(Int(timeout))s)，已自动终止。"
                 }
 
                 continuation.resume(returning: ShellCommandResponse(
                     requestId: request.requestId,
-                    exitCode: timedOut ? 124 : process.terminationStatus,
+                    exitCode: didTimeout ? 124 : process.terminationStatus,
                     stdout: stdoutStr,
                     stderr: stderrStr,
                     durationMs: elapsedMs
@@ -149,43 +167,48 @@ public final class SystemMetricsAndShellService {
         }
     }
 
-    /// 执行 ARD 经典管控动作（唤醒/休眠屏幕、锁屏、管理员弹窗）
+    /// 执行 ARD 经典管控动作（隐私虚拟屏、唤醒物理屏、锁屏、管理员弹窗）
     public func performAdminAction(
         _ req: AdminActionRequest,
-        curtainHandler: @escaping (Bool, String?) -> Void
+        curtainHandler: @escaping (_ enabled: Bool, _ message: String?, _ stealthPureBlack: Bool) -> Void
     ) -> (Bool, String) {
         switch req.action {
         case .wakeDisplay:
+            // 用户显式要求切回并点亮远程物理屏幕
+            curtainHandler(false, nil, false)
+            VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
             p.arguments = ["-u", "-t", "2"]
             try? p.run()
-            // 若物理显示器电源已关或无物理显示器无法唤醒，自动创建虚拟显示屏兜底
+            // 若机器为无头 Mac mini 无任何可用物理屏，自动回退挂载虚拟屏保证不断流
             if VirtualDisplayAndPowerManager.shared.needsAutomaticVirtualDisplay() {
                 let (ok, _, msg) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
                 return (ok, msg)
             }
-            return (true, "已唤醒远程显示管线")
+            return (true, "已解除防窥遮罩并切回点亮远程物理显示器")
 
         case .sleepDisplay:
-            // 开启虚拟主显示屏接管桌面并遮蔽物理屏，避免 pmset displaysleepnow 挂起 GPU 导致远程黑屏无法打开页面
+            // 默认隐私远控模式：先盖上零发光纯黑防窥层并释放屏幕唤醒锁，再由 2K HiDPI 虚拟主屏接管桌面
+            curtainHandler(true, nil, true)
+            VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
             let (ok, _, _) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
-            curtainHandler(true, "远程省电黑屏维护中")
-            return (ok, "已切换至虚拟显示屏并黑屏遮蔽远程物理屏幕（远程仍可正常高清操作）")
+            return (ok, "已启用隐私虚拟主屏，远程物理屏幕保持纯黑防窥")
 
-        case .enableVirtualDisplayMain:
+        case .enableVirtualDisplayMain, .enableVirtualDisplayExtended:
+            if AppSettings.shared.defaultPrivacyVirtualDisplay {
+                curtainHandler(true, nil, true)
+                VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
+            }
             let (ok, _, msg) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .primaryTakeover)
             return (ok, msg)
 
-        case .enableVirtualDisplayExtended:
-            let (ok, _, msg) = VirtualDisplayAndPowerManager.shared.enableVirtualDisplay(role: .extendedScreen)
-            return (ok, msg)
-
         case .disableVirtualDisplay:
+            curtainHandler(false, nil, false)
             VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
             VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(true)
-            return (true, "已关闭虚拟显示屏并切回物理显示器")
+            return (true, "已关闭虚拟显示屏并恢复远程物理显示器")
 
         case .lockScreen:
             // 发送系统锁屏组合键 Ctrl + Cmd + Q (keyCode 12 = Q)
@@ -202,25 +225,16 @@ public final class SystemMetricsAndShellService {
             return (false, "无法创建系统锁屏事件（请检查辅助功能权限）")
 
         case .enableCurtain:
-            curtainHandler(true, req.message)
-            return (true, "已开启 ARD 窗帘隐私遮罩")
+            let hasCustomText = (req.message?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            curtainHandler(true, req.message, !hasCustomText)
+            return (true, hasCustomText ? "已开启隐私遮罩" : "已开启远程物理屏幕纯黑防窥保护")
 
         case .disableCurtain:
-            curtainHandler(false, nil)
-            return (true, "已解除 ARD 窗帘隐私遮罩")
+            curtainHandler(false, nil, false)
+            return (true, "已解除远程物理屏幕隐私遮罩")
 
         case .showMessage:
-            let text = (req.message?.isEmpty == false) ? req.message! : "管理员发来一条远程通知。"
-            DispatchQueue.main.async {
-                NSApp.activate(ignoringOtherApps: true)
-                let alert = NSAlert()
-                alert.messageText = "来自远程管理员的消息"
-                alert.informativeText = text
-                alert.alertStyle = .informational
-                alert.addButton(withTitle: "收到")
-                alert.runModal()
-            }
-            return (true, "管理员消息已在远程屏幕弹出")
+            return (false, "弹窗通知功能已精简移除")
         }
     }
 

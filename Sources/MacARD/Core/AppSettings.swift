@@ -11,6 +11,7 @@ public final class AppSettings: ObservableObject {
         static let accessPasscode = "macard.accessPasscode"
         static let agentEnabled = "macard.agentEnabled"
         static let listenPort = "macard.listenPort"
+        static let defaultPrivacyVirtualDisplay = "macard.defaultPrivacyVirtualDisplay"
         static let clipboardSyncEnabled = "macard.clipboardSyncEnabled"
         static let defaultQualityTier = "macard.defaultQualityTier"
         static let adaptiveResolutionEnabled = "macard.downscaleToViewport"
@@ -32,6 +33,11 @@ public final class AppSettings: ObservableObject {
 
     @Published public var listenPort: UInt16 {
         didSet { defaults.set(Int(listenPort), forKey: Keys.listenPort) }
+    }
+
+    /// 被控时默认启用虚拟显示屏并纯黑遮蔽物理显示器，防止远程操作时点亮物理屏暴露隐私数据
+    @Published public var defaultPrivacyVirtualDisplay: Bool {
+        didSet { defaults.set(defaultPrivacyVirtualDisplay, forKey: Keys.defaultPrivacyVirtualDisplay) }
     }
 
     @Published public var clipboardSyncEnabled: Bool {
@@ -85,6 +91,11 @@ public final class AppSettings: ObservableObject {
 
         let savedPort = defaults.integer(forKey: Keys.listenPort)
         self.listenPort = savedPort > 1024 && savedPort <= 65535 ? UInt16(savedPort) : ARDConstants.defaultPort
+
+        if defaults.object(forKey: Keys.defaultPrivacyVirtualDisplay) == nil {
+            defaults.set(true, forKey: Keys.defaultPrivacyVirtualDisplay)
+        }
+        self.defaultPrivacyVirtualDisplay = defaults.bool(forKey: Keys.defaultPrivacyVirtualDisplay)
 
         if defaults.object(forKey: Keys.clipboardSyncEnabled) == nil {
             defaults.set(true, forKey: Keys.clipboardSyncEnabled)

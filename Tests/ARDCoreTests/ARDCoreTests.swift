@@ -86,12 +86,20 @@ final class ARDCoreTests: XCTestCase {
         ))
     }
 
-    func testFileChunkPacketRoundTrip() {
+    func testFileChunkPacketRoundTrip() throws {
         let id = UUID()
         let raw = Data("hello remote desktop file transfer".utf8)
         let packet = FileChunkPacket(transferId: id, data: raw)
         let parsed = FileChunkPacket.deserialize(packet.serialize())
         XCTAssertEqual(parsed, packet)
+
+        let offer = FileTransferOffer(transferId: id, fileName: "../secret/report.pdf", totalBytes: Int64(raw.count))
+        let offerEnv = try ControlEnvelope.decode(from: try ControlEnvelope.fileOffer(offer).encodeFrame().payload)
+        XCTAssertEqual(offerEnv, .fileOffer(offer))
+
+        let status = FileTransferStatus(transferId: id, finished: true, savedPath: "/Users/demo/Downloads/report.pdf")
+        let statusEnv = try ControlEnvelope.decode(from: try ControlEnvelope.fileStatus(status).encodeFrame().payload)
+        XCTAssertEqual(statusEnv, .fileStatus(status))
     }
 
     func testBandwidthTiersStrictlyStayUnder5MbpsCeiling() {
@@ -113,7 +121,13 @@ final class ARDCoreTests: XCTestCase {
         }
         XCTAssertTrue(StreamQualityTier.highSpeed12M.usesChroma444)
         XCTAssertTrue(StreamQualityTier.lanReference.usesChroma444)
+        XCTAssertEqual(StreamQualityTier.highSpeed12M.targetAverageBitrate, 16_000_000)
+        XCTAssertLessThanOrEqual(StreamQualityTier.highSpeed12M.motionMaxQP, 18)
+        XCTAssertLessThan(StreamQualityTier.highSpeed12M.stillPolishQPs.stage2, StreamQualityTier.highSpeed12M.stillPolishQPs.stage1)
+        XCTAssertGreaterThanOrEqual(StreamQualityTier.highSpeed12M.maxInFlightBytesWatermark, 960 * 1024)
+        XCTAssertGreaterThanOrEqual(StreamQualityTier.highSpeed12M.maxInFlightFramesWatermark, 10)
         XCTAssertEqual(StreamQualityTier.lanReference.targetAverageBitrate, 35_000_000)
+        XCTAssertLessThanOrEqual(StreamQualityTier.lanReference.motionMaxQP, 13)
         XCTAssertEqual(CanvasScalingMode.allCases.count, 2)
     }
 

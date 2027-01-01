@@ -10,8 +10,26 @@ public final class DisplayHiDPIManager {
     private let lock = NSLock()
     /// 记录每个显示器首次修改前的初始 modeID，方便一键恢复
     private var initialModeByDisplay: [CGDirectDisplayID: Int32] = [:]
+    /// 主线程缓存的屏幕本地化名称，避免后台遥测线程调用 DispatchQueue.main.sync 引发死锁
+    private var cachedScreenNames: [CGDirectDisplayID: String] = [:]
+    private var screenParametersObserver: NSObjectProtocol?
 
-    private init() {}
+    private init() {
+        if Thread.isMainThread {
+            refreshScreenNamesOnMain()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshScreenNamesOnMain()
+            }
+        }
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshScreenNamesOnMain()
+        }
+    }
 
     /// 获取所有活跃显示器及其支持的 HiDPI / 原生分辨率列表
     public func listDisplays() -> [RemoteDisplayDescriptor] {
@@ -189,20 +207,22 @@ public final class DisplayHiDPIManager {
         }
     }
 
-    private func mapScreenNames() -> [CGDirectDisplayID: String] {
-        var result: [CGDirectDisplayID: String] = [:]
-        let populate = {
-            for screen in NSScreen.screens {
-                if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-                    result[num.uint32Value] = screen.localizedName
-                }
+    private func refreshScreenNamesOnMain() {
+        var latest: [CGDirectDisplayID: String] = [:]
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                latest[num.uint32Value] = screen.localizedName
             }
         }
-        if Thread.isMainThread {
-            populate()
-        } else {
-            DispatchQueue.main.sync(execute: populate)
+        lock.withLock {
+            cachedScreenNames = latest
         }
-        return result
+    }
+
+    private func mapScreenNames() -> [CGDirectDisplayID: String] {
+        if Thread.isMainThread {
+            refreshScreenNamesOnMain()
+        }
+        return lock.withLock { cachedScreenNames }
     }
 }

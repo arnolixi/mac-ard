@@ -14,8 +14,7 @@ public final class VirtualDisplayAndPowerManager {
 
     public enum VirtualDisplayRole: String, Codable, Sendable {
         case disabled
-        case primaryTakeover // 接管主桌面（物理屏关屏/无头/合盖时所有原有窗口与页面均在虚拟屏正常打开与渲染）
-        case extendedScreen  // 作为独立扩展副屏
+        case primaryTakeover // 接管主桌面（物理屏关屏/无头/合盖或默认隐私防窥时，所有窗口与页面均在虚拟屏正常渲染）
     }
 
     private let lock = NSLock()
@@ -130,6 +129,23 @@ public final class VirtualDisplayAndPowerManager {
 
     // MARK: - Native CGVirtualDisplay Lifecycle
 
+    /// 在专用虚拟屏队列异步挂载 2K HiDPI 虚拟主屏，避免阻塞网络与输入控制队列
+    public func enableVirtualDisplayAsync(
+        role: VirtualDisplayRole = .primaryTakeover,
+        preferredLogicalWidth: Int = 2560,
+        preferredLogicalHeight: Int = 1440,
+        completion: @escaping (Bool, CGDirectDisplayID, String) -> Void
+    ) {
+        vDisplayQueue.async {
+            let result = self.enableVirtualDisplay(
+                role: role,
+                preferredLogicalWidth: preferredLogicalWidth,
+                preferredLogicalHeight: preferredLogicalHeight
+            )
+            completion(result.0, result.1, result.2)
+        }
+    }
+
     /// 创建或切换原生 5K Retina HiDPI 虚拟显示屏（默认激活 2560x1440 2K HiDPI）
     @discardableResult
     public func enableVirtualDisplay(
@@ -224,7 +240,15 @@ public final class VirtualDisplayAndPowerManager {
         }
 
         // 等待 WindowServer 完成虚拟显示器注册 (约 250ms)
-        Thread.sleep(forTimeInterval: 0.28)
+        Thread.sleep(forTimeInterval: 0.26)
+
+        // 若在等待注册期间已被外部调用 disableVirtualDisplay 取消，立即安全退出
+        let stillActive = lock.withLock {
+            self.virtualDisplayObject != nil && self.activeVirtualDisplayID == vID
+        }
+        guard stillActive else {
+            return (false, 0, "虚拟显示屏挂载已取消")
+        }
 
         // 默认将其切到首选的 2K HiDPI (2560x1440 HiDPI) 模式
         selectBestHiDPIMode(on: vID, targetWidth: preferredLogicalWidth, targetHeight: preferredLogicalHeight)

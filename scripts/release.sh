@@ -23,6 +23,18 @@ fi
 
 TAG_NAME="v${CLEAN_VER}"
 
+if git rev-parse "${TAG_NAME}" >/dev/null 2>&1; then
+    echo "错误: 标签 ${TAG_NAME} 已存在，请指定新的语义化版本号。" >&2
+    exit 1
+fi
+
+DIRTY_OUTSIDE_VERSION="$(git status --porcelain | grep -vE '^.. (VERSION|Sources/ARDCore/ARDVersion\.swift)$' || true)"
+if [[ -n "${DIRTY_OUTSIDE_VERSION}" ]]; then
+    echo "错误: 当前 Git 工作区存在未提交的修改，请先提交或清理后再执行发版脚本：" >&2
+    echo "${DIRTY_OUTSIDE_VERSION}" >&2
+    exit 1
+fi
+
 echo "==> [1/4] 写入目标版本号 ${CLEAN_VER}..."
 printf "%s\n" "${CLEAN_VER}" > "${ROOT_DIR}/VERSION"
 sed -i '' -E "s/public static let fallback = \"[^\"]+\"/public static let fallback = \"${CLEAN_VER}\"/" \
@@ -36,8 +48,8 @@ echo "==> [3/4] 本地预检 Release 构建打包..."
 
 echo "==> [4/4] 提交版本标签 ${TAG_NAME} 并推送到远端触发 GitHub Actions 发版流水线..."
 COMMIT_TITLE="${RELEASE_MSG:-chore(release): ${TAG_NAME}}"
-if [[ -n "$(git status --porcelain VERSION Sources/ARDCore/ARDVersion.swift scripts/release.sh)" ]]; then
-    git add VERSION Sources/ARDCore/ARDVersion.swift scripts/release.sh
+if [[ -n "$(git status --porcelain VERSION Sources/ARDCore/ARDVersion.swift)" ]]; then
+    git add VERSION Sources/ARDCore/ARDVersion.swift
     git commit -m "${COMMIT_TITLE}"
 fi
 

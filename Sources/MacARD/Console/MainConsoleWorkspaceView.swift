@@ -269,6 +269,20 @@ public struct MainConsoleWorkspaceView: View {
                 minimalPermissionChip(title: "键鼠", granted: permissions.hasAccessibility) {
                     permissions.promptAccessibility()
                 }
+                if !permissions.hasScreenRecording || !permissions.hasAccessibility {
+                    Button {
+                        permissions.resetLocalTCCAndReauthorize()
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(MinimalTheme.warningAmber)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 3)
+                            .background(MinimalTheme.warningAmber.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("若系统设置中已开启仍提示未授权（旧版签名缓存），点击一键清理旧缓存并重启重新授权")
+                }
                 Spacer()
                 if !agentServer.connectedClientNames.isEmpty {
                     Button {
@@ -577,6 +591,22 @@ private struct PreferencesDetailPane: View {
                         permissions.promptAccessibility()
                     }
                     .controlSize(.small)
+                }
+
+                if !permissions.hasScreenRecording || !permissions.hasAccessibility {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("修复旧版升级后的权限缓存冲突")
+                            Text("若系统设置中开关已开启却仍提示未授权，可一键清理旧签名缓存并重新唤起授权")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("重置权限缓存并重授权…") {
+                            permissions.resetLocalTCCAndReauthorize()
+                        }
+                        .controlSize(.small)
+                    }
                 }
 
                 HStack {

@@ -339,6 +339,43 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         }
     }
 
+    /// 远程清理失效的旧版 TCC 签名指纹缓存并重启远程 MacARD 触发全新授权（解决远程系统设置显示已开启但内核仍拒绝的旧指纹冲突）
+    public func resetRemoteStaleTCCAndReauthorize(preferAccessibilityPane: Bool = false) {
+        guard state.isConnected else { return }
+        let targetPane = preferAccessibilityPane ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
+        var services: [String] = []
+        if telemetry?.screenRecordingGranted == false {
+            services.append("ScreenCapture")
+        }
+        if telemetry?.accessibilityGranted == false {
+            services.append(contentsOf: ["Accessibility", "ListenEvent", "PostEvent"])
+        }
+        if services.isEmpty {
+            services = ["ScreenCapture", "Accessibility", "ListenEvent", "PostEvent"]
+        }
+        let resetLoop = services
+            .map { "/usr/bin/tccutil reset \($0) com.macard.unified >/dev/null 2>&1 || true" }
+            .joined(separator: "; ")
+        let cmd = """
+        \(resetLoop); \
+        /usr/bin/defaults write com.macard.unified macard.tcc.promptOnNextLaunch -bool true >/dev/null 2>&1 || true; \
+        /usr/bin/caffeinate -u -t 3 >/dev/null 2>&1 || true; \
+        /usr/bin/open "x-apple.systempreferences:com.apple.preference.security?\(targetPane)" >/dev/null 2>&1 || true; \
+        (sleep 0.35; /usr/bin/killall -TERM MacARD 2>/dev/null || true; sleep 0.5; /usr/bin/open -a /Applications/MacARD.app 2>/dev/null || true) >/dev/null 2>&1 &
+        """
+        Task { [weak self] in
+            guard let self else { return }
+            let res = await self.executeShellCommand(cmd, timeout: 12)
+            await MainActor.run {
+                if res.exitCode == 0 {
+                    self.showBanner("已清理远程旧权限缓存并重启远程 MacARD，请在远程屏幕勾选授权（即将自动重连）")
+                } else {
+                    self.showBanner("远程重置权限缓存失败: \(res.stderr.isEmpty ? "exit \(res.exitCode)" : res.stderr)")
+                }
+            }
+        }
+    }
+
     // MARK: - Remote Actions (Input, HiDPI, Shell, Admin, File Transfer)
 
     public func sendInput(_ packet: InputPacket) {

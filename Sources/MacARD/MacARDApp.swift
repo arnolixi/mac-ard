@@ -12,6 +12,7 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
         _ = DisplayHiDPIManager.shared
         VirtualDisplayAndPowerManager.shared.restoreDisconnectedPhysicalDisplaysIfNeeded()
         CurtainOverlayController.shared.restoreCrashedBrightnessIfNeeded()
+        PermissionsManager.shared.migrateStaleTCCIfNeeded()
         PermissionsManager.shared.refresh()
         AgentHostServer.shared.syncWithSettings()
         activateRegularDockMode()

@@ -695,9 +695,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
             if hasInteractiveRemoteViewers && !didPromptScreenCaptureThisSession {
                 didPromptScreenCaptureThisSession = true
-                DispatchQueue.main.async {
-                    _ = CGRequestScreenCaptureAccess()
-                }
+                PermissionsManager.shared.requestScreenCaptureAccessOncePerProcess()
             }
             if hasAnyViewers || permissionChanged {
                 broadcastTelemetryOnQueue(currentTelemetrySnapshotOnQueue())

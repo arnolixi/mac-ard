@@ -431,9 +431,9 @@ private struct WaitingForVideoDiagnosticOverlay: View {
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                Text("1. 请在远程主机打开「系统设置 → 隐私与安全性 → 屏幕录制」，开启（或先关再开一次）MacARD。")
-                Text("2. 如需远程控制键鼠，请同步确认「辅助功能」中 MacARD 已开启。")
-                Text("3. 本版本已启用固定证书签名，完成本次授权后，后续版本自更新将持久保留权限。")
+                Text("1. 若远程系统设置中开关看似「已开启」却仍停留在此界面，说明残留了旧版本签名指纹缓存（普通开关不会覆盖旧指纹）。")
+                Text("2. 点击下方「重置远程旧缓存并重授权」，将自动清理远程失效缓存并弹出全新授权窗口，在远程勾选开启即可。")
+                Text("3. 本版本已统一固定发行证书签名，完成本次授权后，后续所有自更新均持久保留权限。")
             }
             .font(.system(size: 12))
             .foregroundStyle(.white.opacity(0.84))
@@ -454,29 +454,27 @@ private struct WaitingForVideoDiagnosticOverlay: View {
 
             HStack(spacing: 9) {
                 Button {
-                    session.openRemotePrivacySettings(pane: "Privacy_ScreenCapture", title: "屏幕录制")
+                    session.resetRemoteStaleTCCAndReauthorize(preferAccessibilityPane: false)
                 } label: {
-                    Label("在远程打开录屏设置", systemImage: "gearshape.arrow.triangle.2.circlepath")
+                    Label("重置远程旧缓存并重授权", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
 
-                if session.telemetry?.accessibilityGranted == false {
-                    Button {
-                        session.openRemotePrivacySettings(pane: "Privacy_Accessibility", title: "辅助功能")
-                    } label: {
-                        Text("打开辅助功能设置")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
+                Button {
+                    session.openRemotePrivacySettings(pane: "Privacy_ScreenCapture", title: "屏幕录制")
+                } label: {
+                    Text("仅打开录屏设置")
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
 
                 Spacer()
 
                 Button {
                     session.refreshVideoStream()
                 } label: {
-                    Label("已授权，刷新画面", systemImage: "arrow.clockwise")
+                    Label("已授权，刷新", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
@@ -555,10 +553,15 @@ private struct RemoteAccessibilityHintBanner: View {
                     Text("远程主机未授予「辅助功能」权限，当前仅可观看画面，无法操控远程键鼠")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.white.opacity(0.92))
-                    Button("在远程打开设置") {
-                        session.openRemotePrivacySettings(pane: "Privacy_Accessibility", title: "辅助功能")
+                    Button("重置旧缓存并授权") {
+                        session.resetRemoteStaleTCCAndReauthorize(preferAccessibilityPane: true)
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    Button("打开设置") {
+                        session.openRemotePrivacySettings(pane: "Privacy_Accessibility", title: "辅助功能")
+                    }
+                    .buttonStyle(.bordered)
                     .controlSize(.mini)
                     Button {
                         dismissed = true

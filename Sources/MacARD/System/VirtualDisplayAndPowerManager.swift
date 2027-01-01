@@ -11,7 +11,7 @@ import ObjectiveC
 /// 3. 启用虚拟显示器期间，通过 SkyLight `CGSConfigureDisplayEnabled` 在会话层将所有其余物理显示器彻底离线禁用：
 ///    - macOS「系统设置 → 显示器」中仅保留唯一的 `MacARD Virtual Display`，其余物理显示器完全隐藏不可见
 ///    - 所有外接/内置物理显示器彻底断开视频扫描信号进入硬件待机休眠，鼠标与窗口绝不会滑出到不可见的副屏
-///    - 所有挂载与卸载操作均通过独立串行 `topologyQueue` 严格排队，并保存多物理屏原主屏与空间坐标排列，断开/退出/崩溃重启时像素级无损还原
+///    - 所有挂载与卸载操作均通过独立串行 `topologyQueue` 严格排队，并保存多物理屏原主屏与空间坐标排列，断开、退出或异常重启后按记录恢复
 public final class VirtualDisplayAndPowerManager {
     public static let shared = VirtualDisplayAndPowerManager()
 
@@ -21,7 +21,7 @@ public final class VirtualDisplayAndPowerManager {
     }
 
     private static let virtualVendorID: UInt32 = 0x4152
-    private static let disabledDisplaysDefaultsKey = "macard.disabledPhysicalDisplayIDs"
+    private let journal = DisplayRecoveryJournal.shared
 
     private typealias CGSConfigureDisplayEnabledFn = @convention(c) (CGDisplayConfigRef?, CGDirectDisplayID, Bool) -> CGError
     private static let cgsConfigureDisplayEnabled: CGSConfigureDisplayEnabledFn? = {
@@ -50,8 +50,7 @@ public final class VirtualDisplayAndPowerManager {
     // 物理屏尚未恢复时只保留引用。新会话必须经拓扑队列重新确认独占，不能直接使用这块屏幕。
     private var restorationFallback: (display: AnyObject, id: CGDirectDisplayID)?
     private var activeRole: VirtualDisplayRole = .disabled
-    private var disabledPhysicalIDs: [CGDirectDisplayID] = []
-    private var savedPhysicalOrigins: [CGDirectDisplayID: CGPoint] = [:]
+    private var lastRecoveryScreens = Set<CGDirectDisplayID>()
     private var lastPhysicalReEnableUptime: TimeInterval = 0
     // 仅在 topologyQueue 变更。新挂载或显式恢复使上一轮的延迟重试失效。
     private var restorationGeneration: UInt64 = 0
@@ -89,6 +88,18 @@ public final class VirtualDisplayAndPowerManager {
         runOnTopologyQueueSync {
             guard virtualDisplayID == nil else { return }
             disableVirtualDisplayOnTopologyQueue()
+        }
+    }
+
+    /// 热插拔时允许此前断开的屏幕补做恢复。自身造成的重复通知不重置重试预算。
+    func retryRecoveryAfterDisplayChange() {
+        topologyQueue.async { [weak self] in
+            guard let self, !self.isVirtualDisplayActive else { return }
+            let ready = Set(self.allPhysicalDisplayIDs().filter(self.isDrawable))
+            guard ready != self.lastRecoveryScreens else { return }
+            self.lastRecoveryScreens = ready
+            if !self.journal.state.layout.isEmpty { self.disableVirtualDisplayOnTopologyQueue() }
+            DisplayHiDPIManager.shared.restoreInitialModesIfNeeded(includeCurrentSession: false)
         }
     }
 
@@ -237,6 +248,17 @@ public final class VirtualDisplayAndPowerManager {
         }
     }
 
+    func safeToExit(topologyRestored: Bool) -> Bool {
+        runOnTopologyQueueSync {
+            guard !isVirtualDisplayActive, !isRestoringPhysicalDisplays else { return false }
+            let physical = allPhysicalDisplayIDs()
+            return journal.safeToExit(topologyRestored: topologyRestored,
+                                      online: physical.map(SavedDisplay.current),
+                                      hasDrawablePhysicalDisplay: physical.contains(where: isDrawable),
+                                      layoutMatches: matchesLayout)
+        }
+    }
+
     /// 返回当前仍在线的真实物理显示器 ID（已被离线禁用的物理显示器不会出现在此列表中）
     public func allPhysicalDisplayIDs() -> [CGDirectDisplayID] {
         currentOnlinePhysicalDisplayIDs(excludingVirtualID: virtualDisplayID) ?? []
@@ -263,11 +285,13 @@ public final class VirtualDisplayAndPowerManager {
             return (restored, CGMainDisplayID(), restored ? "已关闭虚拟显示屏并恢复物理显示器" : "物理显示器尚未全部恢复")
         }
 
+        // 创建新虚拟屏时 WindowServer 可能先调整主屏或镜像关系，必须在创建前取原始排列。
+        let originalLayout = allPhysicalDisplayIDs().map(snapshotDisplay)
         let (existing, existingID) = lock.withLock {
             (virtualDisplayObject ?? restorationFallback?.display, restorationFallback?.id ?? activeVirtualDisplayID)
         }
         if let existing {
-            return activateDisplay(existing, id: existingID, role: role,
+            return activateDisplay(existing, id: existingID, role: role, originalLayout: originalLayout,
                                    width: preferredLogicalWidth, height: preferredLogicalHeight)
         }
 
@@ -276,6 +300,20 @@ public final class VirtualDisplayAndPowerManager {
               let setCls = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
               let dispCls = NSClassFromString("CGVirtualDisplay") as? NSObject.Type else {
             return (false, 0, "当前 macOS 系统不支持原生 CGVirtualDisplay")
+        }
+        // 私有接口可能随系统版本改变。先核对实际 setter 和方法，缺少任一项就不改物理屏。
+        let descriptorKeys = ["Name", "MaxPixelsWide", "MaxPixelsHigh", "SizeInMillimeters", "VendorID",
+                              "ProductID", "SerialNum", "RedPrimary", "GreenPrimary", "BluePrimary", "WhitePoint", "Queue"]
+        guard descriptorKeys.allSatisfy({ descCls.instancesRespond(to: NSSelectorFromString("set" + $0 + ":")) }),
+              setCls.instancesRespond(to: NSSelectorFromString("setHiDPI:")),
+              setCls.instancesRespond(to: NSSelectorFromString("setModes:")),
+              dispCls.instancesRespond(to: NSSelectorFromString("displayID")),
+              let modeAlloc = class_getClassMethod(modeCls, NSSelectorFromString("alloc")),
+              let modeInit = class_getInstanceMethod(modeCls, NSSelectorFromString("initWithWidth:height:refreshRate:")),
+              let displayAlloc = class_getClassMethod(dispCls, NSSelectorFromString("alloc")),
+              let displayInit = class_getInstanceMethod(dispCls, NSSelectorFromString("initWithDescriptor:")),
+              let apply = class_getInstanceMethod(dispCls, NSSelectorFromString("applySettings:")) else {
+            return (false, 0, "当前 macOS 虚拟显示屏接口不兼容")
         }
 
         let desc = descCls.init()
@@ -292,18 +330,16 @@ public final class VirtualDisplayAndPowerManager {
         desc.setValue(NSValue(point: NSPoint(x: 0.3127, y: 0.3290)), forKey: "whitePoint")
         desc.setValue(cgCallbackQueue, forKey: "queue")
 
-        let makeMode: (UInt32, UInt32, Double) -> AnyObject = { w, h, hz in
-            typealias AllocFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer
-            typealias InitModeFn = @convention(c) (UnsafeMutableRawPointer, Selector, UInt32, UInt32, Double) -> UnsafeMutableRawPointer
-            let allocSel = NSSelectorFromString("alloc")
-            let initSel = NSSelectorFromString("initWithWidth:height:refreshRate:")
-            let rawAlloc = unsafeBitCast(method_getImplementation(class_getClassMethod(modeCls, allocSel)!), to: AllocFn.self)(modeCls, allocSel)
-            let rawInit = unsafeBitCast(class_getMethodImplementation(modeCls, initSel)!, to: InitModeFn.self)(rawAlloc, initSel, w, h, hz)
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
+        let makeMode: (UInt32, UInt32, Double) -> AnyObject? = { w, h, hz in
+            typealias InitModeFn = @convention(c) (UnsafeMutableRawPointer, Selector, UInt32, UInt32, Double) -> UnsafeMutableRawPointer?
+            guard let rawAlloc = unsafeBitCast(method_getImplementation(modeAlloc), to: AllocFn.self)(modeCls, method_getName(modeAlloc)),
+                  let rawInit = unsafeBitCast(method_getImplementation(modeInit), to: InitModeFn.self)(rawAlloc, method_getName(modeInit), w, h, hz) else { return nil }
             return Unmanaged<AnyObject>.fromOpaque(rawInit).takeRetainedValue()
         }
 
         // 仅注册高清 Retina 2x 成对桌面分辨率，彻底剔除 1280x720 等会导致系统派生 640x360 / 800x450 模糊模式的低清档位
-        let modes: [AnyObject] = [
+        let modes: [AnyObject?] = [
             makeMode(5120, 2880, 60.0), makeMode(2560, 1440, 60.0), // 2560x1440 (2K 16:9 HiDPI)
             makeMode(5120, 3200, 60.0), makeMode(2560, 1600, 60.0), // 2560x1600 (2K 16:10 HiDPI)
             makeMode(3840, 2160, 60.0), makeMode(1920, 1080, 60.0), // 1920x1080 (1080p HiDPI) & 4K
@@ -312,31 +348,28 @@ public final class VirtualDisplayAndPowerManager {
             makeMode(3024, 1964, 60.0), makeMode(1512, 982, 60.0)   // 14" MacBook Pro 原生比例 HiDPI
         ]
 
+        guard modes.allSatisfy({ $0 != nil }) else { return (false, 0, "虚拟显示屏不支持所需模式") }
         let settings = setCls.init()
         settings.setValue(1, forKey: "hiDPI")
-        settings.setValue(modes, forKey: "modes")
+        settings.setValue(modes.compactMap { $0 }, forKey: "modes")
 
-        typealias AllocDispFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer
         typealias InitDispFn = @convention(c) (UnsafeMutableRawPointer, Selector, AnyObject) -> UnsafeMutableRawPointer?
-        let allocDispSel = NSSelectorFromString("alloc")
-        let initSel = NSSelectorFromString("initWithDescriptor:")
-        let rawDispAlloc = unsafeBitCast(method_getImplementation(class_getClassMethod(dispCls, allocDispSel)!), to: AllocDispFn.self)(dispCls, allocDispSel)
-        guard let rawDisp = unsafeBitCast(class_getMethodImplementation(dispCls, initSel)!, to: InitDispFn.self)(rawDispAlloc, initSel, desc) else {
+        guard let rawDispAlloc = unsafeBitCast(method_getImplementation(displayAlloc), to: AllocFn.self)(dispCls, method_getName(displayAlloc)),
+              let rawDisp = unsafeBitCast(method_getImplementation(displayInit), to: InitDispFn.self)(rawDispAlloc, method_getName(displayInit), desc) else {
             return (false, 0, "初始化 CGVirtualDisplay 实例失败")
         }
         let vDisp = Unmanaged<AnyObject>.fromOpaque(rawDisp).takeRetainedValue()
 
         typealias ApplyFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
-        let applySel = NSSelectorFromString("applySettings:")
-        let applyImp = class_getMethodImplementation(dispCls, applySel)!
-        let applied = unsafeBitCast(applyImp, to: ApplyFn.self)(vDisp, applySel, settings)
+        let applied = unsafeBitCast(method_getImplementation(apply), to: ApplyFn.self)(vDisp, method_getName(apply), settings)
 
         let vID = (vDisp.value(forKey: "displayID") as? NSNumber)?.uint32Value ?? 0
         guard applied, vID != 0 else {
             return (false, 0, "应用虚拟显示屏 HiDPI 模式失败")
         }
 
-        return activateDisplay(vDisp, id: vID, role: role, width: preferredLogicalWidth, height: preferredLogicalHeight)
+        return activateDisplay(vDisp, id: vID, role: role, originalLayout: originalLayout,
+                               width: preferredLogicalWidth, height: preferredLogicalHeight)
     }
 
     // WindowServer 可能先分配 ID，再发布活动模式。仅在拓扑队列等待，不阻塞控制信道。
@@ -358,6 +391,7 @@ public final class VirtualDisplayAndPowerManager {
     }
 
     private func activateDisplay(_ display: AnyObject, id: CGDirectDisplayID, role: VirtualDisplayRole,
+                                 originalLayout: [DisplayRecoveryJournal.Layout],
                                  width: Int, height: Int) -> (Bool, CGDirectDisplayID, String) {
         // 首次创建与复用同样检查。失败时在释放候选屏之前还原可能已离线的物理屏。
         var committed = false
@@ -373,7 +407,7 @@ public final class VirtualDisplayAndPowerManager {
         guard waitForDrawableDisplay(id) else {
             return (false, 0, "虚拟显示屏切换显示模式后不可用")
         }
-        guard detachPhysicalDisplays(keepingVirtualID: id) else {
+        guard detachPhysicalDisplays(keepingVirtualID: id, originalLayout: originalLayout) else {
             return (false, 0, "物理显示器无法安全离线，已取消独占虚拟屏切换")
         }
         selectBestHiDPIMode(on: id, targetWidth: width, targetHeight: height)
@@ -397,54 +431,35 @@ public final class VirtualDisplayAndPowerManager {
     ) -> Bool {
         restorationGeneration &+= 1
         _ = CGMainDisplayID()
-        let (hadVirtual, toReEnable, originsSnapshot): (
-            Bool, [CGDirectDisplayID], [CGDirectDisplayID: CGPoint]
-        ) = lock.withLock {
-            let active = virtualDisplayObject != nil || restorationFallback != nil
-            var disabled = disabledPhysicalIDs
-            let origins = savedPhysicalOrigins
-            if let persisted = UserDefaults.standard.array(forKey: Self.disabledDisplaysDefaultsKey) as? [Int] {
-                for raw in persisted where raw > 0 {
-                    guard let id = CGDirectDisplayID(exactly: raw) else { continue }
-                    if !disabled.contains(id) {
-                        disabled.append(id)
-                    }
-                }
-            }
-            // 按原空间坐标排序：原 (0, 0) 主显示器排在首位，确保重新上线后原主显示器继续担任主屏
-            disabled.sort { lhs, rhs in
-                let lo = origins[lhs] ?? CGPoint(x: 99999, y: 99999)
-                let ro = origins[rhs] ?? CGPoint(x: 99999, y: 99999)
-                let lDist = hypot(lo.x, lo.y)
-                let rDist = hypot(ro.x, ro.y)
-                return lDist < rDist
-            }
-            if !disabled.isEmpty {
-                lastPhysicalReEnableUptime = ProcessInfo.processInfo.systemUptime
-            }
-            return (active, disabled, origins)
-        }
-
-        guard hadVirtual || !toReEnable.isEmpty else {
+        let hadVirtual = lock.withLock { virtualDisplayObject != nil || restorationFallback != nil }
+        let layout = journal.state.layout
+        guard hadVirtual || !layout.isEmpty else {
             return !requirePhysicalDisplay || hasDrawablePhysicalDisplay()
         }
 
-        // 1. 在虚拟屏尚未销毁前先把所有物理显示器重新启用上线，避免出现 0 屏幕空窗期
+        let online = allPhysicalDisplayIDs().map(SavedDisplay.current)
+        let toReEnable = layout.sorted {
+            ($0.origin == .zero && $0.mirrorSource == nil) && !($1.origin == .zero && $1.mirrorSource == nil)
+        }.compactMap { $0.display.idForEnabling(in: online) }
+        if !toReEnable.isEmpty {
+            lock.withLock { lastPhysicalReEnableUptime = ProcessInfo.processInfo.systemUptime }
+        }
         let pending = restorePhysicalDisplays(toReEnable)
-        persistDisabledDisplays(pending)
-
-        if !pending.isEmpty, retry < 3 {
-            let token = restorationGeneration
-            let delays: [TimeInterval] = [0.6, 1.5, 3.0]
-            topologyQueue.asyncAfter(deadline: .now() + delays[retry]) { [weak self] in
-                guard let self, self.restorationGeneration == token else { return }
-                self.disableVirtualDisplayOnTopologyQueue(requirePhysicalDisplay: requirePhysicalDisplay,
-                                                          retry: retry + 1)
+        var complete = false
+        defer {
+            if !complete && !layout.isEmpty && retry < 3 {
+                let token = restorationGeneration
+                let delays: [TimeInterval] = [0.6, 1.5, 3.0]
+                topologyQueue.asyncAfter(deadline: .now() + delays[retry]) { [weak self] in
+                    guard let self, self.restorationGeneration == token else { return }
+                    self.disableVirtualDisplayOnTopologyQueue(requirePhysicalDisplay: requirePhysicalDisplay,
+                                                              retry: retry + 1)
+                }
             }
         }
 
         // 原有物理屏都未恢复时保留唯一可用的显示通路。无头机器正常结束会话时仍可卸载。
-        if (requirePhysicalDisplay || !pending.isEmpty), !hasDrawablePhysicalDisplay() {
+        if (requirePhysicalDisplay || !layout.isEmpty), !hasDrawablePhysicalDisplay() {
             let candidate = fallback.flatMap { isDrawable($0.1) ? $0 : nil }
             lock.withLock {
                 if let virtualDisplayObject {
@@ -463,8 +478,6 @@ public final class VirtualDisplayAndPowerManager {
         let oldDisplay = lock.withLock {
             let previous = virtualDisplayObject ?? restorationFallback?.display
             restorationFallback = nil
-            disabledPhysicalIDs = pending
-            savedPhysicalOrigins = originsSnapshot.filter { pending.contains($0.key) }
             virtualDisplayObject = nil
             activeVirtualDisplayID = 0
             activeRole = .disabled
@@ -472,32 +485,52 @@ public final class VirtualDisplayAndPowerManager {
         }
         withExtendedLifetime(oldDisplay) {}
 
-        // 3. 若原有多块物理显示器（如一横一竖双屏），校验并精准还原每块屏幕的原始相对坐标排列
-        if toReEnable.count > 1 && !originsSnapshot.isEmpty {
-            if !Thread.isMainThread {
-                Thread.sleep(forTimeInterval: 0.08)
+        // 屏幕分批上线时先保留整组快照，以便恢复最后一块的坐标和原镜像关系。
+        if !layout.isEmpty {
+            DisplayHiDPIManager.shared.restoreInitialModesIfNeeded(includeCurrentSession: false)
+            let partial = !pending.isEmpty || toReEnable.count != layout.count
+            guard restoreLayout(layout, allowMissing: partial), !partial,
+                  journal.update({ $0.layout.removeAll() }) else { return false }
+        }
+        complete = true
+        return true
+    }
+
+    private func matchesLayout(_ position: DisplayLayoutPlan.Position) -> Bool {
+        guard isDrawableOrMirrored(position.id) else { return false }
+        guard let origin = position.origin else { return true } // 旧版只保留了屏幕编号
+        guard CGDisplayMirrorsDisplay(position.id) == (position.mirror ?? kCGNullDirectDisplay) else { return false }
+        return position.mirror != nil || CGDisplayBounds(position.id).origin == origin
+    }
+
+    private func restoreLayout(_ saved: [DisplayRecoveryJournal.Layout], allowMissing: Bool) -> Bool {
+        let online = allPhysicalDisplayIDs().map(SavedDisplay.current)
+        guard let plan = DisplayLayoutPlan(saved, online: online, allowMissing: allowMissing) else { return false }
+        if plan.positions.allSatisfy(matchesLayout) { return true }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else { return false }
+        for position in plan.positions {
+            guard let origin = position.origin else { continue }
+            let mirror = position.mirror ?? kCGNullDirectDisplay
+            if CGDisplayMirrorsDisplay(position.id) != mirror,
+               CGConfigureDisplayMirrorOfDisplay(cfg, position.id, mirror) != .success {
+                CGCancelDisplayConfiguration(cfg)
+                return false
             }
-            var originCfg: CGDisplayConfigRef?
-            if CGBeginDisplayConfiguration(&originCfg) == .success, let cfg = originCfg {
-                var needsCommit = false
-                for physID in toReEnable where CGDisplayIsOnline(physID) != 0 {
-                    if let targetOrigin = originsSnapshot[physID] {
-                        let curOrigin = CGDisplayBounds(physID).origin
-                        if abs(curOrigin.x - targetOrigin.x) > 1 || abs(curOrigin.y - targetOrigin.y) > 1 {
-                            if CGConfigureDisplayOrigin(cfg, physID, Int32(targetOrigin.x.rounded()), Int32(targetOrigin.y.rounded())) == .success {
-                                needsCommit = true
-                            }
-                        }
-                    }
-                }
-                if needsCommit {
-                    _ = CGCompleteDisplayConfiguration(cfg, .forSession)
-                } else {
-                    CGCancelDisplayConfiguration(cfg)
-                }
+            if position.mirror == nil,
+               CGConfigureDisplayOrigin(cfg, position.id, Int32(origin.x), Int32(origin.y)) != .success {
+                CGCancelDisplayConfiguration(cfg)
+                return false
             }
         }
-        return pending.isEmpty
+        guard CGCompleteDisplayConfiguration(cfg, .forSession) == .success else { return false }
+        return plan.positions.allSatisfy(matchesLayout)
+    }
+
+    private func isDrawableOrMirrored(_ id: CGDirectDisplayID) -> Bool {
+        if isDrawable(id) { return true }
+        let source = CGDisplayMirrorsDisplay(id)
+        return CGDisplayIsOnline(id) != 0 && source != kCGNullDirectDisplay && isDrawable(source)
     }
 
     private func isDrawable(_ id: CGDirectDisplayID) -> Bool {
@@ -510,17 +543,9 @@ public final class VirtualDisplayAndPowerManager {
         allPhysicalDisplayIDs().contains(where: isDrawable)
     }
 
-    private func persistDisabledDisplays(_ ids: [CGDirectDisplayID]) {
-        if ids.isEmpty {
-            UserDefaults.standard.removeObject(forKey: Self.disabledDisplaysDefaultsKey)
-        } else {
-            UserDefaults.standard.set(ids.map { Int($0) }, forKey: Self.disabledDisplaysDefaultsKey)
-        }
-    }
-
     /// 事务提交后仍可能需要链路训练。未能确认上线的屏幕保留恢复记录，供退出或下次启动重试。
     private func restorePhysicalDisplays(_ ids: [CGDirectDisplayID]) -> [CGDirectDisplayID] {
-        var pending = ids.filter { !isDrawable($0) }
+        var pending = ids.filter { !isDrawableOrMirrored($0) }
         guard !pending.isEmpty, let setEnabled = Self.cgsConfigureDisplayEnabled else { return pending }
         for attempt in 0..<3 {
             // 第一次尽量一起恢复；若某一块已经拔掉，不让它阻塞其他显示器。
@@ -540,7 +565,7 @@ public final class VirtualDisplayAndPowerManager {
                 }
             }
             Thread.sleep(forTimeInterval: 0.10)
-            pending = ids.filter { !isDrawable($0) }
+            pending = ids.filter { !isDrawableOrMirrored($0) }
             if pending.isEmpty { break }
         }
         // 事务成功不代表 HDMI/DP 已完成链路训练。给尚无任何画面的物理屏留出上线时间。
@@ -548,7 +573,7 @@ public final class VirtualDisplayAndPowerManager {
             let deadline = DispatchTime.now() + .seconds(2)
             repeat {
                 Thread.sleep(forTimeInterval: 0.05)
-                pending = ids.filter { !isDrawable($0) }
+                pending = ids.filter { !isDrawableOrMirrored($0) }
             } while pending.count == ids.count && DispatchTime.now() < deadline
         }
         return pending
@@ -564,16 +589,24 @@ public final class VirtualDisplayAndPowerManager {
         }
     }
 
-    private func detachPhysicalDisplays(keepingVirtualID virtualID: CGDirectDisplayID) -> Bool {
+    private func snapshotDisplay(_ id: CGDirectDisplayID) -> DisplayRecoveryJournal.Layout {
+        let mirror = CGDisplayMirrorsDisplay(id)
+        return .init(display: .current(id), origin: CGDisplayBounds(id).origin,
+                     mirrorSource: mirror == kCGNullDirectDisplay ? nil : .current(mirror))
+    }
+
+    private func detachPhysicalDisplays(keepingVirtualID virtualID: CGDirectDisplayID,
+                                        originalLayout: [DisplayRecoveryJournal.Layout]) -> Bool {
         guard let onlinePhysical = currentOnlinePhysicalDisplayIDs(excludingVirtualID: virtualID) else { return false }
         guard !onlinePhysical.isEmpty else { return true }
         // 不把虚拟桌面镜像给物理屏，无法完成独占切换时由调用方回滚。
         guard let setEnabled = Self.cgsConfigureDisplayEnabled else { return false }
 
-        var capturedOrigins: [CGDirectDisplayID: CGPoint] = [:]
-        for physID in onlinePhysical {
-            capturedOrigins[physID] = CGDisplayBounds(physID).origin
+        let snapshot = onlinePhysical.map { id in
+            let current = SavedDisplay.current(id)
+            return originalLayout.first { $0.display == current } ?? snapshotDisplay(id)
         }
+        guard !snapshot.contains(where: { $0.mirrorSource?.id == virtualID }) else { return false }
 
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else { return false }
@@ -593,16 +626,10 @@ public final class VirtualDisplayAndPowerManager {
             return false
         }
         // 先保存快照，再提交事务，确保提交后异常退出时仍可恢复。
-        let persistedSnapshot = lock.withLock {
-            for (id, pt) in capturedOrigins where savedPhysicalOrigins[id] == nil {
-                savedPhysicalOrigins[id] = pt
-            }
-            for id in onlinePhysical where !disabledPhysicalIDs.contains(id) {
-                disabledPhysicalIDs.append(id)
-            }
-            return disabledPhysicalIDs
+        guard journal.rememberLayout(snapshot) else {
+            CGCancelDisplayConfiguration(cfg)
+            return false
         }
-        persistDisabledDisplays(persistedSnapshot)
         // CGCompleteDisplayConfiguration 即使失败也会使 cfg 失效。
         guard CGCompleteDisplayConfiguration(cfg, .forSession) == .success else { return false }
         let deadline = DispatchTime.now() + .seconds(1)

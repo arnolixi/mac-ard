@@ -652,6 +652,7 @@ public final class InteractiveRemoteCanvasNSView: NSView {
 
 public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
     public let session: RemotePeerSession
+    let renderDiagnostics: RenderDiagnosticsSource
     public let isControlEnabled: Bool
     @Binding var commandHeld: Bool
     public let scalingMode: CanvasScalingMode
@@ -681,6 +682,7 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
     }
 
     private func updateCallbacks(_ view: InteractiveRemoteCanvasNSView) {
+        renderDiagnostics.surface = view.surfaceView
         view.onInputPacket = { [weak session] pkt in session?.sendInput(pkt) }
         view.onCancelPendingPaste = { [weak session] in session?.cancelPendingPaste() }
         view.sessionReady = { [weak session] in session?.readyForRemoteInput == true }
@@ -720,7 +722,7 @@ public struct InteractiveRemoteCanvasRepresentable: NSViewRepresentable {
                 if packet.looksLikeWallPreview, self?.boundSession?.videoSettings.adaptiveResolution != true {
                     return
                 }
-                view?.surfaceView.enqueue(packet)
+                view?.surfaceView.enqueue(packet, measureSubmission: true)
             }
         }
 

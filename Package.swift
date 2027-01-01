@@ -38,6 +38,11 @@ let package = Package(
             name: "ARDCoreTests",
             dependencies: ["ARDCore"],
             path: "Tests/ARDCoreTests"
+        ),
+        .testTarget(
+            name: "MacARDTests",
+            dependencies: ["MacARD", "ARDCore"],
+            path: "Tests/MacARDTests"
         )
     ]
 )

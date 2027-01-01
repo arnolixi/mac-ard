@@ -490,6 +490,18 @@ private struct PreferencesDetailPane: View {
     @ObservedObject private var permissions = PermissionsManager.shared
     @ObservedObject private var updater = AppUpdater.shared
 
+    @State private var passcodeDraft = AppSettings.shared.accessPasscode
+
+    private var proposedPasscode: String {
+        passcodeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func applyPasscode() {
+        guard !proposedPasscode.isEmpty else { return }
+        settings.accessPasscode = proposedPasscode
+        passcodeDraft = settings.accessPasscode
+    }
+
     @State private var portDraft: String = String(AppSettings.shared.listenPort)
     @State private var portValidationError: String?
 
@@ -537,15 +549,23 @@ private struct PreferencesDetailPane: View {
                 Toggle("远控接入时默认使用隐私虚拟屏（不点亮物理屏、纯黑防窥保护隐私）", isOn: $settings.defaultPrivacyVirtualDisplay)
 
                 HStack {
-                    TextField("访问配对码", text: $settings.accessPasscode)
+                    TextField("访问配对码", text: $passcodeDraft)
                         .font(.system(.body, design: .monospaced))
                         .frame(width: 210)
+                        .onSubmit { applyPasscode() }
+                    Button("应用") { applyPasscode() }
+                        .disabled(proposedPasscode.isEmpty || proposedPasscode == settings.accessPasscode)
+                        .controlSize(.small)
                     Button("随机生成") {
                         settings.regeneratePasscode()
+                        passcodeDraft = settings.accessPasscode
                     }
                     .controlSize(.small)
                 }
 
+                Text("改码只影响新连接。要立即停止现有会话，请在菜单栏选择“断开全部远程连接”。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         TextField("监听端口", text: $portDraft)
@@ -557,7 +577,7 @@ private struct PreferencesDetailPane: View {
                             if let p = UInt16(trimmed), p > 1024 {
                                 portValidationError = nil
                                 settings.listenPort = p
-                                agentServer.start(port: p)
+                                agentServer.syncWithSettings()
                             } else {
                                 portValidationError = "监听端口需为 1025 到 65535 之间的整数。"
                             }

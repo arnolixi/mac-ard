@@ -155,7 +155,12 @@ if [[ -n "${P12_INPUT}" && -n "${P12_PASS}" ]]; then
     fi
 fi
 
-if [[ "${SIGNED_OK}" != "true" ]]; then
+if [[ "$SIGNED_OK" != "true" && "$BUILD_ZIP" == "true" ]]; then
+    echo "发布包必须使用 MacARD 发行证书，本次未签名或签名失败"
+    exit 1
+fi
+
+if [[ "$SIGNED_OK" != "true" ]]; then
     SIGN_IDENTITY="-"
     DETECTED_CERT="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/MacARD Release Signing/ {print $2; exit}')"
     if [[ -z "${DETECTED_CERT}" ]]; then
@@ -184,7 +189,8 @@ codesign -d -r- "${APP_BUNDLE}" 2>&1 | grep "designated =>" || true
 APP_SIZE="$(du -sh "${APP_BUNDLE}" | awk '{print $1}')"
 echo "✅ 构建完成: ${APP_BUNDLE} (v${APP_VERSION}, 大小: ${APP_SIZE})"
 
-if [[ "${BUILD_ZIP}" == "true" ]]; then
+if [[ "$BUILD_ZIP" == "true" ]]; then
+    codesign --verify --deep --strict -R='identifier "com.macard.unified" and certificate leaf = H"28b16e279c1f97f716fdf749ac2971009feae001"' "$APP_BUNDLE"
     rm -f "${ZIP_PATH}" "${ZIP_PATH}.sha256"
     ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_PATH}"
     (cd "${DIST_DIR}" && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")

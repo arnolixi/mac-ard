@@ -138,7 +138,10 @@ public final class PermissionsManager: ObservableObject {
 
     /// 一键清理当前未通过校验的旧版 TCC 签名缓存并以全新 PID 重启应用重新触发系统授权：
     /// 解决 macOS `CGRequestScreenCaptureAccess()` 单进程仅注册一次及系统设置旧条目开关不更新 `csreq` 的限制。
-    public func resetLocalTCCAndReauthorize() {
+    @discardableResult
+    public func resetLocalTCCAndReauthorize() -> (Bool, String) {
+        precondition(Thread.isMainThread)
+        guard !EmergencyPauseStore.shared.isPaused else { return (false, "本机处于紧急暂停状态") }
         let bundleID = Bundle.main.bundleIdentifier ?? "com.macard.unified"
         let screenOK = CGPreflightScreenCaptureAccess()
         let axOK = AXIsProcessTrusted()
@@ -152,38 +155,55 @@ public final class PermissionsManager: ObservableObject {
         }
         if servicesToReset.isEmpty {
             refresh()
-            return
+            return (true, "已拥有所需权限，无需重启")
         }
-
-        Self.runTCCUtilReset(services: servicesToReset, bundleID: bundleID)
 
         let bundleURL = Bundle.main.bundleURL
         guard bundleURL.pathExtension == "app" else {
             if !screenOK { promptScreenRecording() }
             if !axOK { promptAccessibility() }
-            return
+            return (true, "已打开系统授权设置")
         }
 
+        guard AppShutdown.shared.prepareForExit() else {
+            AppShutdown.shared.cancelExit()
+            return (false, "显示器尚未恢复，已取消权限重置")
+        }
+        guard Self.runTCCUtilReset(services: servicesToReset, bundleID: bundleID) else {
+            AppShutdown.shared.cancelExit()
+            return (false, "系统未能重置权限，请在本机检查隐私设置")
+        }
         UserDefaults.standard.set(true, forKey: Self.promptOnNextLaunchKey)
         UserDefaults.standard.synchronize()
 
-        let currentPID = ProcessInfo.processInfo.processIdentifier
-        let appPath = bundleURL.path.replacingOccurrences(of: "\"", with: "\\\"")
-        let relaunchCmd = "(for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 \(currentPID) 2>/dev/null || break; sleep 0.15; done; /usr/bin/open -n \"\(appPath)\") >/dev/null 2>&1 &"
-
+        // 参数独立传递。只有当前 PID 真正退出后才重启，超时不强杀、不再启动第二实例。
         let runner = Process()
         runner.executableURL = URL(fileURLWithPath: "/bin/bash")
-        runner.arguments = ["-c", relaunchCmd]
+        runner.arguments = ["-c", Self.waitForExitScript, "MacARD-relaunch",
+                            String(ProcessInfo.processInfo.processIdentifier), bundleURL.path]
         runner.standardInput = FileHandle.nullDevice
         runner.standardOutput = FileHandle.nullDevice
         runner.standardError = FileHandle.nullDevice
-        try? runner.run()
-
-        AgentHostServer.shared.stopSynchronously()
-        FleetStore.shared.stopDiscovery()
-        FleetStore.shared.disconnectAllPeers()
+        do {
+            try runner.run()
+        } catch {
+            AppShutdown.shared.cancelExit()
+            return (false, "自动重启失败，请手动重启 MacARD")
+        }
         NSApplication.shared.terminate(nil)
+        return (true, "已请求重启并重新授权")
     }
+
+    static let waitForExitScript = """
+    trap '' HUP
+    for ((n=0; n<150; n++)); do
+        if ! kill -0 "$1" 2>/dev/null; then
+            exec /usr/bin/open "$2"
+        fi
+        /bin/sleep 0.2
+    done
+    exit 1
+    """
 
     // MARK: - Private Helpers
 
@@ -216,16 +236,26 @@ public final class PermissionsManager: ObservableObject {
         return reqStr as String
     }
 
-    private static func runTCCUtilReset(services: [String], bundleID: String) {
-        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/tccutil") else { return }
+    @discardableResult
+    private static func runTCCUtilReset(services: [String], bundleID: String) -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/tccutil") else { return false }
+        var succeeded = true
         for service in services {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
             p.arguments = ["reset", service, bundleID]
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
-            try? p.run()
-            p.waitUntilExit()
+            do {
+                try p.run()
+                p.waitUntilExit()
+                if p.terminationStatus != 0 && (service == "ScreenCapture" || service == "Accessibility") {
+                    succeeded = false
+                }
+            } catch {
+                return false
+            }
         }
+        return succeeded
     }
 }

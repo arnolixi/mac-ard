@@ -6,7 +6,7 @@ import Darwin
 import SwiftUI
 
 /// 虚拟屏远控下的物理显示器硬件黑屏休眠与外部物理键鼠禁控控制器：
-/// 1. 硬件级息屏黑化：通过 DisplayServices 将所有物理屏背光降至 0.0 nits（含异常退出重启自动恢复），并对物理屏独立施加 0-Gamma LUT 与隐藏物理光标，不影响虚拟屏 60fps 正常高清采集
+/// 1. 对仍在线的显示器先加遮罩，仅对能记录并恢复原值的屏幕调暗背光。
 /// 2. 物理外设全面禁控：通过顶层 CGEventTap 拦截被控机本地物理鼠标、触控板、滚轮与物理键盘事件（丢弃一切非 MacARD 注入事件，仅放行远程控制端事件与本机主人紧急解锁热键 ⌃⌥⌘U）
 /// 3. 覆盖 CGShieldingWindowLevel 纯黑防窥层（win.sharingType = .none 对 ScreenCaptureKit 隐身）
 public final class CurtainOverlayController {
@@ -22,8 +22,6 @@ public final class CurtainOverlayController {
     public var onExcludedWindowsChanged: ((Set<CGWindowID>) -> Void)?
     /// 当物理机主人在本地键盘按下 ⌃⌥⌘U 紧急解锁时回调
     public var onLocalEmergencyUnlock: (() -> Void)?
-
-    private static let savedBrightnessDefaultsKey = "macard.savedPhysicalDisplayBrightness"
 
     // 动态解析 DisplayServices 物理背光亮度接口（支持 MacBook 内置屏、iMac、Apple Studio Display 等硬件背光彻底熄灭）
     private typealias GetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
@@ -54,32 +52,63 @@ public final class CurtainOverlayController {
     private var lastCursorWarpTime: TimeInterval = 0
     private var lastBlackoutReapplyTime: TimeInterval = 0
 
-    private var savedBrightnessByDisplay: [CGDirectDisplayID: Float] = [:]
-    private var didApplyHardwareGammaBlanking = false
+    private let brightness = DisplayBrightnessRecovery(journal: .shared, read: { id in
+        var value: Float = 0
+        guard CurtainOverlayController.getBrightnessFn?(id, &value) == 0 else { return nil }
+        return value
+    }, write: { id, value in
+        CurtainOverlayController.setBrightnessFn?(id, value) == 0
+    })
+    private var retryBrightness: DispatchWorkItem?
     private var isCursorHiddenByLock = false
 
     // 只在主线程访问。拦住紧急解锁之前已排队、之后才执行的黑屏任务。
-    private var localUnlockActive = false
-    func allowRemoteCurtainAgain() { localUnlockActive = false }
+    private var localUnlockActive = EmergencyPauseStore.shared.isPaused
+    private var shuttingDown = false
+
+    func allowRemoteCurtainAgain() -> Bool {
+        guard !shuttingDown, EmergencyPauseStore.shared.resume() else { return false }
+        localUnlockActive = false
+        return true
+    }
+
+    func beginShutdown() {
+        shuttingDown = true
+        // 旧的黑屏请求不再生效。先由服务器断开远端，随后在主线程同步撤销幕布和输入拦截。
+        retryBrightness?.cancel()
+    }
+
+    func cancelShutdown() {
+        shuttingDown = false
+        restoreCrashedBrightnessIfNeeded()
+    }
 
     private var activeStyle: Style = .stealthPureBlack
     private var lastReportedWindowIDs: Set<CGWindowID> = []
-    public private(set) var isActive: Bool = false
+    // serverQueue 读取遥测时不能同步等待正在处理退出流程的主线程。
+    private let activityLock = NSLock()
+    private var active = false
+    public private(set) var isActive: Bool {
+        get { activityLock.withLock { active } }
+        set { activityLock.withLock { active = newValue } }
+    }
 
     private init() {}
 
-    /// 应用启动时检查上次是否因进程异常终止遗留了 0 背光状态，若有则立即恢复物理屏幕亮度
     public func restoreCrashedBrightnessIfNeeded() {
-        guard let savedDict = UserDefaults.standard.dictionary(forKey: Self.savedBrightnessDefaultsKey) as? [String: Float],
-              !savedDict.isEmpty else {
-            return
-        }
-        for (idStr, brightness) in savedDict {
-            if let id = UInt32(idStr), brightness > 0.01 {
-                _ = Self.setBrightnessFn?(id, min(1.0, brightness))
-            }
-        }
-        UserDefaults.standard.removeObject(forKey: Self.savedBrightnessDefaultsKey)
+        restoreBrightness(attempt: 0)
+    }
+
+    private func restoreBrightness(attempt: Int) {
+        retryBrightness?.cancel()
+        retryBrightness = nil
+        guard !(isActive && activeStyle == .stealthPureBlack), !brightness.journal.state.brightness.isEmpty else { return }
+        brightness.restore(online: VirtualDisplayAndPowerManager.shared.allPhysicalDisplayIDs().map(SavedDisplay.current))
+        let delays: [TimeInterval] = [0.3, 1, 3]
+        guard !shuttingDown, attempt < delays.count, !brightness.journal.state.brightness.isEmpty else { return }
+        let retry = DispatchWorkItem { [weak self] in self?.restoreBrightness(attempt: attempt + 1) }
+        retryBrightness = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[attempt], execute: retry)
     }
 
     public func setActive(
@@ -93,7 +122,7 @@ public final class CurtainOverlayController {
             : .curtainBanner(message ?? "管理员正在远程维护此 Mac")
         let work = {
             if enabled {
-                guard !self.localUnlockActive else { completion?(); return }
+                guard !self.localUnlockActive, !self.shuttingDown else { completion?(); return }
                 let styleChanged = self.activeStyle != targetStyle
                 self.activeStyle = targetStyle
                 if !self.isActive || styleChanged {
@@ -182,34 +211,17 @@ public final class CurtainOverlayController {
         }
     }
 
-    // MARK: - Physical Display Hardware Sleep (0-Nit Backlight + Physical LUT Blank + Cursor Hide)
+    // MARK: - Physical Display Hardware Sleep
 
     private func applyPhysicalDisplayHardwareSleep() {
+        retryBrightness?.cancel()
+        retryBrightness = nil
         let physicalIDs = VirtualDisplayAndPowerManager.shared.allPhysicalDisplayIDs()
-        if !physicalIDs.isEmpty {
-            var persisted = (UserDefaults.standard.dictionary(forKey: Self.savedBrightnessDefaultsKey) as? [String: Float]) ?? [:]
-            for physID in physicalIDs {
-                if savedBrightnessByDisplay[physID] == nil, let getFn = Self.getBrightnessFn {
-                    var current: Float = -1
-                    if getFn(physID, &current) == 0, current > 0.01 {
-                        savedBrightnessByDisplay[physID] = current
-                        persisted[String(physID)] = current
-                    }
-                }
-                // 1. 优先熄灭支持硬件亮度调节的物理屏幕背光（0.0 nits 硬件黑屏息屏）
-                let setRes = Self.setBrightnessFn?(physID, 0.0) ?? -1
-                // 2. 对不支持硬件背光控制的第三方外接显示器，将其独立硬件 RGB Gamma LUT 置零
-                if setRes != 0 {
-                    _ = CGSetDisplayTransferByFormula(physID, 0, 0, 1, 0, 0, 1, 0, 0, 1)
-                    didApplyHardwareGammaBlanking = true
-                }
-            }
-            if !persisted.isEmpty {
-                UserDefaults.standard.set(persisted, forKey: Self.savedBrightnessDefaultsKey)
-            }
+        if Self.setBrightnessFn != nil {
+            for id in physicalIDs { brightness.dim(.current(id)) }
         }
 
-        // 3. 仅当仍有在线物理显示器未被离线隐藏时才需要隐藏物理硬件光标层（物理屏全部离线后系统仅剩虚拟屏且无任何物理屏亮起）
+        // 只在物理屏在线时隐藏硬件光标。
         if !physicalIDs.isEmpty {
             if !isCursorHiddenByLock {
                 if CGDisplayHideCursor(CGMainDisplayID()) == .success {
@@ -228,17 +240,7 @@ public final class CurtainOverlayController {
             _ = CGDisplayShowCursor(CGMainDisplayID())
             isCursorHiddenByLock = false
         }
-        if didApplyHardwareGammaBlanking {
-            CGDisplayRestoreColorSyncSettings()
-            didApplyHardwareGammaBlanking = false
-        }
-        if !savedBrightnessByDisplay.isEmpty {
-            for (physID, originalBrightness) in savedBrightnessByDisplay {
-                _ = Self.setBrightnessFn?(physID, min(1.0, max(0.15, originalBrightness)))
-            }
-            savedBrightnessByDisplay.removeAll()
-        }
-        UserDefaults.standard.removeObject(forKey: Self.savedBrightnessDefaultsKey)
+        restoreCrashedBrightnessIfNeeded()
     }
 
     // MARK: - External Physical Keyboard / Mouse / Trackpad Blocker (CGEventTap)
@@ -373,6 +375,7 @@ public final class CurtainOverlayController {
 
     private func triggerEmergencyLocalUnlock() {
         localUnlockActive = true
+        EmergencyPauseStore.shared.pause()
         hideOverlays()
         onLocalEmergencyUnlock?()
     }

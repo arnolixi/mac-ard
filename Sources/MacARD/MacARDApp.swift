@@ -7,11 +7,21 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
 
     private var consoleVisible = false
     private var activeRemoteWindowCount = 0
+    private var recoveryObserver: NSObjectProtocol?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        AppShutdown.shared.installTerminationSignals()
         _ = DisplayHiDPIManager.shared
         VirtualDisplayAndPowerManager.shared.restoreDisconnectedPhysicalDisplaysIfNeeded()
+        DisplayHiDPIManager.shared.restoreInitialModesIfNeeded()
         CurtainOverlayController.shared.restoreCrashedBrightnessIfNeeded()
+        recoveryObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { _ in
+            guard !DisplayRecoveryJournal.shared.restored else { return }
+            VirtualDisplayAndPowerManager.shared.retryRecoveryAfterDisplayChange()
+            CurtainOverlayController.shared.restoreCrashedBrightnessIfNeeded()
+        }
         PermissionsManager.shared.migrateStaleTCCIfNeeded()
         PermissionsManager.shared.refresh()
         AgentHostServer.shared.syncWithSettings()
@@ -28,10 +38,8 @@ public final class AppLifecycleCoordinator: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
-        // 必须先通过 stopSynchronously 重新启用所有被离线隐藏的物理显示器，再还原物理屏被临时修改过的分辨率
-        AgentHostServer.shared.stopSynchronously()
-        FleetStore.shared.stopDiscovery()
-        FleetStore.shared.disconnectAllPeers()
+        if let recoveryObserver { NotificationCenter.default.removeObserver(recoveryObserver) }
+        AppShutdown.shared.prepareForExit()
     }
 
     public func activateRegularDockMode() {

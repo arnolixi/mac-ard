@@ -22,6 +22,7 @@ public struct RemoteSessionWindowView: View {
     @AppStorage("macard.floatingOrb.visibleInWindow") private var showOrbInWindow: Bool = true
     @State private var controlModeEnabled: Bool = true
     @State private var commandHeld = false
+    @State private var renderDiagnostics = RenderDiagnosticsSource()
     @State private var inputFormat: VideoReceptionStats.Format?
     @State private var showingDeviceConfiguration = false
     @State private var remoteLogicalSize: CGSize = .zero
@@ -51,6 +52,7 @@ public struct RemoteSessionWindowView: View {
             if session.state.isConnected {
                 InteractiveRemoteCanvasRepresentable(
                     session: session,
+                    renderDiagnostics: renderDiagnostics,
                     isControlEnabled: canForwardInput,
                     commandHeld: $commandHeld,
                     scalingMode: scalingMode,
@@ -82,6 +84,7 @@ public struct RemoteSessionWindowView: View {
                 if isFullScreen || showOrbInWindow {
                     RemoteFloatingOrbView(
                         session: session,
+                        renderDiagnostics: renderDiagnostics,
                         controlModeEnabled: $controlModeEnabled,
                         isCommandHeld: $commandHeld,
                         canForwardInput: canForwardInput,
@@ -233,11 +236,14 @@ public struct RemoteSessionWindowView: View {
     @ToolbarContentBuilder
     private var remoteMinimalToolbar: some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            SessionTelemetryLabelView(session: session, liveMetrics: session.liveMetrics)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 4)
-                .background(MinimalTheme.cardFill, in: Capsule())
-                .overlay(Capsule().stroke(MinimalTheme.hairline, lineWidth: 0.8))
+            NetworkDiagnosticsButton(session: session, source: renderDiagnostics) {
+                SessionTelemetryLabelView(session: session, liveMetrics: session.liveMetrics)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 4)
+                    .background(MinimalTheme.cardFill, in: Capsule())
+                    .overlay(Capsule().stroke(MinimalTheme.hairline, lineWidth: 0.8))
+            }
+            .disabled(!session.state.isConnected)
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
@@ -391,8 +397,6 @@ private struct SessionTelemetryLabelView: View {
                 } else if !session.waitingForRemoteFrame, let format = liveMetrics.videoFormat {
                     let codec = format.codec == .hevc ? "HEVC" : "H.264"
                     let pixels = "\(format.encodedWidth)×\(format.encodedHeight)"
-                    let logical = "\(format.logicalWidth)×\(format.logicalHeight)"
-                    let hiDPI = session.currentDisplay?.isHiDPI == true ? " HiDPI" : ""
                     let rtt = liveMetrics.pingRTTMs > 0 ? "\(liveMetrics.pingRTTMs) ms" : "— ms"
                     let rates = String(format: "%.2f Mbps · %.0f fps", liveMetrics.videoRates.mbps, liveMetrics.videoRates.fps)
                     let transport = liveMetrics.videoUsesUDP ? "UDP" : "TCP"
@@ -400,12 +404,15 @@ private struct SessionTelemetryLabelView: View {
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .help("视频使用 \(transport)，控制指令使用 TCP。\n视频编码 \(pixels) 像素，远程桌面 \(logical) 逻辑点\(hiDPI)\n悬停右侧快捷悬浮球可查看分区详细连接仪表与远程系统快捷键。")
+                        .help("编码 \(pixels) 像素，远端桌面 \(format.logicalWidth)×\(format.logicalHeight) 逻辑点。点击查看连接诊断。")
                 } else {
                     Text("等待视频首帧…")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
+                Image(systemName: "waveform.path.ecg")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
         }
     }

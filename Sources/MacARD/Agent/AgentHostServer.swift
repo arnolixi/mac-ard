@@ -15,7 +15,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     @Published public private(set) var activePort: UInt16 = 0
     @Published public private(set) var connectedClientNames: [String] = []
     @Published public private(set) var lastError: String?
-    @Published public private(set) var locallyPaused = false
+    @Published public private(set) var locallyPaused = EmergencyPauseStore.shared.isPaused
 
     private static let serverQueueKey = DispatchSpecificKey<UInt8>()
     private let serverQueue: DispatchQueue = {
@@ -25,6 +25,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     }()
     private var listener: NWListener?
     private var clients: [UUID: ClientSession] = [:]
+    private var admission = ConnectionAdmission()
+    private var listeningPort: UInt16?
     private lazy var videoListener = UDPVideoListener(queue: serverQueue) { [weak self] id in
         self?.clients.values.first { $0.isAuthenticated && $0.udp?.id == id }?.udp
     }
@@ -37,7 +39,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     private var requestedCaptureDisplayID: UInt32?
     private var captureEpoch: UInt64 = 0
     private var inputOwner = RemoteInputOwner()
-    private var emergencyPause = false
+    private var emergencyPause = EmergencyPauseStore.shared.isPaused
     private var displayTransitionID: UUID?
     private var isSwitchingDisplay: Bool { displayTransitionID != nil }
     private var videoStartupStatus: VideoStartupStatus?
@@ -159,7 +161,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             self.pauseVideoOnQueue()
             for client in self.clients.values {
                 client.clipboard.reset()
-                client.closeAllFileHandles(error: "本机已紧急解锁")
+                client.cancelCommands()
+                client.files.cancelAll(error: "本机已紧急解锁")
             }
             self.broadcastTelemetryOnQueue(self.currentTelemetrySnapshotOnQueue())
             self.restoreLocalDisplaysOnQueue()
@@ -168,8 +171,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
     /// 只能由本机菜单解除。重连、刷新、旧的异步挂载结果都不能解除紧急暂停。
     public func resumeAfterLocalUnlock() {
-        guard locallyPaused else { return }
-        CurtainOverlayController.shared.allowRemoteCurtainAgain()
+        guard locallyPaused, CurtainOverlayController.shared.allowRemoteCurtainAgain() else { return }
         serverQueue.async {
             self.emergencyPause = false
             self.manualPhysicalDisplayOverride = false
@@ -261,26 +263,25 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
     public func stop() {
         serverQueue.async { [weak self] in
-            self?.stopOnQueue()
+            _ = self?.stopOnQueue()
         }
     }
 
     /// 进程退出时同步停止被控服务并恢复物理显示器拓扑，确保虚拟屏镜像无残留
-    public func stopSynchronously() {
-        if DispatchQueue.getSpecific(key: Self.serverQueueKey) != nil {
-            stopOnQueue()
-        } else {
-            serverQueue.sync {
-                self.stopOnQueue()
-            }
-        }
+    @discardableResult
+    public func stopSynchronously() -> Bool {
+        let restored = DispatchQueue.getSpecific(key: Self.serverQueueKey) != nil
+            ? stopOnQueue() : serverQueue.sync { stopOnQueue() }
+        // 主线程的退出路径不能依赖下一轮 RunLoop 才解除本地事件拦截。
+        if Thread.isMainThread { CurtainOverlayController.shared.setActive(false) }
+        return restored
     }
 
     public func disconnectAllClients() {
         serverQueue.async { [weak self] in
             guard let self else { return }
             for client in self.clients.values {
-                client.close()
+                client.close(notify: false)
             }
             self.clients.removeAll()
             self.onClientSetChangedOnQueue()
@@ -290,7 +291,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     // MARK: - Server Lifecycle
 
     private func startOnQueue(port: UInt16) {
-        if isListening, activePort == port, listener != nil {
+        if listeningPort == port, listener != nil {
             return
         }
         stopOnQueue()
@@ -352,11 +353,13 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                     self.lastError = nil
                 }
             case let .failed(err):
+                self.listeningPort = nil
                 DispatchQueue.main.async {
                     self.isListening = false
                     self.lastError = err.localizedDescription
                 }
             case .cancelled:
+                self.listeningPort = nil
                 DispatchQueue.main.async {
                     self.isListening = false
                 }
@@ -365,16 +368,19 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             }
         }
 
-        newListener.newConnectionHandler = { [weak self] conn in
-            self?.acceptConnectionOnQueue(conn)
+        newListener.newConnectionHandler = { [weak self, weak newListener] conn in
+            guard let self, let newListener, self.listener === newListener else { conn.cancel(); return }
+            self.acceptConnectionOnQueue(conn)
         }
 
         listener = newListener
+        listeningPort = port
         newListener.start(queue: serverQueue)
         VirtualDisplayAndPowerManager.shared.setPreventSystemIdleSleep(true)
     }
 
-    private func stopOnQueue() {
+    @discardableResult
+    private func stopOnQueue() -> Bool {
         telemetryTimer?.cancel()
         telemetryTimer = nil
 
@@ -384,9 +390,10 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
 
         for client in clients.values {
-            client.close()
+            client.close(notify: false)
         }
         clients.removeAll()
+        inputOwner.release(reset: inputInjector.resetAllInputState)
         requestedCaptureDisplayID = nil
         invalidateCapture()
         displayTransitionID = nil
@@ -401,10 +408,11 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         videoListener.stop()
         listener?.cancel()
         listener = nil
+        listeningPort = nil
 
         capturer.stopCapture()
         inputInjector.resetAllInputState()
-        VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
+        let restored = VirtualDisplayAndPowerManager.shared.disableVirtualDisplay()
         CurtainOverlayController.shared.setActive(false)
         VirtualDisplayAndPowerManager.shared.wakeAndHoldDisplayActive(false)
         VirtualDisplayAndPowerManager.shared.setPreventSystemIdleSleep(false)
@@ -414,11 +422,20 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             self.isListening = false
             self.connectedClientNames = []
         }
+        return restored
     }
 
     // MARK: - Client Session Handling
 
     private func acceptConnectionOnQueue(_ connection: NWConnection) {
+        let source = ConnectionAdmission.source(of: connection.endpoint)
+        let waiting = clients.values.filter { !$0.isAuthenticated }
+        guard admission.mayConnect(source, total: clients.count, pending: waiting.count,
+                                   fromSource: waiting.filter({ $0.source == source }).count,
+                                   at: ProcessInfo.processInfo.systemUptime) else {
+            connection.cancel()
+            return
+        }
         let sessionId = UUID()
         let nonce = AuthCrypto.generateNonce()
         let session = ClientSession(id: sessionId, connection: connection, challengeNonce: nonce, queue: serverQueue)
@@ -429,8 +446,9 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         session.onDisconnect = { [weak self] id in
             guard let self else { return }
             self.inputOwner.release(id, reset: self.inputInjector.resetAllInputState)
-            self.clients.removeValue(forKey: id)
-            self.onClientSetChangedOnQueue()
+            if self.clients.removeValue(forKey: id)?.isAuthenticated == true {
+                self.onClientSetChangedOnQueue()
+            }
         }
 
         clients[sessionId] = session
@@ -446,9 +464,17 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
     }
 
     private func handleClientFrameOnQueue(client: ClientSession, frame: WireFrame) {
+        guard clients[client.id] === client, !client.rejecting else { return }
+        if !client.isAuthenticated && frame.channel != .control { client.close(); return }
         switch frame.channel {
         case .control:
-            guard let envelope = try? ControlEnvelope.decode(from: frame.payload) else { return }
+            guard let envelope = try? ControlEnvelope.decode(from: frame.payload) else {
+                if !client.isAuthenticated { client.close() }
+                return
+            }
+            if !client.isAuthenticated {
+                guard case .authResponse = envelope else { client.close(); return }
+            }
             handleControlEnvelopeOnQueue(client: client, envelope: envelope)
 
         case .input:
@@ -462,7 +488,8 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         case .fileChunk:
             guard client.isAuthenticated else { return }
             guard let chunk = FileChunkPacket.deserialize(frame.payload) else { return }
-            client.writeIncomingFileChunk(chunk)
+            guard !emergencyPause else { return }
+            client.files.write(chunk)
 
         case .video:
             break
@@ -481,7 +508,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
                 client.sendControl(.shellResponse(ShellCommandResponse(requestId: request.requestId, exitCode: -1,
                     stdout: "", stderr: "本机已紧急解锁", durationMs: 0)))
                 return
-            case .adminAction, .setDisplayMode:
+            case .adminAction, .setDisplayMode, .requestReauthorization:
                 client.sendControl(.adminActionResult(success: false, message: "本机已紧急解锁，远程操作已暂停"))
                 return
             default: return
@@ -490,32 +517,33 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         switch envelope {
         case let .authResponse(clientDeviceId, clientName, hmacHex):
             guard !client.isAuthenticated else { return }
-            // 服务端硬性拒绝自己连接自己
-            if clientDeviceId == AppSettings.shared.deviceId {
-                client.sendControl(.authResult(accepted: false, reason: "已禁止连接本机自身", telemetry: nil))
-                serverQueue.asyncAfter(deadline: .now() + 0.1) {
-                    client.close()
-                }
+            guard clientDeviceId != AppSettings.shared.deviceId else {
+                client.reject("已禁止连接本机自身")
                 return
             }
-            let ok = AuthCrypto.verifyResponse(
-                expectedPasscode: AppSettings.shared.accessPasscode,
+            let now = ProcessInfo.processInfo.systemUptime
+            guard admission.isAvailable(client.source, at: now) else {
+                client.reject("配对请求过多，请稍后重试")
+                return
+            }
+            let pin = AppSettings.shared.agentConfiguration.accessPasscode
+            let ok = !pin.isEmpty && AuthCrypto.verifyResponse(
+                expectedPasscode: pin,
                 nonce: client.challengeNonce,
                 clientDeviceId: clientDeviceId,
                 responseHex: hmacHex
             )
             if ok {
-                client.isAuthenticated = true
+                admission.authenticated(client.source)
+                client.didAuthenticate(passcode: pin)
                 client.clientDeviceId = clientDeviceId
                 client.clientName = clientName
                 onClientSetChangedOnQueue()
                 let telemetry = currentTelemetrySnapshotOnQueue()
                 client.sendControl(.authResult(accepted: true, reason: nil, telemetry: telemetry))
             } else {
-                client.sendControl(.authResult(accepted: false, reason: "访问配对码错误", telemetry: nil))
-                serverQueue.asyncAfter(deadline: .now() + 0.2) {
-                    client.close()
-                }
+                admission.rejected(client.source, at: now)
+                client.reject("访问配对码错误")
             }
 
         case let .ping(ts):
@@ -548,7 +576,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             if req.tier == .idle {
                 client.hasSentKeyFrame = false
                 client.deferredKeyFrame = false
-                client.udp?.fallback()
+                client.udp?.fallback(reason: .unsubscribed)
             } else {
                 offerUDPIfNeeded(to: client)
             }
@@ -639,15 +667,26 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             guard client.canSyncClipboard, !client.usesTransferProtocol else { return }
             ClipboardSyncEngine.shared.applyRemoteClipboard(clipMsg)
 
-        case let .shellRequest(req):
+        case .requestReauthorization:
             guard client.isAuthenticated else { return }
-            let clientId = client.id
-            Task { [weak self] in
-                let res = await SystemMetricsAndShellService.shared.executeShell(req)
-                self?.serverQueue.async { [weak self] in
-                    self?.clients[clientId]?.sendControl(.shellResponse(res))
+            client.sendControl(.adminActionResult(success: true, message: "已请求被控端安全恢复显示器并重新授权"))
+            DispatchQueue.main.async { [weak self, weak client] in
+                guard let self, let client, !self.locallyPaused else { return }
+                let (ok, message) = PermissionsManager.shared.resetLocalTCCAndReauthorize()
+                if !ok {
+                    self.serverQueue.async { [weak client] in
+                        client?.sendControl(.adminActionResult(success: false, message: message))
+                    }
                 }
             }
+
+        case let .shellRequest(req):
+            guard client.isAuthenticated else { return }
+            client.execute(req)
+
+        case let .cancelShell(id):
+            guard client.isAuthenticated else { return }
+            client.cancelCommand(id)
 
         case let .adminAction(req):
             guard client.isAuthenticated else { return }
@@ -740,25 +779,15 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
 
         case let .fileOffer(offer):
             guard client.isAuthenticated else { return }
-            if let err = client.beginIncomingFile(offer) {
-                client.sendControl(.fileStatus(FileTransferStatus(
-                    transferId: offer.transferId,
-                    finished: true,
-                    savedPath: nil,
-                    errorMessage: err
-                )))
-            } else {
-                client.sendControl(.fileStatus(FileTransferStatus(transferId: offer.transferId, finished: false)))
-            }
+            client.files.begin(offer)
 
         case let .fileCancel(id):
             guard client.isAuthenticated else { return }
-            client.cancelIncomingFile(id)
+            client.files.cancel(id)
 
-        case let .fileFinish(transferId):
+        case let .fileFinish(id):
             guard client.isAuthenticated else { return }
-            let status = client.finishIncomingFile(transferId: transferId)
-            client.sendControl(.fileStatus(status))
+            client.files.finish(id)
 
         default:
             break
@@ -771,14 +800,15 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
               videoListener.isReady, client.udp == nil, client.retryUDPAfter <= .now(),
               clients[client.id] === client else { return }
         let id = UUID()
-        let codec = VideoDatagramCodec(sessionID: id, passcode: AppSettings.shared.accessPasscode,
+        let codec = VideoDatagramCodec(sessionID: id, passcode: client.sessionPasscode,
                                        challenge: client.challengeNonce, clientID: client.clientDeviceId)
         client.udp = UDPVideoPublisher(
-            id: id, codec: codec, queue: serverQueue,
+            id: id, codec: codec, queue: serverQueue, previousDiagnostics: client.previousDiagnostics,
             sendControl: { [weak client] message in client?.sendControl(.videoTransport(message)) },
             onFeedback: { [weak self] in self?.refreshGlobalBackpressureOnQueue() },
             onFallback: { [weak self, weak client] wasActive in
                 guard let self, let client, client.udp?.id == id else { return }
+                if let snapshot = client.udp?.diagnostics { client.previousDiagnostics = snapshot }
                 client.udp = nil
                 self.refreshGlobalBackpressureOnQueue()
                 guard client.streamRequest.tier != .idle else { return }
@@ -867,7 +897,7 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
         }
 
         if hasInteractiveRemoteViewers {
-            let usePrivacyVirtual = !manualPhysicalDisplayOverride && (AppSettings.shared.defaultPrivacyVirtualDisplay
+            let usePrivacyVirtual = !manualPhysicalDisplayOverride && (AppSettings.shared.agentConfiguration.defaultPrivacyVirtualDisplay
                 || VirtualDisplayAndPowerManager.shared.isVirtualDisplayActive)
             if usePrivacyVirtual {
                 // 使用虚拟显示器期间：物理显示器全程保持硬件黑屏休眠并锁定外部物理键鼠操作
@@ -1030,26 +1060,45 @@ public final class AgentHostServer: ObservableObject, @unchecked Sendable {
             videoStartupStatus: emergencyPause ? VideoStartupStatus("被控端已紧急解锁，需在该 Mac 菜单栏允许恢复远程控制", failed: true) : videoStartupStatus
         )
         telemetry.transferVersion = 1
-        telemetry.clipboardSyncEnabled = AppSettings.shared.clipboardSyncEnabled
+        telemetry.supportsOrderlyRestart = true
+        telemetry.supportsShellCancellation = true
+        telemetry.clipboardSyncEnabled = AppSettings.shared.agentConfiguration.clipboardSyncEnabled
         return telemetry
     }
 
     private func broadcastTelemetryOnQueue(_ telemetry: SystemTelemetry) {
         for client in clients.values where client.isAuthenticated {
-            client.sendControl(.telemetryUpdate(telemetry))
+            var snapshot = telemetry
+            if client.streamRequest.tier != .idle {
+                var diagnostics = client.udp?.diagnostics ?? client.previousDiagnostics
+                if client.udp?.isActive != true {
+                    diagnostics.ackMs = nil
+                    diagnostics.queueMs = nil
+                    diagnostics.inFlightFrames = client.inFlightVideoFrames
+                    diagnostics.inFlightBytes = client.inFlightVideoBytes
+                    diagnostics.queuedFrames = 0
+                }
+                diagnostics.encoding = capturer.encodingDiagnostics
+                snapshot.videoSenderDiagnostics = diagnostics
+            }
+            client.sendControl(.telemetryUpdate(snapshot))
         }
     }
 }
 
 // MARK: - Per-Client Connection Wrapper
 
-private final class ClientSession {
+final class ClientSession: @unchecked Sendable {
     let id: UUID
     let connection: NWConnection
     let challengeNonce: String
     let queue: DispatchQueue
 
-    var isAuthenticated = false
+    private(set) var isAuthenticated = false
+    private(set) var sessionPasscode = ""
+    private(set) var rejecting = false
+    private var authenticationTimer: DispatchSourceTimer?
+    let source: String
     var clientDeviceId: String = ""
     var clientName: String = "未知控制端"
     var streamRequest = StreamConfigRequest(tier: .idle)
@@ -1061,13 +1110,14 @@ private final class ClientSession {
     var clipboardEnabled = true
     var canSyncClipboard: Bool {
         isAuthenticated && clipboardEnabled && streamRequest.tier != .idle && streamRequest.tier != .wallPreview
-            && AppSettings.shared.clipboardSyncEnabled && clientDeviceId != AppSettings.shared.deviceId
+            && AppSettings.shared.agentConfiguration.clipboardSyncEnabled && clientDeviceId != AppSettings.shared.deviceId
     }
     lazy var clipboard = ClipboardTransfer(queue: queue) { [weak self] envelope in
         self?.sendControl(envelope)
     }
     var supportsUDP = false
     var udp: UDPVideoPublisher?
+    var previousDiagnostics = VideoSenderDiagnostics()
     var retryUDPAfter = DispatchTime.now()
 
     var onFrame: ((ClientSession, WireFrame) -> Void)?
@@ -1077,30 +1127,67 @@ private final class ClientSession {
     private var isClosed = false
     private(set) var inFlightVideoFrames = 0
     private(set) var inFlightVideoBytes = 0
-    private static let maxAllowedFileBytes: Int64 = 16 * 1024 * 1024 * 1024 // 16 GB 单文件保护上限
-    private var incomingFiles: [UUID: IncomingFileContext] = [:]
-
-    private struct IncomingFileContext {
-        let fileURL: URL
-        let handle: FileHandle
-        let expectedBytes: Int64
-        var receivedBytes: Int64 = 0
-        let timeout: DispatchSourceTimer
+    lazy var files = IncomingFileReceiver(queue: queue) { [weak self] status in
+        self?.sendControl(.fileStatus(status))
     }
 
     init(id: UUID, connection: NWConnection, challengeNonce: String, queue: DispatchQueue) {
         self.id = id
         self.connection = connection
+        self.source = ConnectionAdmission.source(of: connection.endpoint)
         self.challengeNonce = challengeNonce
         self.queue = queue
     }
 
-    func start() {
+    private var commands: [UUID: Task<Void, Never>] = [:]
+
+    func execute(_ request: ShellCommandRequest) {
+        let id = request.requestId
+        guard commands[id] == nil else { return }
+        guard commands.count < 8 else {
+            sendControl(.shellResponse(ShellCommandResponse(requestId: id, exitCode: -1, stdout: "",
+                                                            stderr: "运行中的任务过多", durationMs: 0)))
+            return
+        }
+        commands[id] = Task { [weak self] in
+            let response = await SystemMetricsAndShellService.shared.executeShell(request)
+            self?.queue.async { [weak self] in
+                guard let self, self.commands.removeValue(forKey: id) != nil else { return }
+                self.sendControl(.shellResponse(response))
+            }
+        }
+    }
+
+    func cancelCommand(_ id: UUID) { commands[id]?.cancel() }
+    func cancelCommands() { for task in commands.values { task.cancel() } }
+
+    func didAuthenticate(passcode: String) {
+        authenticationTimer?.cancel()
+        authenticationTimer = nil
+        sessionPasscode = passcode
+        isAuthenticated = true
+    }
+
+    func reject(_ reason: String) {
+        rejecting = true
+        sendControl(.authResult(accepted: false, reason: reason, telemetry: nil))
+        queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.close() }
+    }
+
+    func start(authenticationTimeout: TimeInterval = ConnectionAdmission.authenticationTimeout) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + authenticationTimeout)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.isAuthenticated else { return }
+            self.close()
+        }
+        authenticationTimer = timer
+        timer.resume()
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
             case .failed, .cancelled:
-                self.cleanupAndNotify()
+                self.close()
             default:
                 break
             }
@@ -1109,14 +1196,21 @@ private final class ClientSession {
         receiveLoop()
     }
 
-    func close() {
+    func close(notify: Bool = true) {
         guard !isClosed else { return }
         isClosed = true
+        authenticationTimer?.cancel()
+        authenticationTimer = nil
+        sessionPasscode = ""
+        cancelCommands()
         udp?.stop()
         udp = nil
         clipboard.reset()
-        closeAllFileHandles()
+        files.cancelAll()
         connection.cancel()
+        if notify { onDisconnect?(id) }
+        onDisconnect = nil
+        onFrame = nil
     }
 
     func sendControl(_ envelope: ControlEnvelope) {
@@ -1170,145 +1264,30 @@ private final class ClientSession {
         hasSentKeyFrame = true
     }
 
-    // MARK: - Streaming File Receiver
-
-    func beginIncomingFile(_ offer: FileTransferOffer) -> String? {
-        guard incomingFiles[offer.transferId] == nil, incomingFiles.count < 8 else {
-            return "文件正在接收或并发任务过多"
-        }
-        guard offer.totalBytes >= 0, offer.totalBytes <= Self.maxAllowedFileBytes else {
-            return "文件大小非法或超过上限"
-        }
-        guard let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
-            return "无法定位被控端 Downloads 目录"
-        }
-        let cleanName = URL(fileURLWithPath: offer.fileName).lastPathComponent
-        let safeName = cleanName.isEmpty ? "RemoteFile_\(Int(Date().timeIntervalSince1970))" : cleanName
-        var destURL = downloadsDir.appendingPathComponent(safeName)
-
-        // 自动避免覆盖同名文件
-        let ext = destURL.pathExtension
-        let stem = destURL.deletingPathExtension().lastPathComponent
-        var suffix = 1
-        while FileManager.default.fileExists(atPath: destURL.path) {
-            let candidate = ext.isEmpty ? "\(stem) (\(suffix))" : "\(stem) (\(suffix)).\(ext)"
-            destURL = downloadsDir.appendingPathComponent(candidate)
-            suffix += 1
-        }
-
-        do {
-            try Data().write(to: destURL, options: .withoutOverwriting)
-        } catch {
-            return "无法创建接收文件: \(error.localizedDescription)"
-        }
-        guard let handle = try? FileHandle(forWritingTo: destURL) else {
-            try? FileManager.default.removeItem(at: destURL)
-            return "无法创建接收文件: \(destURL.lastPathComponent)"
-        }
-        let timeout = DispatchSource.makeTimerSource(queue: queue)
-        timeout.setEventHandler { [weak self] in
-            self?.cancelIncomingFile(offer.transferId, error: "接收文件超时")
-        }
-        timeout.schedule(deadline: .now() + 30)
-        timeout.resume()
-        incomingFiles[offer.transferId] = IncomingFileContext(
-            fileURL: destURL,
-            handle: handle,
-            expectedBytes: offer.totalBytes, timeout: timeout
-        )
-        return nil
-    }
-
-    func cancelIncomingFile(_ id: UUID, error: String? = nil) {
-        guard let ctx = incomingFiles.removeValue(forKey: id) else { return }
-        ctx.timeout.cancel()
-        try? ctx.handle.close()
-        try? FileManager.default.removeItem(at: ctx.fileURL)
-        if let error {
-            sendControl(.fileStatus(FileTransferStatus(transferId: id, finished: true, errorMessage: error)))
-        }
-    }
-
-    func writeIncomingFileChunk(_ chunk: FileChunkPacket) {
-        guard var ctx = incomingFiles[chunk.transferId] else { return }
-        let nextTotal = ctx.receivedBytes + Int64(chunk.data.count)
-        guard !chunk.data.isEmpty, nextTotal <= ctx.expectedBytes else {
-            cancelIncomingFile(chunk.transferId, error: "接收字节数与文件声明大小不符")
-            return
-        }
-        do {
-            try ctx.handle.write(contentsOf: chunk.data)
-            ctx.receivedBytes = nextTotal
-            ctx.timeout.schedule(deadline: .now() + 30)
-            incomingFiles[chunk.transferId] = ctx
-        } catch {
-            cancelIncomingFile(chunk.transferId, error: "写入磁盘失败: \(error.localizedDescription)")
-        }
-    }
-
-    func finishIncomingFile(transferId: UUID) -> FileTransferStatus {
-        guard let ctx = incomingFiles.removeValue(forKey: transferId) else {
-            return FileTransferStatus(transferId: transferId, finished: true, savedPath: nil, errorMessage: "未找到传输上下文")
-        }
-        ctx.timeout.cancel()
-        if ctx.receivedBytes != ctx.expectedBytes {
-            try? ctx.handle.close()
-            try? FileManager.default.removeItem(at: ctx.fileURL)
-            return FileTransferStatus(
-                transferId: transferId,
-                finished: true,
-                savedPath: nil,
-                errorMessage: "文件校验不完整 (\(ctx.receivedBytes)/\(ctx.expectedBytes) 字节)"
-            )
-        }
-        do {
-            try ctx.handle.synchronize()
-            try ctx.handle.close()
-            return FileTransferStatus(transferId: transferId, finished: true, savedPath: ctx.fileURL.path, errorMessage: nil)
-        } catch {
-            try? ctx.handle.close()
-            try? FileManager.default.removeItem(at: ctx.fileURL)
-            return FileTransferStatus(transferId: transferId, finished: true, savedPath: nil, errorMessage: error.localizedDescription)
-        }
-    }
-
-    func closeAllFileHandles(error: String? = nil) {
-        for id in Array(incomingFiles.keys) { cancelIncomingFile(id, error: error) }
-    }
-
     private func receiveLoop() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] content, _, isComplete, error in
             guard let self, !self.isClosed else { return }
 
             if let data = content, !data.isEmpty {
                 do {
-                    let frames = try self.decoder.feed(data)
+                    let limit = self.isAuthenticated ? WireFrame.maxPayloadSize : ConnectionAdmission.handshakeBytes
+                    let frames = try self.decoder.feed(data, payloadLimit: limit)
                     for frame in frames {
                         self.onFrame?(self, frame)
+                        if self.isClosed || self.rejecting { return }
                     }
                 } catch {
-                    self.cleanupAndNotify()
+                    self.close()
                     return
                 }
             }
 
             if isComplete || error != nil {
-                self.cleanupAndNotify()
+                self.close()
                 return
             }
 
             self.receiveLoop()
         }
-    }
-
-    private func cleanupAndNotify() {
-        guard !isClosed else { return }
-        isClosed = true
-        udp?.stop()
-        udp = nil
-        clipboard.reset()
-        closeAllFileHandles()
-        connection.cancel()
-        onDisconnect?(id)
     }
 }

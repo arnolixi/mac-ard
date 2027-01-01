@@ -123,6 +123,8 @@ private struct MinimalScreenTileCard: View {
     let onOpenRemote: () -> Void
     let onConfigure: () -> Void
     @State private var isHovered = false
+    @State private var previewVisible = false
+    @State private var isMounted = false
 
     init(peer: RemotePeerSession, onOpenRemote: @escaping () -> Void, onConfigure: @escaping () -> Void) {
         self.peer = peer
@@ -137,11 +139,12 @@ private struct MinimalScreenTileCard: View {
                 MinimalTheme.canvasDark
 
                 if peer.state.isConnected {
-                    PassiveVideoPreviewRepresentable(streamFeed: peer.videoFeed)
+                    if isMounted && previewVisible {
+                        PassiveVideoPreviewRepresentable(streamFeed: peer.videoFeed)
+                    }
+                    Color.clear
                         .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            onOpenRemote()
-                        }
+                        .onTapGesture(count: 2) { onOpenRemote() }
 
                     if liveMetrics.videoFormat == nil, peer.telemetry?.screenRecordingGranted == false {
                         VStack(spacing: 6) {
@@ -194,6 +197,10 @@ private struct MinimalScreenTileCard: View {
             }
             .aspectRatio(16.0 / 10.0, contentMode: .fit)
             .clipped()
+            .background {
+                WallPreviewVisibility { previewVisible = $0 }
+                    .allowsHitTesting(false)
+            }
 
             // 极简 36pt 底栏
             HStack(spacing: 7) {
@@ -244,9 +251,11 @@ private struct MinimalScreenTileCard: View {
             }
         }
         .onAppear {
+            isMounted = true
             peer.setWallPreviewSubscribed(true)
         }
         .onDisappear {
+            isMounted = false
             peer.setWallPreviewSubscribed(false)
         }
     }

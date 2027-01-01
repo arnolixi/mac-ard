@@ -1,6 +1,23 @@
 import ARDCore
 import Foundation
 
+/// 网络队列只读取加锁后的值副本，不触碰 SwiftUI 的 @Published 存储。
+struct AgentConfiguration: Sendable {
+    var accessPasscode = ""
+    var defaultPrivacyVirtualDisplay = true
+    var clipboardSyncEnabled = true
+}
+
+final class AgentConfigurationStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = AgentConfiguration()
+
+    var snapshot: AgentConfiguration { lock.withLock { value } }
+    func update(_ change: (inout AgentConfiguration) -> Void) {
+        lock.withLock { change(&value) }
+    }
+}
+
 /// 全局轻量持久化配置（同时服务于本机被控守护端与主控端）
 public final class AppSettings: ObservableObject {
     public static let shared = AppSettings()
@@ -22,9 +39,15 @@ public final class AppSettings: ObservableObject {
     }
 
     public let deviceId: String
+    private let configuration = AgentConfigurationStore()
+    var agentConfiguration: AgentConfiguration { configuration.snapshot }
 
     @Published public var accessPasscode: String {
-        didSet { defaults.set(accessPasscode, forKey: Keys.accessPasscode) }
+        didSet {
+            let newValue = accessPasscode
+            configuration.update { $0.accessPasscode = newValue }
+            defaults.set(newValue, forKey: Keys.accessPasscode)
+        }
     }
 
     @Published public var agentEnabled: Bool {
@@ -37,11 +60,19 @@ public final class AppSettings: ObservableObject {
 
     /// 被控时默认启用虚拟显示屏并纯黑遮蔽物理显示器，防止远程操作时点亮物理屏暴露隐私数据
     @Published public var defaultPrivacyVirtualDisplay: Bool {
-        didSet { defaults.set(defaultPrivacyVirtualDisplay, forKey: Keys.defaultPrivacyVirtualDisplay) }
+        didSet {
+            let newValue = defaultPrivacyVirtualDisplay
+            configuration.update { $0.defaultPrivacyVirtualDisplay = newValue }
+            defaults.set(newValue, forKey: Keys.defaultPrivacyVirtualDisplay)
+        }
     }
 
     @Published public var clipboardSyncEnabled: Bool {
-        didSet { defaults.set(clipboardSyncEnabled, forKey: Keys.clipboardSyncEnabled) }
+        didSet {
+            let newValue = clipboardSyncEnabled
+            configuration.update { $0.clipboardSyncEnabled = newValue }
+            defaults.set(newValue, forKey: Keys.clipboardSyncEnabled)
+        }
     }
 
     @Published public var defaultQualityTier: StreamQualityTier {
@@ -126,6 +157,10 @@ public final class AppSettings: ObservableObject {
         } else {
             self.globalDefaultResolution = nil
         }
+        let initial = AgentConfiguration(accessPasscode: accessPasscode,
+                                         defaultPrivacyVirtualDisplay: defaultPrivacyVirtualDisplay,
+                                         clipboardSyncEnabled: clipboardSyncEnabled)
+        configuration.update { $0 = initial }
     }
 
     public func regeneratePasscode() {

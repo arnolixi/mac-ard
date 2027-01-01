@@ -78,8 +78,6 @@ public struct AgentMenuBarView: View {
             }
 
             Button("退出 MacARD") {
-                AgentHostServer.shared.stopSynchronously()
-                FleetStore.shared.disconnectAllPeers()
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q", modifiers: [.command])

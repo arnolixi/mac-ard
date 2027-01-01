@@ -14,6 +14,7 @@ private extension SystemTelemetry {
 public final class VideoLiveMetrics: ObservableObject, @unchecked Sendable {
     @Published public fileprivate(set) var videoRates: VideoReceptionStats.Rates = .zero
     @Published public fileprivate(set) var videoUsesUDP: Bool = false
+    @Published public fileprivate(set) var videoReceiverDiagnostics: VideoReceiverDiagnostics?
     @Published public fileprivate(set) var videoFormat: VideoReceptionStats.Format?
     @Published public fileprivate(set) var firstFrameTimedOut = false
     @Published public fileprivate(set) var pingRTTMs: Int = 0
@@ -103,6 +104,8 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var pingTimer: DispatchSourceTimer?
     private var videoStats = VideoReceptionStats()
     private var udpReceiver: UDPVideoReceiver?
+    private var previousDiagnostics: VideoReceiverDiagnostics?
+    private var shellCancellationAvailable = false
     private var videoChallenge: String?
     private var authenticated = false
     private var videoSubscriptionOnQueue: UInt64?
@@ -115,7 +118,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     // 订阅状态合并：屏幕墙预览 vs 独立高清远控窗
     private var wallPreviewSubscribed = false
-    private var remoteWindowSubscribed = false
+    @Published public private(set) var remoteWindowSubscribed = false
     private var videoSubscription: UInt64 = 0
     private var hasAppliedPreferredResolution = false
     private var userInitiatedDisconnect = false
@@ -267,6 +270,11 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         // 在新订阅发包前重置接收门控和格式去重，确保同尺寸的新 IDR 也会发布。
         ioQueue.async { [weak self] in
             guard let self else { return }
+            if subscription == nil {
+                self.udpReceiver?.stop()
+                self.previousDiagnostics = nil
+                self.udpReceiver = nil
+            }
             self.videoSubscriptionOnQueue = subscription
             self.requiresRemoteFrameOnQueue = requiresRemote
             self.resetVideoReceptionOnQueue()
@@ -278,6 +286,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         liveMetrics.videoFormat = nil
         liveMetrics.videoRates = .zero
         liveMetrics.videoUsesUDP = false
+        liveMetrics.videoReceiverDiagnostics = nil
     }
 
     private func resetVideoReceptionOnQueue() {
@@ -425,41 +434,16 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         }
     }
 
-    /// 远程清理失效的旧版 TCC 签名指纹缓存并重启远程 MacARD 触发全新授权（解决远程系统设置显示已开启但内核仍拒绝的旧指纹冲突）
+    /// 由被控端自行停止采集、恢复显示器后再重启。旧端仍可打开原生授权面板。
     public func resetRemoteStaleTCCAndReauthorize(preferAccessibilityPane: Bool = false) {
         guard state.isConnected else { return }
-        let targetPane = preferAccessibilityPane ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
-        var services: [String] = []
-        if telemetry?.screenRecordingGranted == false {
-            services.append("ScreenCapture")
+        guard telemetry?.supportsOrderlyRestart == true else {
+            let name = preferAccessibilityPane ? "Accessibility" : "ScreenCapture"
+            openRemotePrivacySettings(pane: "Privacy_" + name, title: "隐私与安全性")
+            showBanner("旧版被控端请在本机菜单重新授权，避免强制退出后显示器未恢复")
+            return
         }
-        if telemetry?.accessibilityGranted == false {
-            services.append(contentsOf: ["Accessibility", "ListenEvent", "PostEvent"])
-        }
-        if services.isEmpty {
-            services = ["ScreenCapture", "Accessibility", "ListenEvent", "PostEvent"]
-        }
-        let resetLoop = services
-            .map { "/usr/bin/tccutil reset \($0) com.macard.unified >/dev/null 2>&1 || true" }
-            .joined(separator: "; ")
-        let cmd = """
-        \(resetLoop); \
-        /usr/bin/defaults write com.macard.unified macard.tcc.promptOnNextLaunch -bool true >/dev/null 2>&1 || true; \
-        /usr/bin/caffeinate -u -t 3 >/dev/null 2>&1 || true; \
-        /usr/bin/open "x-apple.systempreferences:com.apple.preference.security?\(targetPane)" >/dev/null 2>&1 || true; \
-        (sleep 0.35; /usr/bin/killall -TERM MacARD 2>/dev/null || true; sleep 0.5; /usr/bin/open -a /Applications/MacARD.app 2>/dev/null || true) >/dev/null 2>&1 &
-        """
-        Task { [weak self] in
-            guard let self else { return }
-            let res = await self.executeShellCommand(cmd, timeout: 12)
-            await MainActor.run {
-                if res.exitCode == 0 {
-                    self.showBanner("已清理远程旧权限缓存并重启远程 MacARD，请在远程屏幕勾选授权（即将自动重连）")
-                } else {
-                    self.showBanner("远程重置权限缓存失败: \(res.stderr.isEmpty ? "exit \(res.exitCode)" : res.stderr)")
-                }
-            }
-        }
+        sendControl(.requestReauthorization)
     }
 
     // MARK: - Remote Actions (Input, HiDPI, Shell, Admin, File Transfer)
@@ -620,35 +604,39 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     public func executeShellCommand(_ command: String, timeout: Double = 30) async -> ShellCommandResponse {
-        guard state.isConnected else {
-            return ShellCommandResponse(
-                requestId: UUID(),
-                exitCode: -1,
-                stdout: "",
-                stderr: "主机未连接，无法执行命令",
-                durationMs: 0
-            )
-        }
-
-        let req = ShellCommandRequest(command: command, timeoutSeconds: timeout)
-        return await withCheckedContinuation { continuation in
-            ioQueue.async { [weak self] in
-                guard let self, self.connection != nil else {
-                    continuation.resume(returning: ShellCommandResponse(
-                        requestId: req.requestId,
-                        exitCode: -1,
-                        stdout: "",
-                        stderr: "连接已断开",
-                        durationMs: 0
-                    ))
-                    return
+        let limit = timeout.isFinite ? min(300, max(1, timeout)) : 30
+        let req = ShellCommandRequest(command: command, timeoutSeconds: limit)
+        let id = req.requestId
+        let cancellation = TransferCancellation()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                self.ioQueue.async {
+                    guard self.authenticated, let connection = self.connection, !cancellation.isCancelled else {
+                        continuation.resume(returning: ShellCommandResponse(requestId: id, exitCode: -1, stdout: "",
+                            stderr: cancellation.isCancelled ? "任务已取消" : "连接已关闭", durationMs: 0))
+                        return
+                    }
+                    self.pendingShellCallbacks[id] = { continuation.resume(returning: $0) }
+                    self.sendControlOnQueue(.shellRequest(req))
+                    // 为最后一次输出排空和网络返回留出余量，旧端没有取消协议也能按时结束等待。
+                    let expire = DispatchWorkItem { [weak session = self, weak connection] in
+                        guard let session, let connection, session.connection === connection else { return }
+                        session.finishPendingCommand(id, timeout: limit + 2)
+                    }
+                    self.ioQueue.asyncAfter(deadline: .now() + limit + 2, execute: expire)
                 }
-                self.pendingShellCallbacks[req.requestId] = { res in
-                    continuation.resume(returning: res)
-                }
-                self.sendControlOnQueue(.shellRequest(req))
             }
+        } onCancel: {
+            cancellation.cancel()
+            self.ioQueue.async { self.finishPendingCommand(id, timeout: nil) }
         }
+    }
+
+    private func finishPendingCommand(_ id: UUID, timeout: Double?) {
+        guard let callback = pendingShellCallbacks.removeValue(forKey: id) else { return }
+        if shellCancellationAvailable { sendControlOnQueue(.cancelShell(requestId: id)) }
+        callback(ShellCommandResponse(requestId: id, exitCode: timeout == nil ? -1 : 124, stdout: "",
+            stderr: timeout == nil ? "已取消等待命令结果" : "等待远程命令结果超时", durationMs: Int((timeout ?? 0) * 1000)))
     }
 
     /// 限速流式投递文件到远程 ~/Downloads（令牌桶限速约 1.8 Mbps，绝不挤爆 5M 视频带宽）
@@ -911,6 +899,10 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         }
 
         conn.start(queue: ioQueue)
+        ioQueue.asyncAfter(deadline: .now() + 15) { [weak self, weak conn] in
+            guard let self, let conn, self.connection === conn, !self.authenticated else { return }
+            self.teardownOnQueue(newState: .failed("远程连接或配对超时"))
+        }
         receiveLoopOnQueue(conn: conn, passcode: passcode)
     }
 
@@ -923,6 +915,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                 do {
                     let frames = try self.decoder.feed(data)
                     for frame in frames {
+                        guard self.connection === conn else { return }
                         self.handleIncomingFrameOnQueue(frame, passcode: passcode)
                     }
                 } catch {
@@ -933,13 +926,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
             if isComplete || error != nil {
                 let reason = error?.localizedDescription ?? "远程主机已断开连接"
-                let nextState: ConnectionState
-                if case .failed = self.state {
-                    nextState = self.state
-                } else {
-                    nextState = .failed(reason)
-                }
-                self.teardownOnQueue(newState: nextState)
+                if self.connection === conn { self.teardownOnQueue(newState: .failed(reason)) }
                 return
             }
 
@@ -1008,7 +995,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         let codec = VideoDatagramCodec(sessionID: id, passcode: passcode, challenge: videoChallenge,
                                        clientID: AppSettings.shared.deviceId)
         let receiver = UDPVideoReceiver(
-            id: id, codec: codec, queue: ioQueue,
+            id: id, codec: codec, queue: ioQueue, previousDiagnostics: previousDiagnostics ?? .init(),
             sendControl: { [weak self] message in
                 guard let self, self.udpReceiver?.id == id else { return }
                 self.sendControlOnQueue(.videoTransport(message))
@@ -1019,6 +1006,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             },
             onFallback: { [weak self] in
                 guard let self, self.udpReceiver?.id == id else { return }
+                self.previousDiagnostics = self.udpReceiver?.diagnostics
                 self.udpReceiver = nil
                 self.setVideoPath(udp: false)
             }
@@ -1028,6 +1016,12 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func handleControlOnQueue(_ env: ControlEnvelope, passcode: String) {
+        if !authenticated {
+            switch env {
+            case .helloChallenge, .authResult: break
+            default: return
+            }
+        }
         switch env {
         case let .helloChallenge(nonce, serverDeviceId, serverHostName, _):
             guard !authenticated else { return }
@@ -1058,6 +1052,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             guard !authenticated else { return }
             if accepted {
                 authenticated = true
+                shellCancellationAvailable = initialTelemetry?.supportsShellCancellation == true
                 usesTransferProtocol = (initialTelemetry?.transferVersion ?? 0) >= 1
                 updateRecoveryOnQueue(initialTelemetry)
                 startBandwidthAndPingTimerOnQueue()
@@ -1173,8 +1168,12 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             self.sendControlOnQueue(.ping(timestampMs: nowMs))
 
             if let rates, let subscription = self.videoSubscriptionOnQueue {
+                let diagnostics = self.udpReceiver?.diagnostics ?? self.previousDiagnostics
                 DispatchQueue.main.async {
                     guard self.videoSubscription == subscription else { return }
+                    if self.liveMetrics.videoReceiverDiagnostics != diagnostics {
+                        self.liveMetrics.videoReceiverDiagnostics = diagnostics
+                    }
                     if self.liveMetrics.videoRates != rates { self.liveMetrics.videoRates = rates }
                 }
             }
@@ -1196,6 +1195,8 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     private func teardownOnQueue(newState: ConnectionState?) {
         authenticated = false
+        previousDiagnostics = nil
+        shellCancellationAvailable = false
         videoChallenge = nil
         udpReceiver?.stop()
         udpReceiver = nil

@@ -8,6 +8,7 @@ import SwiftUI
 /// - 支持展开透明下拉菜单（画质快切、虚拟屏休眠禁控、⌘按住选窗、传文件、设置）、自由拖拽位置及一键微缩为极简网速胶囊
 public struct RemoteFloatingOrbView: View {
     @ObservedObject public var session: RemotePeerSession
+    let renderDiagnostics: RenderDiagnosticsSource
     @ObservedObject private var permissions = PermissionsManager.shared
 
     @Binding public var controlModeEnabled: Bool
@@ -246,7 +247,9 @@ public struct RemoteFloatingOrbView: View {
 
     private var translucentDropdownMenu: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HUDDetailedTelemetryCard(session: session, liveMetrics: session.liveMetrics)
+            NetworkDiagnosticsButton(session: session, source: renderDiagnostics) {
+                HUDDetailedTelemetryCard(session: session, liveMetrics: session.liveMetrics)
+            }
 
             if controlModeEnabled && (!permissions.hasAccessibility || session.telemetry?.accessibilityGranted == false) {
                 HStack(spacing: 6) {
@@ -682,8 +685,9 @@ private struct HUDDetailedTelemetryCard: View {
                     Text(session.displayName)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
+                        .lineLimit(1)
                     if let fmt = liveMetrics.videoFormat {
-                        let transport = liveMetrics.videoUsesUDP ? "UDP 加密直连" : "TCP 可靠通道"
+                        let transport = liveMetrics.videoUsesUDP ? "UDP 视频" : "TCP 视频"
                         tagBadge(transport, green: liveMetrics.videoUsesUDP)
                         tagBadge(fmt.codec == .hevc ? "HEVC" : "H.264", green: false)
                     } else {
@@ -718,6 +722,10 @@ private struct HUDDetailedTelemetryCard: View {
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.68))
             }
+            Label("诊断", systemImage: "waveform.path.ecg")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.9))
+                .fixedSize()
         }
         .padding(9)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))

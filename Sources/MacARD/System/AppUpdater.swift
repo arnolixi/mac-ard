@@ -1,6 +1,5 @@
 import AppKit
 import ARDCore
-import CryptoKit
 import Foundation
 
 /// 原生轻量 GitHub Releases 自更新引擎（支持静默检测、流式进度下载、SHA-256 完整性校验、原子替换与自动重启）
@@ -96,7 +95,7 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
             }
 
             let localVer = ARDVersion.currentSemantic
-            if !manifest.draft,
+            if !manifest.draft, !manifest.prerelease,
                let remoteVer = manifest.semanticVersion,
                remoteVer > localVer {
                 DispatchQueue.main.async {
@@ -114,20 +113,17 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 从 GitHub 下载最新 .zip 包，校验签名/SHA256 后原地原子替换当前 .app 并重启
     public func downloadAndInstall(_ manifest: GitHubReleaseManifest) {
-        guard let asset = manifest.preferredMacZipAsset,
+        if case .verifyingAndInstalling = phase { return }
+        guard let asset = try? ReleaseValidation.validate(manifest, current: ARDVersion.currentSemantic),
               let assetURL = URL(string: asset.browserDownloadUrl) else {
-            if let pageURL = URL(string: manifest.htmlUrl) {
-                NSWorkspace.shared.open(pageURL)
-            }
+            phase = .error(ReleaseValidation.Failure.manifest.localizedDescription)
             return
         }
 
         let bundleURL = Bundle.main.bundleURL
         guard bundleURL.pathExtension == "app" else {
             phase = .error("当前非 .app 应用包运行模式，正在打开 GitHub 下载页…")
-            if let pageURL = URL(string: manifest.htmlUrl) {
-                NSWorkspace.shared.open(pageURL)
-            }
+            NSWorkspace.shared.open(ARDVersion.releasesWebURL)
             return
         }
 
@@ -146,7 +142,7 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForResource = 300
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
         self.downloadSession = session
 
         var req = URLRequest(url: assetURL)
@@ -157,6 +153,7 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     public func cancelDownload() {
+        guard activeDownloadTask != nil else { return }
         activeDownloadTask?.cancel()
         activeDownloadTask = nil
         downloadSession?.invalidateAndCancel()
@@ -193,125 +190,84 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
 
-            // 1. 优先直接从内存中的 Release Notes 表格提取 SHA-256（0 网络请求，彻底避免国内网络同步拉取 .sha256 重定向卡死）
-            let expectedSHA256 = Self.extractSHA256FromReleaseBody(manifest.body)
-                ?? Self.fetchSHA256WithShortTimeout(from: manifest.sha256Asset?.browserDownloadUrl, timeout: 3.5)
-
-            if let expectedHex = expectedSHA256 {
-                guard let zipBytes = try? Data(contentsOf: zipDest) else {
-                    self.failInstall(workDir: workDir, message: "无法读取下载的更新包")
-                    return
-                }
-                let actualHex = SHA256.hash(data: zipBytes).map { String(format: "%02x", $0) }.joined()
-                if actualHex.lowercased() != expectedHex.lowercased() {
-                    self.failInstall(workDir: workDir, message: "SHA-256 完整性校验未通过，已中止安装")
-                    return
-                }
-            }
-
-            // 2. 使用 macOS 原生 ditto 解压保留签名与资源分支
-            let ditto = Process()
-            ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-            ditto.arguments = ["-x", "-k", zipDest.path, extractDir.path]
-            try? ditto.run()
-            ditto.waitUntilExit()
-            guard ditto.terminationStatus == 0 else {
-                self.failInstall(workDir: workDir, message: "解压更新包失败 (ditto exit \(ditto.terminationStatus))")
-                return
-            }
-
-            guard let newAppURL = Self.findAppBundle(in: extractDir) else {
-                self.failInstall(workDir: workDir, message: "更新包中未找到有效的 MacARD.app")
-                return
-            }
-
-            // 3. 移除隔离属性并验证代码签名结构完整
-            let xattr = Process()
-            xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-            xattr.arguments = ["-cr", newAppURL.path]
-            try? xattr.run()
-            xattr.waitUntilExit()
-
-            let verify = Process()
-            verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-            verify.arguments = ["--verify", "--deep", newAppURL.path]
-            try? verify.run()
-            verify.waitUntilExit()
-            guard verify.terminationStatus == 0 else {
-                self.failInstall(workDir: workDir, message: "新版本签名校验失败，已安全中止替换")
-                return
-            }
-
-            // 4. 启动完全脱离父进程组的后台原子替换脚本，并调用 Darwin.exit(0) 确保进程不被 SwiftUI 模态 Sheet 阻塞挂起
-            let targetAppPath = Self.resolveInstallTargetAppURL().path
-            let currentPID = ProcessInfo.processInfo.processIdentifier
-            let scriptURL = workDir.appendingPathComponent("relaunch.sh")
-            let script = """
-            #!/usr/bin/env bash
-            PID=\(currentPID)
-            TARGET="\(targetAppPath)"
-            NEW_APP="\(newAppURL.path)"
-            WORK_DIR="\(workDir.path)"
-
-            for _ in $(seq 1 15); do
-                if ! kill -0 "$PID" 2>/dev/null; then
-                    break
-                fi
-                sleep 0.2
-            done
-
-            if kill -0 "$PID" 2>/dev/null; then
-                kill -TERM "$PID" 2>/dev/null || true
-                sleep 0.3
-                kill -9 "$PID" 2>/dev/null || true
-            fi
-
-            BACKUP="${TARGET}.updating.bak"
-            rm -rf "$BACKUP"
-            if [[ -e "$TARGET" ]]; then
-                if mv "$TARGET" "$BACKUP"; then
-                    if mv "$NEW_APP" "$TARGET"; then
-                        rm -rf "$BACKUP"
-                    else
-                        mv "$BACKUP" "$TARGET"
-                    fi
-                fi
-            else
-                mv "$NEW_APP" "$TARGET"
-            fi
-
-            /usr/bin/xattr -cr "$TARGET" 2>/dev/null || true
-            /usr/bin/open -n "$TARGET"
-            rm -rf "$WORK_DIR"
-            """
-
             do {
-                try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+                let asset = try ReleaseValidation.validate(manifest, current: ARDVersion.currentSemantic)
+                var checksum = Self.extractSHA256FromReleaseBody(manifest.body)
+                if checksum == nil, asset.digest == nil, let sidecar = manifest.sha256Asset,
+                   ReleaseValidation.validAsset(sidecar, name: asset.name + ".sha256", tag: manifest.tagName) {
+                    checksum = Self.fetchSHA256WithShortTimeout(from: sidecar.browserDownloadUrl, timeout: 3.5)
+                }
+                try ReleaseValidation.checkArchive(Data(contentsOf: zipDest, options: .mappedIfSafe),
+                                                   asset: asset, publishedChecksum: checksum)
+                let ditto = Process()
+                ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                ditto.arguments = ["-x", "-k", zipDest.path, extractDir.path]
+                try ditto.run()
+                ditto.waitUntilExit()
+                guard ditto.terminationStatus == 0 else { throw ReleaseValidation.Failure.extract }
+                let newApp = extractDir.appendingPathComponent("MacARD.app")
+                try ReleaseValidation.checkBundle(newApp, version: manifest.cleanVersionString)
 
+                let script = workDir.appendingPathComponent("relaunch.sh")
+                try Self.relaunchScript.write(to: script, atomically: true, encoding: .utf8)
                 let runner = Process()
-                runner.executableURL = URL(fileURLWithPath: "/bin/bash")
-                runner.arguments = ["-c", "/usr/bin/nohup /bin/bash \"\(scriptURL.path)\" >/dev/null 2>&1 &"]
+                runner.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+                runner.arguments = ["/bin/bash", script.path, String(ProcessInfo.processInfo.processIdentifier),
+                                    Self.resolveInstallTargetAppURL().path, newApp.path, workDir.path, ReleaseValidation.requirement]
                 runner.standardInput = FileHandle.nullDevice
                 runner.standardOutput = FileHandle.nullDevice
                 runner.standardError = FileHandle.nullDevice
-                try runner.run()
 
                 DispatchQueue.main.async {
-                    self.isShowingUpdateSheet = false
-                    // 自更新直接调用 Darwin.exit(0) 不会经过 applicationWillTerminate，须在此同步恢复物理显示器与关闭监听端口
-                    AgentHostServer.shared.stopSynchronously()
-                    FleetStore.shared.stopDiscovery()
-                    FleetStore.shared.disconnectAllPeers()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    guard AppShutdown.shared.prepareForExit() else {
+                        AppShutdown.shared.cancelExit()
+                        self.failInstall(workDir: workDir, message: "物理显示器尚未恢复，已暂停更新。请检查显示器后重试")
+                        return
+                    }
+                    do {
+                        try runner.run()
+                        self.isShowingUpdateSheet = false
                         Darwin.exit(0)
+                    } catch {
+                        AppShutdown.shared.cancelExit()
+                        self.failInstall(workDir: workDir, message: "无法启动更新，" + error.localizedDescription)
                     }
                 }
             } catch {
-                self.failInstall(workDir: workDir, message: "启动自更新替换进程失败: \(error.localizedDescription)")
+                self.failInstall(workDir: workDir, message: error.localizedDescription)
             }
         }
     }
+
+    /// 先确认旧进程已退出。所有路径均用独立参数传入，替换或启动失败时保留旧版。
+    static let relaunchScript = """
+    set -eu
+    PID="$1"
+    TARGET="$2"
+    NEW_APP="$3"
+    WORK_DIR="$4"
+    REQUIREMENT="$5"
+    for _ in {1..150}; do
+        if ! kill -0 "$PID" 2>/dev/null; then break; fi
+        sleep 0.2
+    done
+    if kill -0 "$PID" 2>/dev/null; then exit 1; fi
+    if ! /usr/bin/codesign --verify --deep --strict "-R=$REQUIREMENT" "$NEW_APP"; then
+        /usr/bin/open -n "$TARGET"
+        exit 1
+    fi
+    BACKUP="$WORK_DIR/previous.app"
+    if [[ -e "$TARGET" ]]; then
+        /bin/mv "$TARGET" "$BACKUP" || { /usr/bin/open -n "$TARGET"; exit 1; }
+    fi
+    if /bin/mv "$NEW_APP" "$TARGET" && /usr/bin/open -n "$TARGET"; then
+        /bin/rm -rf "$WORK_DIR"
+    elif [[ -e "$BACKUP" ]]; then
+        if [[ -e "$TARGET" ]]; then /bin/mv "$TARGET" "$WORK_DIR/failed.app"; fi
+        /bin/mv "$BACKUP" "$TARGET"
+        /usr/bin/open -n "$TARGET"
+    fi
+    """
 
     /// 若当前运行在 macOS Gatekeeper 的只读 AppTranslocation 沙箱路径中，自动迁入标准 /Applications/MacARD.app
     private static func resolveInstallTargetAppURL() -> URL {
@@ -342,20 +298,26 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
     private static func fetchSHA256WithShortTimeout(from urlString: String?, timeout: TimeInterval) -> String? {
         guard let urlString, let url = URL(string: urlString) else { return nil }
         let sem = DispatchSemaphore(value: 0)
-        var parsed: String?
+        final class Digest: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String?
+            func set(_ text: String) { lock.withLock { value = GitHubReleaseManifest.parseSHA256Hex(from: text) } }
+            var result: String? { lock.withLock { value } }
+        }
+        let digest = Digest()
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.setValue("MacARD/\(ARDVersion.current)", forHTTPHeaderField: "User-Agent")
         let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
             defer { sem.signal() }
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let data, let text = String(data: data, encoding: .utf8) else { return }
-            parsed = GitHubReleaseManifest.parseSHA256Hex(from: text)
+            digest.set(text)
         }
         task.resume()
         if sem.wait(timeout: .now() + timeout + 0.3) == .timedOut {
             task.cancel()
         }
-        return parsed
+        return digest.result
     }
 
     private func failInstall(workDir: URL, message: String) {
@@ -365,23 +327,7 @@ public final class AppUpdater: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private static func findAppBundle(in directory: URL) -> URL? {
-        let direct = directory.appendingPathComponent("MacARD.app")
-        if FileManager.default.fileExists(atPath: direct.path) {
-            return direct
-        }
-        guard let enumerator = FileManager.default.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return nil
-        }
-        for case let url as URL in enumerator where url.pathExtension == "app" {
-            return url
-        }
-        return nil
-    }
+
 }
 
 extension AppUpdater: URLSessionDownloadDelegate {
@@ -396,7 +342,7 @@ extension AppUpdater: URLSessionDownloadDelegate {
         guard now - lastProgressPublishTime >= 0.06 else { return }
         lastProgressPublishTime = now
 
-        guard let manifest = downloadingManifest else { return }
+        guard activeDownloadTask === downloadTask, let manifest = downloadingManifest else { return }
         let expected = totalBytesExpectedToWrite > 0
             ? totalBytesExpectedToWrite
             : (manifest.preferredMacZipAsset?.size ?? totalBytesWritten)
@@ -405,6 +351,7 @@ extension AppUpdater: URLSessionDownloadDelegate {
         let totMB = max(dlMB, Double(expected) / (1024.0 * 1024.0))
 
         DispatchQueue.main.async {
+            guard self.activeDownloadTask === downloadTask else { return }
             self.phase = .downloading(manifest: manifest, progress: progress, downloadedMB: dlMB, totalMB: totMB)
         }
     }
@@ -414,18 +361,22 @@ extension AppUpdater: URLSessionDownloadDelegate {
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        guard let manifest = downloadingManifest else { return }
+        guard activeDownloadTask === downloadTask, let manifest = downloadingManifest else { return }
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             DispatchQueue.main.async {
                 self.phase = .error("下载更新包失败 (HTTP \(http.statusCode))")
             }
             return
         }
+        activeDownloadTask = nil
+        downloadingManifest = nil
+        session.finishTasksAndInvalidate()
+        downloadSession = nil
         installDownloadedZip(at: location, manifest: manifest)
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return }
+        guard activeDownloadTask === task, let error else { return }
         if (error as NSError).code == NSURLErrorCancelled { return }
         DispatchQueue.main.async {
             self.phase = .error("下载中断: \(error.localizedDescription)")

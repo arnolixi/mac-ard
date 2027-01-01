@@ -9,8 +9,8 @@ public final class DisplayHiDPIManager {
 
     private let lock = NSLock()
     private let modeLock = NSLock()
-    /// 记录每个显示器首次修改前的初始 modeID，方便一键恢复
-    private var initialModeByDisplay: [CGDirectDisplayID: Int32] = [:]
+    private let journal = DisplayRecoveryJournal.shared
+    private var activeModeOverrides: Set<CGDirectDisplayID> = []
     /// 主线程缓存的屏幕本地化名称，避免后台遥测线程调用 DispatchQueue.main.sync 引发死锁
     private var cachedScreenNames: [CGDirectDisplayID: String] = [:]
     private var screenParametersObserver: NSObjectProtocol?
@@ -78,12 +78,17 @@ public final class DisplayHiDPIManager {
     /// 切换指定显示器的分辨率 / HiDPI 缩放模式（例如在 4K 显示器上切为 2560x1440 2K HiDPI）
     public func applyDisplayMode(displayID: UInt32, modeID: Int32) -> (Bool, String) {
         modeLock.withLock {
-            let original = CGDisplayCopyDisplayMode(displayID)?.ioDisplayModeID
-            let result = configureMode(displayID: displayID, modeID: modeID)
-            if result.0, let original, original != modeID, initialModeByDisplay[displayID] == nil,
-               displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID {
-                initialModeByDisplay[displayID] = original
+            let physical = displayID != VirtualDisplayAndPowerManager.shared.virtualDisplayID
+            if physical {
+                guard let original = CGDisplayCopyDisplayMode(displayID)?.ioDisplayModeID else {
+                    return (false, "无法读取物理屏原始分辨率")
+                }
+                if original != modeID, !journal.rememberMode(original, on: .current(displayID)) {
+                    return (false, "无法保存原始分辨率，已取消切换")
+                }
             }
+            let result = configureMode(displayID: displayID, modeID: modeID)
+            if result.0, physical { activeModeOverrides.insert(displayID) }
             return result
         }
     }
@@ -123,14 +128,19 @@ public final class DisplayHiDPIManager {
     }
 
     /// 恢复远程会话修改过的显示器初始分辨率
-    public func restoreInitialModesIfNeeded() {
+    public func restoreInitialModesIfNeeded(includeCurrentSession: Bool = true) {
         modeLock.withLock {
-            // 恢复动作不能再记录远控期间的模式，否则退出时重复清理会把分辨率改回去。
-            // 暂未上线的屏幕保留原始记录，下次清理可重试。
-            for (id, original) in initialModeByDisplay {
-                if configureMode(displayID: id, modeID: original).0 {
-                    initialModeByDisplay.removeValue(forKey: id)
+            if includeCurrentSession { activeModeOverrides.removeAll() }
+            guard !journal.state.modes.isEmpty else { return }
+            let online = VirtualDisplayAndPowerManager.shared.allPhysicalDisplayIDs().map(SavedDisplay.current)
+            for entry in journal.state.modes {
+                guard let id = entry.display.match(in: online), !activeModeOverrides.contains(id),
+                      let current = CGDisplayCopyDisplayMode(id) else { continue }
+                if current.ioDisplayModeID != entry.original {
+                    guard configureMode(displayID: id, modeID: entry.original).0,
+                          CGDisplayCopyDisplayMode(id)?.ioDisplayModeID == entry.original else { continue }
                 }
+                journal.update { $0.modes.removeAll { $0 == entry } }
             }
         }
     }

@@ -107,17 +107,20 @@ public struct GitHubReleaseManifest: Codable, Equatable, Sendable {
         public let name: String
         public let browserDownloadUrl: String
         public let size: Int64
+        public let digest: String?
 
         enum CodingKeys: String, CodingKey {
             case name
             case browserDownloadUrl = "browser_download_url"
             case size
+            case digest
         }
 
-        public init(name: String, browserDownloadUrl: String, size: Int64) {
+        public init(name: String, browserDownloadUrl: String, size: Int64, digest: String? = nil) {
             self.name = name
             self.browserDownloadUrl = browserDownloadUrl
             self.size = size
+            self.digest = digest
         }
     }
 

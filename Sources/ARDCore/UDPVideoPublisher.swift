@@ -5,6 +5,7 @@ import Network
 public final class UDPVideoPublisher {
     public let id: UUID
     public private(set) var isActive = false
+    public private(set) var fallbackReason: UDPVideoFallbackReason?
     public var inFlightFrames: Int { outstanding.count }
     public private(set) var inFlightBytes = 0
     private var measurements = VideoSenderDiagnostics()
@@ -240,6 +241,7 @@ public final class UDPVideoPublisher {
     public func fallback(reason: UDPVideoFallbackReason = .unsubscribed) {
         guard !stopped else { return }
         let wasActive = isActive
+        fallbackReason = reason
         if reason != .unsubscribed {
             measurements.fallbackCount += 1
             measurements.lastFallbackReason = reason.rawValue

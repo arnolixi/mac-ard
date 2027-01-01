@@ -92,14 +92,28 @@ public struct UDPVideoReassembler: Sendable {
     /// 只对确认发完、已知大小且仅缺少量分片的队首帧请求一次补发，并按实时 RTT 赋予补片回程宽限期。
     public mutating func takeRepairRequest(now: TimeInterval, rtt: TimeInterval = 0) -> (sequence: UInt64, indices: [Int])? {
         guard expirationReason(now: now) == nil,
-              let first = slots.first, !first.requestedRepair, let sentAt = first.sentAt,
-              now >= max(sentAt, first.lastProgress) + Self.reorderDelay else { return nil }
-        recordHeadGap()
+              let first = slots.first, !first.requestedRepair else { return nil }
+        if let sentAt = first.sentAt {
+            guard now >= max(sentAt, first.lastProgress) + Self.reorderDelay else { return nil }
+        } else {
+            // 各版本都在前一帧发完后才发送下一帧。若 TCP 进度标记迟到，后一帧完整到达
+            // 可证明尾片已经发出。仅对单个缺失尾片提前补发，给乱序留出至少两倍等待时间。
+            let wait = max(2 * Self.reorderDelay, rtt)
+            guard first.bytes.count >= UDPVideoLimits.largeFrameBytes,
+                  first.missing == 1, first.received.last == false,
+                  slots.count > 1, slots[1].complete,
+                  now >= max(first.lastProgress, slots[1].lastProgress) + wait,
+                  now + wait < first.lastProgress + Self.pendingBatchTimeout else { return nil }
+        }
+        recordHeadGap(confirmed: true)
         guard (1...UDPVideoLimits.maxRepairFragments).contains(first.missing) else { return nil }
         diagnostics.repairRequests += 1
         diagnostics.requestedFragments += first.missing
         slots[0].requestedRepair = true
-        slots[0].stallDeadline = max(slots[0].stallDeadline, now + Self.repairGrace(forRTT: rtt))
+        let deadline = now + Self.repairGrace(forRTT: rtt)
+        // 迟到的 TCP 标记不能打断在途补片；推断发完时也不延长原来的分批接收上限。
+        let repairDeadline = first.sentAt == nil ? min(deadline, first.lastProgress + Self.pendingBatchTimeout) : deadline
+        slots[0].stallDeadline = max(first.stallDeadline, repairDeadline)
         return (lastDeliveredSequence + 1, first.received.indices.filter { !first.received[$0] })
     }
 
@@ -119,7 +133,8 @@ public struct UDPVideoReassembler: Sendable {
         if now >= first.startedAt + Self.assemblyTimeout { return .assemblyTimeout }
         if first.sentAt == nil && !first.bytes.isEmpty {
             // 当前帧可能仍在等待上一批内核回调。只对真正收到部分分片的帧放宽期限。
-            return now >= max(first.stallDeadline, first.lastProgress + Self.pendingBatchTimeout) ? .stalled : nil
+            guard now >= max(first.stallDeadline, first.lastProgress + Self.pendingBatchTimeout) else { return nil }
+            return first.requestedRepair ? .repairTimeout : .stalled
         }
         guard now >= first.stallDeadline else { return nil }
         if first.requestedRepair { return .repairTimeout }
@@ -135,8 +150,9 @@ public struct UDPVideoReassembler: Sendable {
     }
 
     // 只记录已知发完的队首帧首次出现的缺口。超过补发上限的缺口也计入，重复轮询不重计。
-    private mutating func recordHeadGap() {
-        guard let first = slots.first, first.sentAt != nil, first.missing > 0, !first.gapObserved else { return }
+    private mutating func recordHeadGap(confirmed: Bool = false) {
+        guard let first = slots.first, confirmed || first.sentAt != nil,
+              first.missing > 0, !first.gapObserved else { return }
         diagnostics.missingFragments += first.missing
         slots[0].gapObserved = true
     }

@@ -149,6 +149,89 @@ final class PacedUDPVideoSenderTests: XCTestCase {
         }
     }
 
+    func testLargeOriginalFrameReusesFreeDatagramsButCannotOvertakeLastCompletion() {
+        let payload = Data(repeating: 42, count: UDPVideoLimits.largeFrameBytes)
+        let chunk = VideoDatagramCodec.fragmentBytes
+        let fragments = (payload.count + chunk - 1) / chunk
+        let done = DispatchSemaphore(value: 0)
+        var held: (@Sendable (Bool) -> Void)?
+        var pending = 0
+        var received = 0
+        var markers = [UInt64]()
+        var failure: UDPVideoFallbackReason?
+        let sender = PacedUDPVideoSender(codec: codec, queue: queue, onFrameSent: { sequence, _ in
+            markers.append(sequence)
+            if sequence == 2 { done.signal() }
+        }, onSendFailure: { reason in
+            failure = reason
+            done.signal()
+        }) { [codec] packets, complete in
+            pending += packets.count
+            XCTAssertLessThanOrEqual(pending, 16)
+            for data in packets {
+                guard case let .fragment(sequence, index, _, bytes)? = codec.open(data) else {
+                    XCTFail("无效分片")
+                    return
+                }
+                if sequence == 1 {
+                    XCTAssertEqual(index, received)
+                    XCTAssertTrue(bytes.elementsEqual(payload.dropFirst(index * chunk).prefix(chunk)))
+                    received += 1
+                } else {
+                    XCTAssertEqual(markers, [1])
+                    XCTAssertEqual(bytes, Data([5]))
+                }
+                if received == 1 && sequence == 1 {
+                    // 保留第一批的一个回调，模拟该回调晚于后续各批到达。
+                    held = complete
+                } else {
+                    pending -= 1
+                    complete(true)
+                }
+            }
+            if received == fragments, let finish = held {
+                XCTAssertTrue(markers.isEmpty)
+                XCTAssertEqual(pending, 1)
+                pending -= 1
+                held = nil
+                finish(true)
+            }
+        }
+        queue.sync {
+            XCTAssertTrue(sender.enqueue(payload, sequence: 1, tier: .lanReference))
+            XCTAssertTrue(sender.enqueue(Data([5]), sequence: 2, tier: .lanReference))
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        queue.sync {
+            sender.stop()
+            XCTAssertNil(failure)
+            XCTAssertEqual(received, fragments)
+            XCTAssertEqual(markers, [1, 2])
+            XCTAssertEqual(pending, 0)
+        }
+    }
+
+    func testOldestOutstandingBatchDeadlineCannotBeResetByLaterCompletions() {
+        let done = DispatchSemaphore(value: 0)
+        var batches = 0
+        var reason: UDPVideoFallbackReason?
+        let sender = PacedUDPVideoSender(codec: codec, queue: queue, onFrameSent: { _, _ in XCTFail() },
+                                         onSendFailure: { reason = $0; done.signal() }) { packets, finish in
+            batches += 1
+            for _ in packets.dropFirst(batches == 1 ? 1 : 0) { finish(true) }
+        }
+        queue.sync {
+            XCTAssertTrue(sender.enqueue(Data(repeating: 1, count: UDPVideoLimits.largeFrameBytes),
+                                         sequence: 1, tier: .lanReference))
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        queue.sync {
+            XCTAssertGreaterThan(batches, 1)
+            XCTAssertEqual(reason, .batchTimeout)
+            sender.stop()
+        }
+    }
+
     func testNarrowbandTiersStayWithinFiveMbpsCeiling() {
         let fiveMbpsWireBytesPerSec = 625_000
         for tier in [StreamQualityTier.wallPreview, .ecoLowBW, .balanced5M, .ultra5M] {

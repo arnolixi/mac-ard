@@ -144,6 +144,71 @@ final class UDPVideoReassemblerTests: XCTestCase {
         XCTAssertEqual(receiver.receive(fragment(2, 1, of: b), now: 0.050), .frames([b]))
     }
 
+    private func missingTail(of frame: Data, missingCount: Int = 1) -> UDPVideoReassembler {
+        var receiver = UDPVideoReassembler()
+        let parts = (frame.count + chunk - 1) / chunk
+        for index in 0..<(parts - missingCount) {
+            _ = receiver.receive(fragment(1, index, of: frame), now: 0)
+        }
+        return receiver
+    }
+
+    func testOneLostTailOfLargeFrameCanBeRepairedBeforeDelayedTCPReport() {
+        let large = Data(repeating: 7, count: UDPVideoLimits.largeFrameBytes)
+        let small = video(bytes: 100)
+        let last = (large.count - 1) / chunk
+        var receiver = missingTail(of: large)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.035, rtt: 0.060))
+        XCTAssertEqual(receiver.receive(fragment(2, 0, of: small), now: 0.040), .waiting)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.075, rtt: 0.060))
+        let repair = receiver.takeRepairRequest(now: 0.105, rtt: 0.060)
+        XCTAssertEqual(repair?.sequence, 1)
+        XCTAssertEqual(repair?.indices, [last])
+        // 晚到的 TCP 标记不重复补发，也不能让正在途中的补片提前过期。
+        XCTAssertEqual(receiver.noteSent(through: 1, totalBytes: large.count, now: 0.108), .waiting)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.140, rtt: 0.060))
+        XCTAssertEqual(receiver.receive(fragment(1, last, of: large), now: 0.170), .frames([large, small]))
+        XCTAssertEqual(receiver.receive(fragment(1, last, of: large), now: 0.200), .waiting)
+        XCTAssertEqual(receiver.diagnostics.requestedFragments, 1)
+        XCTAssertEqual(receiver.diagnostics.recoveredFragments, 1)
+        XCTAssertEqual(receiver.diagnostics.missingFragments, 1)
+    }
+
+    func testPartialNextFrameAndReorderedTailDoNotSpendOnlyRepair() {
+        let large = Data(repeating: 7, count: UDPVideoLimits.largeFrameBytes)
+        let next = video(bytes: chunk + 9)
+        var receiver = missingTail(of: large)
+        XCTAssertEqual(receiver.receive(fragment(2, 0, of: next), now: 0.020), .waiting)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.090))
+        XCTAssertEqual(receiver.receive(fragment(2, 1, of: next), now: 0.095), .waiting)
+        XCTAssertNil(receiver.takeRepairRequest(now: 0.115))
+        let tail = fragment(1, (large.count - 1) / chunk, of: large)
+        XCTAssertEqual(receiver.receive(tail, now: 0.116), .frames([large, next]))
+        XCTAssertEqual(receiver.diagnostics.repairRequests, 0)
+        XCTAssertEqual(receiver.diagnostics.missingFragments, 0)
+
+        var multiple = missingTail(of: large, missingCount: 2)
+        _ = multiple.receive(fragment(2, 0, of: video(bytes: 42)), now: 0.010)
+        XCTAssertNil(multiple.takeRepairRequest(now: 0.060))
+        _ = multiple.noteSent(through: 1, totalBytes: large.count, now: 0.065)
+        XCTAssertEqual(multiple.takeRepairRequest(now: 0.080)?.indices.count, 2)
+    }
+
+    func testInferredRepairRetainsOriginalPendingBatchTimeoutAndSmallFramePolicy() {
+        let large = Data(repeating: 7, count: UDPVideoLimits.largeFrameBytes)
+        let second = fragment(2, 0, of: video(bytes: 100))
+        var receiver = missingTail(of: large)
+        _ = receiver.receive(second, now: 0.020)
+        XCTAssertNotNil(receiver.takeRepairRequest(now: 0.050, rtt: 0.012))
+        XCTAssertEqual(receiver.tick(now: 0.260), .waiting)
+        XCTAssertEqual(receiver.tick(now: 0.275), .failed)
+        XCTAssertEqual(receiver.failureReason, .repairTimeout)
+
+        var small = missingTail(of: video(bytes: chunk + 8))
+        _ = small.receive(second, now: 0.020)
+        XCTAssertNil(small.takeRepairRequest(now: 0.050, rtt: 0.012))
+    }
+
     func testRepairLimitAndTimeoutAfterUnsuccessfulRepair() {
         var receiver = UDPVideoReassembler()
         let frame = video(bytes: chunk * 34)

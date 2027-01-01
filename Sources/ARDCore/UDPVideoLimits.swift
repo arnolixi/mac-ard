@@ -6,6 +6,9 @@ enum UDPVideoLimits {
     static let windowBytes = 2 * VideoDatagramCodec.maxFrameBytes
     static let batchTimeoutMs = 250
     static let maxRepairFragments = 32
+    // 大帧有数百个分片，逐批等待单个延迟回调会累积明显的发送延迟。
+    static let largeFrameBytes = 1024 * 1024
+    static let maxPendingDatagrams = 16
 }
 
 /// 只统计尚未交给网络栈的帧。控制队列和发包队列使用相同的硬上限。

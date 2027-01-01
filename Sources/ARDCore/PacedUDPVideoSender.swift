@@ -23,11 +23,14 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         let peakBytesPerSecond: Int
         let wireSeconds: TimeInterval
         let deadline: DispatchTime
+        let allowsOverlap: Bool
         var cursor = 0
         var startedAt: DispatchTime?
 
-        init(payload: Data, sequence: UInt64, indices: [Int]? = nil, bytesPerSecond: Int, peak: Int) {
+        init(payload: Data, sequence: UInt64, indices: [Int]? = nil, bytesPerSecond: Int, peak: Int,
+             allowsOverlap: Bool = false) {
             self.payload = payload
+            self.allowsOverlap = allowsOverlap
             self.sequence = sequence
             self.indices = indices
             self.count = indices?.count ?? ((payload.count - 1) / PacedUDPVideoSender.fragmentBytes + 1)
@@ -38,6 +41,16 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
             self.wireSeconds = Double(bytes) / Double(bytesPerSecond)
             let transferMs = Int((wireSeconds * 1000).rounded(.up))
             self.deadline = .now() + .milliseconds(indices == nil ? max(550, min(580, transferMs + 120)) : 250)
+        }
+    }
+
+    private final class Batch: @unchecked Sendable {
+        var remaining: Int
+        let deadline: DispatchTime
+
+        init(count: Int, deadline: DispatchTime) {
+            self.remaining = count
+            self.deadline = deadline
         }
     }
 
@@ -80,6 +93,7 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
     private var nextBurst = DispatchTime.now()
     private var wakeTime = DispatchTime.distantFuture
     private var outstanding = 0
+    private var batches: [Batch] = []
     private var stopped = false
 
     public convenience init(connection: NWConnection, codec: VideoDatagramCodec, queue: DispatchQueue,
@@ -133,7 +147,8 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         }
         guard queued.canAppend(bytes: payload.count, seconds: budget.seconds, limit: budget.maxQueuedSeconds) else { return false }
         let peak = tier.is5MCappedTier ? 625_000 : max(budget.bytesPerSecond, tier.peakBytesPerSecond)
-        let frame = Frame(payload: payload, sequence: sequence, bytesPerSecond: budget.bytesPerSecond, peak: peak)
+        let frame = Frame(payload: payload, sequence: sequence, bytesPerSecond: budget.bytesPerSecond, peak: peak,
+                          allowsOverlap: tier == .lanReference && payload.count >= UDPVideoLimits.largeFrameBytes)
         lastTierBytesPerSecond = budget.bytesPerSecond
         frames.append(frame)
         if frames.count == 1 && retransmission == nil { schedule(nextBurst) }
@@ -163,6 +178,7 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         stopped = true
         timer.cancel()
         frames.removeAll()
+        batches.removeAll()
         retransmission = nil
         pendingRepair = nil
     }
@@ -178,17 +194,36 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
         timer.schedule(deadline: deadline, leeway: .microseconds(80))
     }
 
+    /// 只允许同一张大原画帧复用上一批已经归还的发送名额。最多两批、共 16 包，
+    /// 不越过待发的补片或下一帧。上一批的挂起截止时间不能被下一批覆盖。
+    private var canOverlap: Bool {
+        guard batches.count == 1, outstanding <= UDPVideoLimits.maxPendingDatagrams / 2,
+              retransmission == nil, let frame = frames.first else { return false }
+        return frame.allowsOverlap && frame.cursor < frame.count
+    }
+
+    private func reschedule() {
+        guard !stopped else { return }
+        if let oldest = batches.first {
+            schedule(canOverlap ? min(nextBurst, oldest.deadline) : oldest.deadline)
+        } else {
+            schedule(retransmission != nil || !frames.isEmpty ? nextBurst : .distantFuture)
+        }
+    }
+
     private func pump() {
         guard !stopped, let frame = retransmission ?? frames.first else { return }
         let now = DispatchTime.now()
         guard now >= wakeTime else { schedule(wakeTime); return }
-        // 未完成上一批时，定时器只承担阻塞超时检查。
-        guard outstanding == 0 else { fail(.batchTimeout); return }
+        if let oldest = batches.first {
+            guard now < oldest.deadline else { fail(.batchTimeout); return }
+            guard canOverlap else { schedule(oldest.deadline); return }
+        }
         guard now < frame.deadline else { fail(.sendDeadline); return }
         if frame.cursor == 0 { frame.startedAt = now }
 
         // 一批约 1 ms 流量，最多 16 个未完成的数据报。调度迟到时不积攒突发额度。
-        let burst = min(16, max(1, frame.bytesPerSecond / 1_000_000))
+        let burst = min(UDPVideoLimits.maxPendingDatagrams - outstanding, max(1, frame.bytesPerSecond / 1_000_000))
         let end = min(frame.count, frame.cursor + burst)
         var packets: [Data] = []
         packets.reserveCapacity(end - frame.cursor)
@@ -205,22 +240,31 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
             packets.append(packet)
         }
         frame.cursor = end
-        outstanding = packets.count
+        outstanding += packets.count
         // 以之前的发送计划为基准补偿定时器漂移，但每次都从当前时间起保留峰值线速所需的间隔。
         // 即使长时间空闲或发送回调较迟，也不能积累任意突发额度。
         let rateInterval = (bytes * 1_000_000_000 + frame.bytesPerSecond - 1) / frame.bytesPerSecond
         let peakInterval = (bytes * 1_000_000_000 + frame.peakBytesPerSecond - 1) / frame.peakBytesPerSecond
         nextBurst = max(nextBurst + .nanoseconds(rateInterval), now + .nanoseconds(peakInterval))
         // 放宽单批内核发送挂起看门狗至 250ms，避免 macOS Wi-Fi 后台信道扫描引起的短时回调抖动误杀连接。
-        schedule(min(frame.deadline, now + .milliseconds(UDPVideoLimits.batchTimeoutMs)))
-        sendBatch(packets) { [weak self, weak frame] success in
-            guard let self, let frame, !self.stopped else { return }
+        let batch = Batch(count: packets.count, deadline: min(frame.deadline, now + .milliseconds(UDPVideoLimits.batchTimeoutMs)))
+        batches.append(batch)
+        reschedule()
+        sendBatch(packets) { [weak self, weak frame, weak batch] success in
+            guard let self, let frame, let batch, !self.stopped else { return }
             guard success else { self.fail(.sendFailure); return }
             self.outstanding -= 1
-            guard self.outstanding == 0 else { return }
+            batch.remaining -= 1
+            guard batch.remaining == 0 else {
+                if frame.allowsOverlap && self.outstanding == UDPVideoLimits.maxPendingDatagrams / 2 {
+                    self.reschedule()
+                }
+                return
+            }
+            self.batches.removeAll { $0 === batch }
             // 只要整帧未超过自身截止时间，单批调度抖动完成后允许继续推进。
             guard DispatchTime.now() < frame.deadline else { self.fail(.sendDeadline); return }
-            if frame.cursor == frame.count {
+            if self.outstanding == 0 && frame.cursor == frame.count {
                 if frame.indices != nil {
                     self.retransmission = self.pendingRepair
                     self.pendingRepair = nil
@@ -229,9 +273,7 @@ public final class PacedUDPVideoSender: @unchecked Sendable {
                     self.onFrameSent(frame.sequence, frame.startedAt ?? now)
                 }
             }
-            guard !self.stopped else { return }
-            let next = self.retransmission ?? self.frames.first
-            self.schedule(next == nil ? .distantFuture : self.nextBurst)
+            self.reschedule()
         }
     }
 }

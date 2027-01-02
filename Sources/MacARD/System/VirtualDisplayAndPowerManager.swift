@@ -64,6 +64,7 @@ public final class VirtualDisplayAndPowerManager {
     private var lastPhysicalReEnableUptime: TimeInterval = 0
     // 仅在 topologyQueue 变更。新挂载或显式恢复使上一轮的延迟重试失效。
     private var restorationGeneration: UInt64 = 0
+    private var onPhysicalRecovery: (() -> Void)?
 
     // IOKit 电源断言句柄
     private var systemSleepAssertionID: IOPMAssertionID = IOPMAssertionID(0)
@@ -349,11 +350,27 @@ public final class VirtualDisplayAndPowerManager {
         disableVirtualDisplayAsync(reporting: { _ in completion?() })
     }
 
-    public func disableVirtualDisplayAsync(reporting completion: @escaping (Bool) -> Void) {
+    public func disableVirtualDisplayAsync(reporting completion: @escaping (Bool) -> Void,
+                                           whenRecovered: (() -> Void)? = nil) {
         endPrivacyIsolation()
         topologyQueue.async {
-            completion(self.disableVirtualDisplayOnTopologyQueue())
+            self.onPhysicalRecovery = nil
+            let restored = self.disableVirtualDisplayOnTopologyQueue()
+            completion(restored)
+            if !restored {
+                // 之前会话的屏幕集合不能吞掉本次同一台显示器重新接入的通知。
+                self.lastRecoveryScreens.removeAll()
+                self.onPhysicalRecovery = whenRecovered
+                self.notifyPhysicalRecoveryIfReady(restored: false)
+            }
         }
+    }
+
+    /// 初次恢复可能还在等链路训练。只唤醒同一轮等待者一次，拔掉的副屏仍保留恢复记录。
+    private func notifyPhysicalRecoveryIfReady(restored: Bool) {
+        guard let ready = onPhysicalRecovery, restored || safeToExit(topologyRestored: false) else { return }
+        onPhysicalRecovery = nil
+        ready()
     }
 
     /// 同步创建或切换独占原生 Retina HiDPI 虚拟主显示屏（内部自动转发至串行拓扑队列）
@@ -378,7 +395,8 @@ public final class VirtualDisplayAndPowerManager {
     public func disableVirtualDisplay(requirePhysicalDisplay: Bool = false) -> Bool {
         endPrivacyIsolation()
         return runOnTopologyQueueSync {
-            disableVirtualDisplayOnTopologyQueue(requirePhysicalDisplay: requirePhysicalDisplay)
+            onPhysicalRecovery = nil
+            return disableVirtualDisplayOnTopologyQueue(requirePhysicalDisplay: requirePhysicalDisplay)
         }
     }
 
@@ -412,6 +430,7 @@ public final class VirtualDisplayAndPowerManager {
         preferredLogicalWidth: Int,
         preferredLogicalHeight: Int
     ) -> (Bool, CGDirectDisplayID, String) {
+        onPhysicalRecovery = nil
         restorationGeneration &+= 1
         _ = CGMainDisplayID()
         if role == .disabled {
@@ -581,6 +600,7 @@ public final class VirtualDisplayAndPowerManager {
         let pending = restorePhysicalDisplays(toReEnable)
         var complete = false
         defer {
+            notifyPhysicalRecoveryIfReady(restored: complete)
             if !complete && !layout.isEmpty && retry < 3 {
                 let token = restorationGeneration
                 let delays: [TimeInterval] = [0.6, 1.5, 3.0]

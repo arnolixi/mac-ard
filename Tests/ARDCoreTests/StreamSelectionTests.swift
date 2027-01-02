@@ -13,6 +13,31 @@ final class StreamSelectionTests: XCTestCase {
         XCTAssertEqual(StreamConfigRequest.merged([idle, preview], forceKeyFrame: false), preview)
     }
 
+    func testCaptureChangesInvalidatePreviousStreamEvents() {
+        let current = StreamConfigRequest(tier: .balanced5M)
+        let changes = [
+            StreamConfigRequest(tier: .lanReference),
+            StreamConfigRequest(tier: .balanced5M, displayID: 9),
+            StreamConfigRequest(tier: .balanced5M, preferHEVC: false),
+            StreamConfigRequest(tier: .balanced5M, wantsEmbeddedCursor: true)
+        ]
+        for next in changes { XCTAssertFalse(current.hasSameCaptureParameters(as: next)) }
+
+        let viewport = StreamConfigRequest(tier: .balanced5M, viewportPixelWidth: 1280, viewportPixelHeight: 720)
+        for size in [(1920, 720), (1280, 1080)] {
+            let resized = StreamConfigRequest(tier: .balanced5M, viewportPixelWidth: size.0, viewportPixelHeight: size.1)
+            XCTAssertFalse(viewport.hasSameCaptureParameters(as: resized))
+        }
+    }
+
+    func testRefreshAndControlPreferencesKeepCaptureIdentity() {
+        let current = StreamConfigRequest(tier: .lanReference)
+        var refresh = StreamConfigRequest(tier: .lanReference, forceKeyFrame: true,
+                                          wantsEmbeddedCursor: false, extendedInput: true)
+        refresh.clipboardSyncEnabled = true
+        XCTAssertTrue(current.hasSameCaptureParameters(as: refresh))
+    }
+
     func testReferenceTierIgnoresSmallViewportEvenFromOlderClient() {
         let reference = StreamConfigRequest(
             tier: .lanReference, displayID: 13, viewportPixelWidth: 1024, viewportPixelHeight: 600

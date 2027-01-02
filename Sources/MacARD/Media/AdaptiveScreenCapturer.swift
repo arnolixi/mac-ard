@@ -9,10 +9,10 @@ import Foundation
 public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     /// 传回实际采集的屏幕和对应的 WindowServer 显示时刻，供发送端将输入与该画面绑定。
     public var onVideoPacket: ((VideoPacket, UInt32, UInt64, DispatchTime?) -> Void)?
-    /// 在 captureQueue 汇报启动进度，首个可解码的同步帧或停止采集时清除。
-    public var onStartupStatus: ((VideoStartupStatus?) -> Void)?
+    /// 与视频包携带同一采集代次，防止已排队的旧状态覆盖新的订阅。
+    public var onStartupStatus: ((VideoStartupStatus?, UInt64) -> Void)?
     /// 当物理显示器处于关闭/休眠/离线导致无法采集有效画面时触发，以便自动挂载虚拟显示屏接管
-    public var onPhysicalDisplayUnavailable: (() -> Void)?
+    public var onPhysicalDisplayUnavailable: ((UInt64) -> Void)?
     /// 在编码之前跳过拥塞期间的采样，保留已编码帧的引用关系。
     public var canAcceptFrameForEncoding: (() -> Bool)?
 
@@ -140,8 +140,12 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         captureQueue.async { [weak self] in
             guard let self else { return }
             let changed = self.captureEpoch != captureEpoch
+            // 自适应窗口变化会更新代次。若实际采集尺寸不变，仍由下面的采集计划判断能否复用。
+            let resized = self.latestRequest.tier == request.tier
+                && (self.latestRequest.viewportPixelWidth != request.viewportPixelWidth
+                    || self.latestRequest.viewportPixelHeight != request.viewportPixelHeight)
             self.captureEpoch = captureEpoch
-            self.enqueueConfiguration(request, restart: forceRestartStream || changed)
+            self.enqueueConfiguration(request, restart: forceRestartStream || (changed && !resized))
         }
     }
 
@@ -149,10 +153,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         let previous = latestRequest
         latestRequest = request
         // forceKeyFrame 只是刷新请求。重复订阅不打断正在进行的启动，也不重置重试预算。
-        if !restart, previous.tier == request.tier, previous.displayID == request.displayID,
-           previous.viewportPixelWidth == request.viewportPixelWidth,
-           previous.viewportPixelHeight == request.viewportPixelHeight,
-           previous.preferHEVC == request.preferHEVC, previous.wantsEmbeddedCursor == request.wantsEmbeddedCursor {
+        if !restart, previous.hasSameCaptureParameters(as: request) {
             if request.forceKeyFrame { refreshKeyFrame() }
             return
         }
@@ -177,7 +178,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
 
         detachStream()
         guard request.tier != .idle else {
-            onStartupStatus?(nil)
+            onStartupStatus?(nil, captureEpoch)
             return
         }
         beginAttempt()
@@ -214,7 +215,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
     private func waitForStartup(_ progress: String, timeout: String,
                                 encoding: Bool = false, physicalUnavailable: Bool = false) {
         startupTimeout?.cancel()
-        onStartupStatus?(VideoStartupStatus(progress))
+        onStartupStatus?(VideoStartupStatus(progress), captureEpoch)
         let token = generation
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.generation == token, self.firstKeyFrameAt == nil else { return }
@@ -231,12 +232,12 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                                   prefers444: latestRequest.preferHEVC && latestRequest.tier.usesChroma444)
         detachStream()
         guard latestRequest.tier != .idle else { return }
-        if physicalUnavailable { onPhysicalDisplayUnavailable?() }
+        if physicalUnavailable { onPhysicalDisplayUnavailable?(captureEpoch) }
         guard let delay = next else {
-            onStartupStatus?(VideoStartupStatus(reason + "，请刷新视频", failed: true))
+            onStartupStatus?(VideoStartupStatus(reason + "，请刷新视频", failed: true), captureEpoch)
             return
         }
-        onStartupStatus?(VideoStartupStatus("\(reason)，正在重试（\(recovery.attempts)/\(CaptureRetryPolicy.delays.count)）"))
+        onStartupStatus?(VideoStartupStatus("\(reason)，正在重试（\(recovery.attempts)/\(CaptureRetryPolicy.delays.count)）"), captureEpoch)
         let token = generation
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.generation == token else { return }
@@ -260,7 +261,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
         if Self.isTerminalCaptureError(error) {
             detachStream()
             let reason = nsError.code == SCStreamError.Code.userStopped.rawValue ? "远端已停止共享屏幕" : "远端系统拒绝屏幕采集"
-            onStartupStatus?(VideoStartupStatus("\(reason)（\(nsError.code)）", failed: true))
+            onStartupStatus?(VideoStartupStatus("\(reason)（\(nsError.code)）", failed: true), captureEpoch)
             return
         }
         recover("\(stage)（\(nsError.code)）", physicalUnavailable: physicalUnavailable)
@@ -268,7 +269,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
 
     private func beginAttempt() {
         guard CGPreflightScreenCaptureAccess() else {
-            onStartupStatus?(VideoStartupStatus("远端未授予屏幕录制权限", failed: true))
+            onStartupStatus?(VideoStartupStatus("远端未授予屏幕录制权限", failed: true), captureEpoch)
             return
         }
         let token = generation
@@ -416,7 +417,7 @@ public final class AdaptiveScreenCapturer: NSObject, SCStreamOutput, SCStreamDel
                 firstKeyFrameAt = .now()
                 startupTimeout?.cancel()
                 startupTimeout = nil
-                onStartupStatus?(nil)
+                onStartupStatus?(nil, captureEpoch)
             }
             if !awaitingRefreshPixel { cancelRefresh() }
         }

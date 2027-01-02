@@ -508,9 +508,9 @@ public struct RemoteFloatingOrbView: View {
     }
 
     private func refocusRemoteCanvasIfNeeded() {
-        guard controlModeEnabled, !isMenuOpen else { return }
-        DispatchQueue.main.async {
-            guard let win = NSApp.keyWindow else { return }
+        guard controlModeEnabled, !isMenuOpen, let window = NSApp.keyWindow else { return }
+        DispatchQueue.main.async { [weak window] in
+            guard let win = window, win.isKeyWindow, session.remoteWindowSubscribed else { return }
             func findCanvas(in view: NSView) -> InteractiveRemoteCanvasNSView? {
                 if let canvas = view as? InteractiveRemoteCanvasNSView { return canvas }
                 for sub in view.subviews {

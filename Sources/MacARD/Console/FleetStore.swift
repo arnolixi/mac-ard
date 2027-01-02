@@ -119,6 +119,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var endpoint: NWEndpoint
     private let ioQueue = DispatchQueue(label: "com.macard.client.peer", qos: .userInteractive)
     private var connection: NWConnection?
+    // 用户关窗后可以在同一个主线程周期内重新打开。旧连接已排到主线程的回调也必须失效。
+    private(set) var connectionGeneration: UInt64 = 0
+    private var generationOnQueue: UInt64 = 0
     private let decoder = WireFrameDecoder()
     private var pingTimer: DispatchSourceTimer?
     private var videoStats = VideoReceptionStats()
@@ -138,6 +141,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private var clipboardSubId: UUID?
 
     // 订阅状态合并：屏幕墙预览 vs 独立高清远控窗
+    private var remoteWindows: Set<UUID> = []
     private var wallPreviewSubscribed = false
     @Published public private(set) var remoteWindowSubscribed = false
     private var videoSubscription: UInt64 = 0
@@ -221,6 +225,21 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     // MARK: - Connection Lifecycle
 
+    // 同一设备可以有多个窗口。重复挂载和迟到的关闭通知不能影响其他窗口。
+    func openRemoteWindow(_ id: UUID) {
+        guard remoteWindows.insert(id).inserted else { return }
+        if remoteWindows.count == 1 { setRemoteWindowActive(true) }
+        if !state.isConnected { connect() }
+    }
+
+    func closeRemoteWindow(_ id: UUID) {
+        guard remoteWindows.remove(id) != nil, remoteWindows.isEmpty else { return }
+        // 不经 setRemoteWindowActive(false)，避免关窗时先切回屏幕墙并触发一次显示器切换。
+        remoteWindowSubscribed = false
+        remoteWindowViewportPixels = .zero
+        disconnect()
+    }
+
     public func connect(passcodeOverride: String? = nil) {
         if let override = passcodeOverride, !override.isEmpty {
             passcodeInput = override
@@ -238,23 +257,48 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         userInitiatedDisconnect = false
         autoReconnectWorkItem?.cancel()
         autoReconnectWorkItem = nil
+        connectionGeneration &+= 1
+        let generation = connectionGeneration
         state = .connecting
+        resetVideoSubscription()
         let ep = endpoint
         let pin = passcodeInput.trimmingCharacters(in: .whitespaces)
 
         ioQueue.async { [weak self] in
-            self?.startConnectionOnQueue(endpoint: ep, passcode: pin)
+            self?.startConnectionOnQueue(endpoint: ep, passcode: pin, generation: generation)
         }
     }
 
     public func disconnect() {
         userInitiatedDisconnect = true
-        cancelFirstFrameRecovery()
+        connectionGeneration &+= 1
+        videoSubscription &+= 1
         autoReconnectWorkItem?.cancel()
         autoReconnectWorkItem = nil
-        ioQueue.async { [weak self] in
-            self?.teardownOnQueue(newState: .disconnected)
+        autoReconnectAttempts = 0
+        hasAuthenticatedOnce = false
+        selectedDisplayID = nil
+        state = .disconnected
+        clearConnectionState()
+        ioQueue.async { [self] in
+            releaseInputOnQueue()
+            videoSubscriptionOnQueue = nil
+            teardownOnQueue(newState: nil)
         }
+    }
+
+    private func clearConnectionState() {
+        telemetry = nil
+        statusBannerMessage = nil
+        fileTransferProgress = nil
+        inputTargetReady = false
+        remoteCopyChangeCount = nil
+        updateClipboardBinding(remoteWindowActive: false)
+        clearVideoMetrics()
+        liveMetrics.pingRTTMs = 0
+        viewportDebounceWorkItem?.cancel()
+        viewportDebounceWorkItem = nil
+        monitorPreviewUpgrade(reset: true)
     }
 
     // MARK: - Adaptive Stream Subscription (Wall vs Remote Window)
@@ -446,10 +490,12 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         let safePane = pane.filter { $0.isLetter || $0.isNumber || $0 == "_" }
         guard !safePane.isEmpty else { return }
         let cmd = "/usr/bin/caffeinate -u -t 2 >/dev/null 2>&1 || true; /usr/bin/open \"x-apple.systempreferences:com.apple.preference.security?\(safePane)\""
+        let generation = connectionGeneration
         Task { [weak self] in
             guard let self else { return }
             let res = await self.executeShellCommand(cmd, timeout: 10)
             await MainActor.run {
+                guard self.connectionGeneration == generation else { return }
                 if res.exitCode == 0 {
                     self.showBanner("已在远程主机打开「\(title)」系统设置，请在远程屏幕完成授权")
                 } else {
@@ -508,7 +554,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             if packet.kind == .mouseMove && heldInput.last?.0.kind == .mouseMove { heldInput.removeLast() }
             guard heldInput.count < 128, message == nil || !heldInput.contains(where: { $0.1 != nil }) else {
                 releaseInputOnQueue()
-                DispatchQueue.main.async { self.showBanner("粘贴等待期间输入过多，已取消待处理操作") }
+                publishForConnection { self.showBanner("粘贴等待期间输入过多，已取消待处理操作") }
                 return
             }
             heldInput.append((packet, message))
@@ -518,7 +564,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         guard clipboardEnabledOnQueue else { return }
         guard usesTransferProtocol else {
             sendControlOnQueue(.clipboardSync(message))
-            DispatchQueue.main.async { self.showBanner("旧版被控端无法确认剪贴板写入，已取消粘贴。请更新被控端") }
+            publishForConnection { self.showBanner("旧版被控端无法确认剪贴板写入，已取消粘贴。请更新被控端") }
             return
         }
         let id = UUID()
@@ -536,7 +582,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         if applied {
             sendInputOnQueue(packet)
         } else {
-            DispatchQueue.main.async { self.showBanner("未确认远端剪贴板写入，已取消粘贴") }
+            publishForConnection { self.showBanner("未确认远端剪贴板写入，已取消粘贴") }
         }
         for (input, message) in queued { enqueueInput(input, clipboard: message) }
     }
@@ -615,10 +661,12 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     public func triggerSwitchSpace(left: Bool) {
         let keyCode: UInt16 = left ? 123 : 124
+        let generation = connectionGeneration
         let arrowFlags: UInt64 = 0x40000 | 0x200000 | 0x800000 // maskControl | maskNumericPad | maskSecondaryFn
         sendInput(InputPacket(kind: .flagsChanged, keyCode: 59, modifiers: 0x40000))
         sendInput(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: arrowFlags))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+            guard self?.connectionGeneration == generation else { return }
             self?.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: arrowFlags))
             self?.sendInput(InputPacket(kind: .flagsChanged, keyCode: 59, modifiers: 0))
         }
@@ -637,12 +685,15 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     private func triggerCommandShortcut(keyCode: UInt16) {
+        let generation = connectionGeneration
         let cmdMask: UInt64 = 0x100000 // maskCommand
         sendInput(InputPacket(kind: .flagsChanged, keyCode: 55, modifiers: cmdMask))
         sendInput(InputPacket(kind: .keyDown, keyCode: keyCode, modifiers: cmdMask))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard self?.connectionGeneration == generation else { return }
             self?.sendInput(InputPacket(kind: .keyUp, keyCode: keyCode, modifiers: cmdMask))
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                guard self?.connectionGeneration == generation else { return }
                 self?.sendInput(InputPacket(kind: .flagsChanged, keyCode: 55, modifiers: 0))
             }
         }
@@ -685,7 +736,13 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     }
 
     /// 限速流式投递文件到远程 ~/Downloads（令牌桶限速约 1.8 Mbps，绝不挤爆 5M 视频带宽）
+    @MainActor
     public func sendFileToRemote(fileURL: URL) async -> Result<String, Error> {
+        await sendFileToRemote(fileURL: fileURL, forConnection: connectionGeneration)
+    }
+
+    // 外置盘或云盘打开文件时可能已关窗重连。文件仍归最初选中它的连接所有。
+    func sendFileToRemote(fileURL: URL, forConnection generation: UInt64) async -> Result<String, Error> {
         let accessed = fileURL.startAccessingSecurityScopedResource()
         defer {
             if accessed { fileURL.stopAccessingSecurityScopedResource() }
@@ -704,23 +761,26 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         let totalBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         let offer = FileTransferOffer(fileName: fileURL.lastPathComponent, totalBytes: totalBytes)
 
-        await MainActor.run {
+        let current = await MainActor.run {
+            guard self.state.isConnected, self.connectionGeneration == generation else { return false }
             self.fileTransferProgress = 0.01
+            return true
         }
+        guard current else { return .failure(CancellationError()) }
 
         let cancellation = TransferCancellation()
         let finalStatus: FileTransferStatus = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 self.ioQueue.async {
                     let cancelled = cancellation.isCancelled
-                    guard !cancelled, self.authenticated, let connection = self.connection else {
+                    guard !cancelled, self.generationOnQueue == generation, self.authenticated, let connection = self.connection else {
                         continuation.resume(returning: FileTransferStatus(transferId: offer.transferId, finished: true,
                             errorMessage: cancelled ? "文件传输已取消" : "连接已关闭"))
                         return
                     }
                     let upload = FileUpload(queue: self.ioQueue, connection: connection, offer: offer,
                                             handle: handle, supportsReady: self.usesTransferProtocol) { progress in
-                        DispatchQueue.main.async { self.fileTransferProgress = progress }
+                        self.publishForConnection { self.fileTransferProgress = progress }
                     } completion: { status in
                         self.uploads.removeValue(forKey: offer.transferId)
                         continuation.resume(returning: status)
@@ -735,6 +795,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         }
 
         await MainActor.run {
+            guard self.state.isConnected, self.connectionGeneration == generation else { return }
             self.fileTransferProgress = nil
             if let path = finalStatus.savedPath {
                 self.showBanner("文件已送达远程: \(path)")
@@ -910,9 +971,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         }
     }
 
-    private func startConnectionOnQueue(endpoint: NWEndpoint, passcode: String) {
+    private func startConnectionOnQueue(endpoint: NWEndpoint, passcode: String, generation: UInt64) {
         teardownOnQueue(newState: nil)
-        decoder.reset()
+        generationOnQueue = generation
 
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
@@ -931,7 +992,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             guard let self, let conn, self.connection === conn else { return }
             switch st {
             case .ready:
-                DispatchQueue.main.async {
+                self.publishForConnection {
                     if self.state == .connecting {
                         self.state = .authenticating
                     }
@@ -1008,7 +1069,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             sendControlOnQueue(.receivedKeyFrame(timestampUs: packet.timestampUs))
         }
         if let format = videoStats.record(packet, payloadBytes: bytes) {
-            DispatchQueue.main.async {
+            publishForConnection {
                 guard self.videoSubscription == subscription else { return }
                 self.liveMetrics.videoFormat = format
                 self.cancelFirstFrameRecovery()
@@ -1020,7 +1081,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
     private func setVideoPath(udp: Bool) {
         guard receivingUDP != udp, let subscription = videoSubscriptionOnQueue else { return }
         receivingUDP = udp
-        DispatchQueue.main.async { [weak self] in
+        publishForConnection { [weak self] in
             guard let self, self.videoSubscription == subscription else { return }
             self.liveMetrics.videoUsesUDP = udp
         }
@@ -1076,7 +1137,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             let myDeviceId = AppSettings.shared.deviceId
             // 客户端硬性拦截连接本机自身（即使手动输入了本机的局域网 IP 也会立即阻断）
             if serverDeviceId == myDeviceId {
-                DispatchQueue.main.async {
+                publishForConnection {
                     self.userInitiatedDisconnect = true
                     self.hasAuthenticatedOnce = false
                 }
@@ -1088,7 +1149,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             sendControlOnQueue(.authResponse(clientDeviceId: myDeviceId, clientName: myHost, hmacHex: hmac))
 
             let challengedEndpoint = connection?.endpoint
-            DispatchQueue.main.async {
+            publishForConnection {
                 if !serverHostName.isEmpty && self.manualHostPort != nil && self.endpoint == challengedEndpoint {
                     self.originalDisplayName = serverHostName
                     if self.connectionAlias.isEmpty { self.displayName = serverHostName }
@@ -1105,7 +1166,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                 updateRecoveryOnQueue(initialTelemetry)
                 startBandwidthAndPingTimerOnQueue()
                 sendControlOnQueue(.videoTransport(.request(version: VideoTransportMessage.version)))
-                DispatchQueue.main.async {
+                publishForConnection {
                     self.hasAuthenticatedOnce = true
                     self.autoReconnectAttempts = 0
                     self.hasAppliedPreferredResolution = false
@@ -1122,7 +1183,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
                     self.applyPreferredResolutionIfNeeded()
                 }
             } else {
-                DispatchQueue.main.async {
+                publishForConnection {
                     self.hasAuthenticatedOnce = false
                 }
                 teardownOnQueue(newState: .failed(reason ?? "鉴权被拒绝"))
@@ -1135,7 +1196,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let rtt = max(1, Int(nowMs - sentMs))
             udpReceiver?.updateRTT(Double(rtt) / 1000.0)
-            DispatchQueue.main.async {
+            publishForConnection {
                 if self.liveMetrics.pingRTTMs != rtt {
                     self.liveMetrics.pingRTTMs = rtt
                 }
@@ -1143,14 +1204,14 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
         case let .telemetryUpdate(t):
             updateRecoveryOnQueue(t)
-            DispatchQueue.main.async {
+            publishForConnection {
                 self.updateDisplays(t)
                 self.applyPreferredResolutionIfNeeded()
             }
 
         case let .displayModeResult(_, message, updatedTelemetry):
             if let updatedTelemetry { updateRecoveryOnQueue(updatedTelemetry) }
-            DispatchQueue.main.async {
+            publishForConnection {
                 if let updatedTelemetry {
                     self.updateDisplays(updatedTelemetry)
                 }
@@ -1160,7 +1221,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         case let .inputBusy(busy):
             guard extendedInputAvailable else { return }
             if busy { discardPendingPaste() }
-            DispatchQueue.main.async {
+            publishForConnection {
                 self.inputBusy = busy && self.remoteWindowSubscribed
             }
 
@@ -1171,7 +1232,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         case let .inputTarget(ready, message):
             guard usesTransferProtocol else { return }
             if !ready { discardPendingPaste() }
-            DispatchQueue.main.async {
+            publishForConnection {
                 self.inputTargetReady = ready
                 if let message { self.showBanner(message) }
             }
@@ -1190,7 +1251,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
         case let .clipboardSync(clip):
             guard !usesTransferProtocol, clipboardEnabledOnQueue else { return }
-            DispatchQueue.main.async { [weak self] in
+            publishForConnection { [weak self] in
                 guard let self, self.isClipboardSyncEnabled, self.remoteWindowSubscribed,
                       self.state.isConnected else { return }
                 ClipboardSyncEngine.shared.applyRemoteClipboard(clip)
@@ -1202,7 +1263,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             }
 
         case let .adminActionResult(_, message):
-            DispatchQueue.main.async {
+            publishForConnection {
                 self.showBanner(message)
             }
 
@@ -1229,7 +1290,7 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
             if let rates, let subscription = self.videoSubscriptionOnQueue {
                 let diagnostics = self.udpReceiver?.diagnostics ?? self.previousDiagnostics
                 let feedback = self.feedback.summary(at: .now())
-                DispatchQueue.main.async {
+                self.publishForConnection {
                     guard self.videoSubscription == subscription else { return }
                     if self.liveMetrics.inputFeedback != feedback { self.liveMetrics.inputFeedback = feedback }
                     if self.liveMetrics.videoReceiverDiagnostics != diagnostics {
@@ -1256,6 +1317,9 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
 
     private func teardownOnQueue(newState: ConnectionState?) {
         authenticated = false
+        decoder.reset()
+        recordingDeniedOnQueue = false
+        videoRecoveryBlockedOnQueue = false
         previousDiagnostics = nil
         shellCancellationAvailable = false
         extendedInputAvailable = false
@@ -1283,40 +1347,43 @@ public final class RemotePeerSession: ObservableObject, Identifiable, @unchecked
         connection?.cancel()
         connection = nil
 
-        DispatchQueue.main.async { [weak self] in
+        guard let newState else { return }
+        publishForConnection { [weak self] in
             guard let self else { return }
-            self.updateClipboardBinding(remoteWindowActive: false)
-            self.clearVideoMetrics()
-            self.liveMetrics.pingRTTMs = 0
-            self.viewportDebounceWorkItem?.cancel()
-            self.monitorPreviewUpgrade(reset: true)
-            self.fileTransferProgress = nil
-            if let newState {
-                self.state = newState
-                // 若远程节点曾成功连接且正打开远控窗口（如对方正在自更新重启），自动进行最多 8 次平滑重连恢复画面
-                if case .failed = newState,
-                   !self.userInitiatedDisconnect,
-                   self.hasAuthenticatedOnce,
-                   (self.remoteWindowSubscribed || self.wallPreviewSubscribed),
-                   self.autoReconnectAttempts < 8 {
-                    self.autoReconnectAttempts += 1
-                    let delay = min(5.0, 1.2 * Double(self.autoReconnectAttempts))
-                    self.autoReconnectWorkItem?.cancel()
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self, !self.userInitiatedDisconnect, !self.state.isConnected else { return }
-                        self.connect()
-                    }
-                    self.autoReconnectWorkItem = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-                }
+            self.state = newState
+            self.clearConnectionState()
+            guard case .failed = newState, self.shouldReconnect, self.autoReconnectAttempts < 8 else { return }
+            self.autoReconnectAttempts += 1
+            let delay = min(5.0, 1.2 * Double(self.autoReconnectAttempts))
+            self.autoReconnectWorkItem?.cancel()
+            let generation = self.connectionGeneration
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.connectionGeneration == generation, self.shouldReconnect else { return }
+                self.connect()
             }
+            self.autoReconnectWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private var shouldReconnect: Bool {
+        !userInitiatedDisconnect && hasAuthenticatedOnce && (remoteWindowSubscribed || wallPreviewSubscribed)
+    }
+
+    /// 在 ioQueue 取回调所属的连接编号，只在主线程核对当前连接。
+    private func publishForConnection(_ update: @escaping () -> Void) {
+        let generation = generationOnQueue
+        DispatchQueue.main.async { [weak self] in
+            guard self?.connectionGeneration == generation else { return }
+            update()
         }
     }
 
     private func showBanner(_ text: String) {
         statusBannerMessage = text
+        let generation = connectionGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) { [weak self] in
-            if self?.statusBannerMessage == text {
+            if self?.connectionGeneration == generation, self?.statusBannerMessage == text {
                 self?.statusBannerMessage = nil
             }
         }

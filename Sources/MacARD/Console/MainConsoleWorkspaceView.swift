@@ -85,7 +85,6 @@ public struct MainConsoleWorkspaceView: View {
                     passcode: passcode,
                     preferredResolution: defaultRes
                 ), connectNow {
-                    peer.connect()
                     openRemoteSessionWindow(for: peer)
                 }
             }
@@ -336,10 +335,9 @@ public struct MainConsoleWorkspaceView: View {
     }
 
     private func openRemoteSessionWindow(for peer: RemotePeerSession) {
-        if !peer.state.isConnected {
-            peer.connect()
+        RemoteWindowLifecycle.open(peer) { [openWindow] in
+            openWindow(id: "remote-session", value: peer.id)
         }
-        openWindow(id: "remote-session", value: peer.id)
     }
 }
 

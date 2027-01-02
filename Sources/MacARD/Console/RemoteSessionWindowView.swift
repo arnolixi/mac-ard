@@ -27,9 +27,10 @@ public struct RemoteSessionWindowView: View {
     @State private var inputFormat: VideoReceptionStats.Format?
     @State private var showingDeviceConfiguration = false
     @State private var remoteLogicalSize: CGSize = .zero
-    @State private var isFullScreen: Bool = false
+    @StateObject private var lifecycle = RemoteWindowLifecycle()
+    private var isFullScreen: Bool { lifecycle.isFullScreen }
+    private var hostNSWindow: NSWindow? { lifecycle.window }
     @State private var hasAutoSizedWindow = false
-    @State private var hostNSWindow: NSWindow?
     @State private var showingFileImporter = false
 
     public init(session: RemotePeerSession) {
@@ -50,7 +51,9 @@ public struct RemoteSessionWindowView: View {
             MinimalTheme.canvasDark
                 .ignoresSafeArea(.all)
 
-            if session.state.isConnected {
+            if lifecycle.isClosing {
+                EmptyView()
+            } else if session.state.isConnected {
                 InteractiveRemoteCanvasRepresentable(
                     session: session,
                     renderDiagnostics: renderDiagnostics,
@@ -136,31 +139,18 @@ public struct RemoteSessionWindowView: View {
         }
         .coordinateSpace(name: "RemoteSessionSpace")
         .ignoresSafeArea(.all)
-        .background(FullScreenWindowObserver(
-            onWindowResolved: { win in
-                if hostNSWindow !== win {
-                    hostNSWindow = win
-                }
-            },
-            onFullScreenChanged: { enteringFullScreen, win in
-                handleFullScreenTransition(entering: enteringFullScreen, window: win)
-            }
-        ))
+        .background(RemoteWindowReader(lifecycle: lifecycle, session: session))
+        .onChange(of: isFullScreen) { _, fullScreen in
+            if !fullScreen { fitWindowToRemoteAspectRatio(remoteLogicalSize) }
+        }
         .navigationTitle(session.displayName)
         .focusedSceneValue(\.activeRemoteSession, session)
         .toolbar {
-            if !isFullScreen {
+            if !isFullScreen && !lifecycle.isClosing {
                 remoteMinimalToolbar
             }
         }
-        .onAppear {
-            AppLifecycleCoordinator.shared.remoteWindowDidAppear()
-            permissions.refresh()
-            if !session.state.isConnected {
-                session.connect()
-            }
-            session.setRemoteWindowActive(true)
-        }
+        .onAppear { permissions.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
         }
@@ -168,13 +158,6 @@ public struct RemoteSessionWindowView: View {
         .onReceive(session.liveMetrics.$videoFormat.removeDuplicates()) { inputFormat = $0 }
         .onChange(of: canForwardInput) { _, enabled in
             if !enabled { commandHeld = false }
-        }
-        .onDisappear {
-            if let win = hostNSWindow {
-                win.toolbar?.isVisible = true
-            }
-            session.setRemoteWindowActive(false)
-            AppLifecycleCoordinator.shared.remoteWindowDidDisappear()
         }
         .sheet(isPresented: $showingDeviceConfiguration) {
             DeviceConfigurationSheet(session: session)
@@ -186,22 +169,6 @@ public struct RemoteSessionWindowView: View {
         ) { result in
             if case let .success(urls) = result {
                 uploadFiles(urls)
-            }
-        }
-    }
-
-    // MARK: - Fullscreen Transition
-
-    private func handleFullScreenTransition(entering: Bool, window: NSWindow?) {
-        isFullScreen = entering
-        if entering {
-            window?.toolbar?.isVisible = false
-            window?.titleVisibility = .hidden
-            window?.titlebarAppearsTransparent = true
-        } else {
-            window?.toolbar?.isVisible = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                fitWindowToRemoteAspectRatio(remoteLogicalSize)
             }
         }
     }
@@ -340,8 +307,8 @@ public struct RemoteSessionWindowView: View {
     // MARK: - Helpers
 
     private func fitWindowToRemoteAspectRatio(_ remoteSize: CGSize) {
-        guard !isFullScreen, remoteSize.width > 100, remoteSize.height > 100 else { return }
-        guard let window = hostNSWindow, !window.styleMask.contains(.fullScreen) else { return }
+        guard !lifecycle.isClosing, !isFullScreen, remoteSize.width > 100, remoteSize.height > 100 else { return }
+        guard let window = hostNSWindow, window.isVisible, !window.styleMask.contains(.fullScreen) else { return }
         let screenFrame = (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         let aspect = remoteSize.width / remoteSize.height
@@ -374,9 +341,12 @@ public struct RemoteSessionWindowView: View {
     }
 
     private func uploadFiles(_ urls: [URL]) {
+        let generation = session.connectionGeneration
         Task {
             for url in urls {
-                _ = await session.sendFileToRemote(fileURL: url)
+                guard !lifecycle.isClosing, session.state.isConnected,
+                      session.connectionGeneration == generation else { return }
+                _ = await session.sendFileToRemote(fileURL: url, forConnection: generation)
             }
         }
     }
@@ -651,77 +621,6 @@ private struct RemoteAccessibilityHintBanner: View {
                 .overlay(Capsule().stroke(MinimalTheme.warningAmber.opacity(0.45), lineWidth: 0.9))
                 .padding(.bottom, 18)
             }
-        }
-    }
-}
-
-/// 监听宿主 NSWindow 的原生全屏进出事件，确保全屏时彻底隐藏系统 Toolbar 消除头部空地
-private struct FullScreenWindowObserver: NSViewRepresentable {
-    let onWindowResolved: (NSWindow?) -> Void
-    let onFullScreenChanged: (Bool, NSWindow?) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async {
-            if let win = view.window {
-                onWindowResolved(win)
-                context.coordinator.observe(window: win, onFullScreenChanged: onFullScreenChanged)
-            }
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            if let win = nsView.window {
-                onWindowResolved(win)
-                context.coordinator.observe(window: win, onFullScreenChanged: onFullScreenChanged)
-            }
-        }
-    }
-
-    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.teardown()
-    }
-
-    final class Coordinator {
-        private weak var observedWindow: NSWindow?
-        private var tokens: [NSObjectProtocol] = []
-
-        func observe(window: NSWindow, onFullScreenChanged: @escaping (Bool, NSWindow?) -> Void) {
-            guard observedWindow !== window else { return }
-            teardown()
-            observedWindow = window
-            window.collectionBehavior.insert(.fullScreenPrimary)
-
-            let nc = NotificationCenter.default
-            tokens.append(nc.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak window] _ in
-                onFullScreenChanged(true, window)
-            })
-            tokens.append(nc.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { [weak window] _ in
-                window?.toolbar?.isVisible = false
-            })
-            tokens.append(nc.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak window] _ in
-                onFullScreenChanged(false, window)
-            })
-            tokens.append(nc.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak window] _ in
-                window?.toolbar?.isVisible = true
-            })
-
-            if window.styleMask.contains(.fullScreen) {
-                onFullScreenChanged(true, window)
-            }
-        }
-
-        func teardown() {
-            let nc = NotificationCenter.default
-            for t in tokens { nc.removeObserver(t) }
-            tokens.removeAll()
-            observedWindow = nil
         }
     }
 }
